@@ -33,18 +33,26 @@ Measurement scope:
   the same chain runs under `BasicInterpolation`. A reference chain of 10
   expands and one of 11 raises `InterpolationDepthError`, under both classes.
   Malformed syntax raises on `get()` after `read_string()`, and at once from
-  `read_dict()`; `SectionProxy.clear()` on an interpolating parser stops at a
-  value it cannot expand, leaving it in place.
+  `read_dict()`. `SectionProxy.clear()` on an interpolating parser stops at a
+  value it cannot expand, leaving it in place, before 3.14.11 and 3.15.3, and
+  removes it from those releases.
 * `options()`, `len()` and `iter()` of a `SectionProxy` and the
   constructor's `defaults` are traced peaks that grow more than 100x from 10
-  to 100,000 DEFAULT options, and `popitem()`'s from 10 to 20,000 sections; `has_option()`, `has_section()`,
+  to 100,000 DEFAULT options; `popitem()`'s, measured on the call after an
+  untraced warm-up, so with 9 and 19,999 sections left, grows more than 100x
+  before 3.14.11 and 3.15.3 and stays under 2 KB from those releases; `has_option()`, `has_section()`,
   `in` on a proxy and `len()` of the DEFAULT proxy stay under 2 KB with
   100,000 DEFAULT options, and iterating a parser to the end under 2 KB with
   20,000 sections. `clear()` on a parser of 200 sections is a
   subclass whose `sections()` records its result, which lists 20,100 names in
-  all; `SectionProxy.clear()` on 50 options with 5 DEFAULT options records
-  51 `options()` calls. `items(section)` calls `before_get` once per option,
-  DEFAULT's included.
+  all before 3.14.11 and 3.15.3 and 200, in one call, from those releases;
+  `SectionProxy.clear()` on 50 options with 5 DEFAULT options records 51
+  `options()` calls before those releases and one from them. A single
+  `popitem()` after 199,990 of 200,000 sections were removed from the front
+  is timed against one on a parser of 10 sections, and must cost more than
+  20x as much on every release: the dictionary scan passes the removed
+  sections. `items(section)` calls `before_get` once per option, DEFAULT's
+  included.
 * `ConfigParser.set()` peaks under 2 KB for a 1,000,000-character value with
   nothing to expand, and over 400 KB for one of 1,000,000 characters with a
   `%%` or `$$` escape in every four, under the matching interpolation class;
@@ -109,6 +117,8 @@ import pytest
 
 PAGE = pathlib.Path(__file__).parent.parent / "docs" / "stdlib" / "configparser.md"
 EXPECTED_BLOCKS = 10
+# `clear()` stops calling `popitem()`, and `SectionProxy.clear()` stops reading values.
+CLEAR_IS_LINEAR = sys.version_info >= (3, 15, 3) or (3, 14, 11) <= sys.version_info < (3, 15)
 
 
 def best_ns(func: Callable[[], Any], repeats: int = 5, inner: int = 1) -> float:
@@ -502,18 +512,40 @@ class TestConstructionAndSetting:
 
 
 class TestPopitemAndClear:
-    """`popitem()` | O(s) lists every section; `clear()` | O(s²) calls it once
-    per section; `SectionProxy.clear()` | O(o·(o + d))."""
+    """`popitem()` | O(1 + p) time, O(1) space, from 3.14.11 and 3.15.3, O(s)
+    space before; `clear()` | O(s), and O(s²) before, through one `popitem()`
+    per section; `SectionProxy.clear()` | O(o + d), and O(o·(o + d)) before."""
 
-    def test_popitem_lists_every_section(self) -> None:
+    def test_popitem_lists_every_section_only_before_the_fix(self) -> None:
         peaks = []
         for count in (10, 20_000):
             parser = parser_with_sections(count)
             peaks.append(peak_bytes(parser.popitem))
 
-        assert peaks[1] > peaks[0] * 100, f"popitem over 10 and 20,000 sections: {peaks}"
+        if CLEAR_IS_LINEAR:
+            assert peaks[1] < 2_000, f"popitem over 20,000 sections: {peaks}"
+        else:
+            assert peaks[1] > peaks[0] * 100, f"popitem over 10 and 20,000 sections: {peaks}"
 
-    def test_clear_lists_the_remaining_sections_once_per_section(self) -> None:
+    @pytest.mark.timing
+    def test_popitem_scans_past_the_sections_removed_from_the_front(self) -> None:
+        def popitem_after(total: int, removed: int) -> float:
+            best: float | None = None
+            for _ in range(5):
+                parser = parser_with_sections(total)
+                for index in range(removed):
+                    parser.remove_section(f"s{index}")
+                elapsed = best_ns(parser.popitem, repeats=1)
+                best = elapsed if best is None else min(best, elapsed)
+            assert best is not None
+            return best
+
+        small = popitem_after(10, 0)
+        scanned = popitem_after(200_000, 199_990)
+
+        assert scanned > small * 20, f"one popitem: {small:.0f} ns vs {scanned:.0f} ns"
+
+    def test_clear_lists_the_sections(self) -> None:
         listed: list[int] = []
 
         class Recording(configparser.RawConfigParser):
@@ -527,7 +559,10 @@ class TestPopitemAndClear:
 
         parser.clear()
 
-        assert sum(listed) == 200 * 201 // 2
+        if CLEAR_IS_LINEAR:
+            assert listed == [200]
+        else:
+            assert sum(listed) == 200 * 201 // 2
         assert parser.sections() == []
         assert parser.defaults() == {"kept": "yes"}
 
@@ -537,7 +572,7 @@ class TestPopitemAndClear:
         with pytest.raises(KeyError):
             parser.popitem()
 
-    def test_proxy_clear_builds_one_option_list_per_removal(self) -> None:
+    def test_proxy_clear_builds_option_lists(self) -> None:
         calls: list[int] = []
 
         class Recording(configparser.RawConfigParser):
@@ -551,7 +586,7 @@ class TestPopitemAndClear:
 
         parser["s"].clear()
 
-        assert len(calls) == 51
+        assert len(calls) == (1 if CLEAR_IS_LINEAR else 51)
         assert calls[0] == 55
         assert parser.options("s") == [f"d{i}" for i in range(5)]
 
@@ -746,13 +781,17 @@ class TestInterpolation:
         with pytest.raises(ValueError, match="interpolation syntax"):
             configparser.ConfigParser().read_dict({"s": {"bad": "100%"}})
 
-    def test_proxy_clear_expands_what_it_removes(self) -> None:
+    def test_proxy_clear_expands_what_it_removes_only_before_the_fix(self) -> None:
         parser = configparser.ConfigParser()
         parser.read_string("[s]\nbad = 100%\n")
 
-        with pytest.raises(configparser.InterpolationSyntaxError):
+        if CLEAR_IS_LINEAR:
             parser["s"].clear()
-        assert parser.options("s") == ["bad"]
+            assert parser.options("s") == []
+        else:
+            with pytest.raises(configparser.InterpolationSyntaxError):
+                parser["s"].clear()
+            assert parser.options("s") == ["bad"]
 
     def test_raw_parser_does_not_expand(self) -> None:
         parser = configparser.RawConfigParser()

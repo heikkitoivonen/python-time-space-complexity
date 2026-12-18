@@ -20,13 +20,17 @@ Measurement scope:
   generated text (250,000 to 4,000,000 bytes) costs between 8x and 32x the
   time.
 * `decompress()` of one 10,000,000-byte stream peaks above 5 MB. Over 1,000
-  concatenated 37-byte streams it hands the decompressors it creates more
-  than s·n/4 bytes in total, where n is the input's length: every stream
-  recopies the rest. A `BZ2File` over 1,000 streams of 4,000 random bytes
+  and 4,000 concatenated 37-byte streams of one byte each, the bytes it hands
+  the decompressors it creates grow more than 12x for the 4x step up to
+  3.14.10 and 3.15.2 (x16 measured: every stream recopies the rest), and less
+  than 6x from 3.14.11 and 3.15.3 (x4 measured). Stream size is not varied.
+  A `BZ2File` over 1,000 streams of 4,000 random bytes
   hands them at most n plus one read buffer (`io.DEFAULT_BUFFER_SIZE`, 8 KiB
   before 3.14 and 128 KiB from it) per stream, and fewer than s·n/8.
   Garbage raises `OSError`, a truncated stream `ValueError`, and trailing
-  bytes that are not a stream are dropped.
+  bytes that are not a stream are dropped. Bytes after a stream that start
+  with `BZh9` and then go wrong raise `OSError` in `decompress()` and a
+  `BZ2File` from 3.14.11 and 3.15.3, and are dropped before.
 * Blocks: at level 1, `compress()` of 50,000 bytes returns `b''` and of
   150,000 random bytes returns a block's worth; after 1,050,000 random bytes,
   `flush()` returns under 120,000 bytes. A one-block stream fed all but its
@@ -76,7 +80,10 @@ Not settled here:
 * That the multi-stream proxies' counts are copies, rather than views, is
   read from `decompress()` taking `unused_data` (a new `bytes`) in Lib/bz2.py
   and from `BZ2Decompressor` building it with `PyBytes_FromStringAndSize` in
-  Modules/_bz2module.c; the tests count bytes handed over.
+  Modules/_bz2module.c, up to 3.14.10 and 3.15.2. From 3.14.11 and 3.15.3
+  `decompress()` hands out `memoryview` slices of the input, and only what a
+  decompressor leaves unconsumed is copied, into `unused_data`. The tests
+  count bytes handed over.
 * Bounds are in the bytes that go in and come out. Input whose compressed
   bytes produce no output - many empty concatenated streams, or
   `writelines()` over many empty items - costs time in the streams or items
@@ -107,6 +114,7 @@ import pytest
 
 PAGE = pathlib.Path(__file__).parent.parent / "docs" / "stdlib" / "bz2.md"
 EXPECTED_BLOCKS = 6
+LINEAR_MULTI_STREAM = sys.version_info >= (3, 15, 3) or (3, 14, 11) <= sys.version_info < (3, 15)
 
 
 def best_ns(func: Callable[[], Any], repeats: int = 3, inner: int = 1) -> float:
@@ -232,9 +240,9 @@ class TestOneShotCompress:
 
 
 class TestDecompress:
-    """`decompress(data)` | O(n + m) | O(m) for one stream, and O(s·n + m)
-    over s concatenated streams; a `BZ2File` recopies at most one read buffer
-    per stream."""
+    """`decompress(data)` | O(n + m) | O(m) for one stream; over s
+    concatenated streams O(n + m) from 3.14.11 and 3.15.3 and O(s·n + m)
+    before. A `BZ2File` recopies at most one read buffer per stream."""
 
     def test_one_stream_holds_the_output(self) -> None:
         payload = bz2.compress(b"x" * 10_000_000)
@@ -244,20 +252,23 @@ class TestDecompress:
         assert len(payload) < 1_000
         assert peak > 5_000_000, f"a 10 MB result peaked at {peak} bytes"
 
-    def test_every_stream_recopies_the_rest_of_the_input(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        streams = 1_000
-        data = bz2.compress(b"x") * streams
-        counter = FedCounter(bz2.BZ2Decompressor)
-        monkeypatch.setattr(bz2, "BZ2Decompressor", counter)
+    def test_multi_stream_cost_follows_the_version(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        stream = bz2.compress(b"x")
 
-        assert bz2.decompress(data) == b"x" * streams
+        def fed(streams: int) -> int:
+            counter = FedCounter(bz2.BZ2Decompressor)
+            monkeypatch.setattr(bz2, "BZ2Decompressor", counter)
+            assert bz2.decompress(stream * streams) == b"x" * streams
+            monkeypatch.undo()
+            return counter.fed
 
-        n = len(data)
-        assert counter.fed > streams * n // 4, (
-            f"{streams} streams of {n} bytes fed {counter.fed} bytes; linear would be ~{n}"
-        )
+        small, large = fed(1_000), fed(4_000)
+
+        ratio = large / small
+        if LINEAR_MULTI_STREAM:
+            assert ratio < 6, f"4x the streams fed x{ratio:.2f} the bytes; linear is ~x4"
+        else:
+            assert ratio > 12, f"4x the streams fed x{ratio:.2f} the bytes; s·n is ~x16"
 
     def test_a_bz2file_recopies_up_to_one_buffer_per_stream(
         self, monkeypatch: pytest.MonkeyPatch
@@ -281,6 +292,20 @@ class TestDecompress:
         with pytest.raises(ValueError, match="ended before"):
             bz2.decompress(bz2.compress(b"x" * 1_000)[:-3])
         assert bz2.decompress(bz2.compress(b"ok") + b"junk") == b"ok"
+
+    def test_a_damaged_later_stream_follows_the_version(self) -> None:
+        damaged = bz2.compress(b"ok") + b"BZh9" + b"junk" * 10
+
+        if LINEAR_MULTI_STREAM:
+            with pytest.raises(OSError, match="Invalid data stream"):
+                bz2.decompress(damaged)
+            with bz2.BZ2File(io.BytesIO(damaged)) as f:
+                with pytest.raises(OSError, match="Invalid data stream"):
+                    f.read()
+        else:
+            assert bz2.decompress(damaged) == b"ok"
+            with bz2.BZ2File(io.BytesIO(damaged)) as f:
+                assert f.read() == b"ok"
 
 
 class TestBlocksAreTheUnitOfWork:

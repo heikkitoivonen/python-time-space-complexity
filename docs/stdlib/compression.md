@@ -30,7 +30,7 @@ sees; libzstd's own working memory is not counted.
 | `zstd.compress(data, level=None, options=None, zstd_dict=None)` | O(m) | O(m) | Memory is O(m) however well the data compresses: the output buffer is sized for incompressible input before compressing starts |
 | `zstd.compress(data, zstd_dict=zd)` | O(m + d) | O(m) | A plain or `as_undigested_dict` dictionary is loaded again on every call; `zd.as_digested_dict` is O(m) after the first call at each level |
 | `zstd.decompress(data, zstd_dict=None, options=None)` | O(n + m) | O(m) | One frame. m can be far larger than n; use `ZstdDecompressor` with `max_length` to bound it |
-| `zstd.decompress(data)` over f concatenated frames | O(f·n + m) | O(n + m) | Each frame after the first copies the rest of the input again; splitting the input with `get_frame_size()` first keeps it O(n + m) |
+| `zstd.decompress(data)` over f concatenated frames | O(n + m) from 3.14.11 and 3.15.3; O(f·n + m) before | O(n + m) | Earlier releases copy the rest of the input again for each frame after the first; on them, splitting the input with `get_frame_size()` first keeps it O(n + m) |
 
 ### ZstdCompressor
 
@@ -150,8 +150,9 @@ assert total == 1_000_000
 ## Concatenated Frames
 
 `decompress()` handles input made of several frames, such as a file appended to more than once,
-but it copies the rest of the input again for each frame, so f frames cost O(f·n + m). Finding each
-frame's end with `get_frame_size()` and decompressing the frames one at a time is O(n + m).
+in O(n + m) from 3.14.11 and 3.15.3. Earlier releases copy the rest of the input again for each
+frame, so f frames cost O(f·n + m) there. Finding each frame's end with `get_frame_size()` and
+decompressing the frames one at a time is O(n + m) on every version.
 
 ```python
 from compression import zstd
@@ -160,7 +161,7 @@ records = [f"record {i}\n".encode() for i in range(500)]
 frames = b"".join(zstd.compress(record) for record in records)  # 500 frames
 expected = b"".join(records)
 
-assert zstd.decompress(frames) == expected  # O(f·n + m)
+assert zstd.decompress(frames) == expected  # O(n + m) from 3.14.11 and 3.15.3
 
 view = memoryview(frames)
 parts = []
@@ -335,8 +336,8 @@ with tempfile.TemporaryDirectory() as directory:
 - Pass `max_length` to `ZstdDecompressor.decompress()` for untrusted input, so the output is
   bounded by you rather than by the data
 - Pass `zd.as_digested_dict` when compressing many records with one dictionary
-- Split input made of many frames with `get_frame_size()` rather than passing it all to
-  `decompress()`
+- Before 3.14.11 and 3.15.3, split input made of many frames with `get_frame_size()` rather than
+  passing it all to `decompress()`
 
 ❌ **Avoid**:
 
@@ -351,6 +352,8 @@ with tempfile.TemporaryDirectory() as directory:
   `compression.gzip`, `compression.lzma` and `compression.zlib` re-export the standalone modules,
   which remain available
 - **Python 3.14+**: `compression.zstd` is optional; CPython built without libzstd lacks it
+- **Python 3.14.11+ and 3.15.3+**: `zstd.decompress()` no longer recopies the rest of the input per
+  frame, so f frames cost O(n + m); up to 3.14.10 and 3.15.2 they cost O(f·n + m)
 
 ## Related Modules
 

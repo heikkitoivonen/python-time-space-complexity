@@ -66,13 +66,17 @@ Measurement scope:
   extension, while a known one still resolves through the map.
 * `Morsel[attr] = value`, `setdefault` and `update` refuse a control
   character placed after 10,000 ordinary ones, so each reads the whole value:
-  the O(v) in those rows. `js_output` warns DeprecationWarning on 3.15 and not
-  before.
+  the O(v) in those rows. On 3.14.11+ and 3.15.3+ the same three refuse a
+  `;` after 10,000 ordinary characters in `path`, `domain` and `expires`, and
+  store one in `comment`; earlier releases store it in all four. `js_output`
+  warns DeprecationWarning on 3.15 and not before.
 * `BaseCookie.load` is atomic only where the parser *refuses*. `'a=1; path'`
   discards everything, because a reserved key with no value returns; `'a=1;
   ;;;'` keeps `a`, because the pattern stops matching and the loop breaks
   after the valid pairs were gathered. Both are tested against the same valid
   prefix so the difference is the ending, not the input.
+  On 3.14.11+ and 3.15.3+ `'session=abc123; Path="/a;b"; user=alice'` raises
+  CookieError after storing `session`; earlier releases store both cookies.
 * `HTTPResponse` never assigns `url`. The constructor takes the argument and
   drops it, so `geturl()` raises AttributeError on a response built through
   `http.client`; `urllib.request` sets the attribute itself afterwards.
@@ -176,7 +180,8 @@ encoding, directory entry counts beyond the 21 used for the stat counts, name
 lengths in the directory sort (the L in its comparison term is reasoned from
 the key function, not measured), path component counts beyond the six used for
 the join count, and jar shapes other than the 5x3x1 and 1x1x20 used to separate
-the domain term from the cookie term.
+the domain term from the cookie term. `Morsel.set()` with a `;` in the value
+is not exercised; the page makes no claim about it.
 """
 
 import contextlib
@@ -1935,6 +1940,37 @@ class TestCodexReviewFindings:
         morsel["path"] = tail[:-1]
         assert morsel["path"] == tail[:-1]
 
+    def test_reserved_key_writes_refuse_a_semicolon_on_new_releases(self) -> None:
+        """O(v) again: a `;` at the far end of a long value is found, except in `comment`."""
+        refuses = sys.version_info >= (3, 15, 3) or (3, 14, 11) <= sys.version_info < (3, 15)
+        tail = "v" * 10_000 + ";"
+        writes = {
+            "path": lambda morsel: morsel.__setitem__("path", tail),
+            "domain": lambda morsel: morsel.setdefault("domain", tail),
+            "expires": lambda morsel: morsel.update({"expires": tail}),
+        }
+
+        for attribute, write in writes.items():
+            morsel = http.cookies.Morsel()
+            del morsel["domain"]
+            if refuses:
+                with pytest.raises(http.cookies.CookieError, match="Reserved character"):
+                    write(morsel)
+                assert morsel.get(attribute, "") == "", f"{attribute} was stored"
+            else:
+                write(morsel)
+                assert morsel[attribute] == tail, f"{attribute} was not stored"
+
+        for write in (
+            lambda morsel: morsel.__setitem__("comment", tail),
+            lambda morsel: morsel.setdefault("comment", tail),
+            lambda morsel: morsel.update({"comment": tail}),
+        ):
+            morsel = http.cookies.Morsel()
+            del morsel["comment"]
+            write(morsel)
+            assert morsel["comment"] == tail, "comment is quoted, so it may hold a `;`"
+
     def test_getallmatchingheaders_builds_the_name_list_first(self) -> None:
         """O(h) space despite the empty result: keys() is materialized."""
         message = http.client.parse_headers(io.BytesIO(b"A: 1\r\nB: 2\r\n\r\n"))
@@ -1953,6 +1989,19 @@ class TestCodexReviewFindings:
 
         assert list(refused.keys()) == [], "a reserved key with no value refuses the lot"
         assert list(stopped.keys()) == ["session"], "unmatchable junk just ends the parse"
+
+    def test_a_quoted_semicolon_in_an_attribute_raises_while_applying(self) -> None:
+        """3.14.11+ and 3.15.3+: the parser passes `Path="/a;b"`, the Morsel refuses it."""
+        refuses = sys.version_info >= (3, 15, 3) or (3, 14, 11) <= sys.version_info < (3, 15)
+        cookie = http.cookies.SimpleCookie()
+
+        if refuses:
+            with pytest.raises(http.cookies.CookieError, match="Reserved character"):
+                cookie.load('session=abc123; Path="/a;b"; user=alice')
+            assert list(cookie.keys()) == ["session"], "applied up to the refused attribute"
+        else:
+            cookie.load('session=abc123; Path="/a;b"; user=alice')
+            assert sorted(cookie.keys()) == ["session", "user"]
 
     def test_cookie_output_is_sorted_by_name(self) -> None:
         """`output()` | O(c log c + c·v) | Sorted, not insertion order."""

@@ -29,14 +29,15 @@ Measurement scope:
   dictionary's `as_digested_dict`, the first compressor at level 3 and the
   first at level 5 each cost more than 20x a later one at the same level. Repeated `decompress()`
   with the dictionary itself costs under 3x across the two sizes once it is
-  digested; over five fresh 1 MiB `ZstdDict`s, all kept alive, the fastest
+  digested; over three fresh 8 MiB `ZstdDict`s, all kept alive, the fastest
   first `ZstdDecompressor()` costs more than 20x the fastest of 40 later rounds, and passing
   the 1 MiB one's `as_undigested_dict` instead costs more than 8x as much.
-* `decompress()` over 1,000 concatenated 67-byte frames hands the
-  decompressors it creates more than f·n/4 bytes in total, where n is the
-  input's length: every frame recopies the tail. Splitting the same input
+* `decompress()` over 1,000 and 4,000 concatenated 67-byte frames: the bytes
+  it hands the decompressors it creates grow more than 12x for the 4x step up
+  to 3.14.10 and 3.15.2 (every frame recopies the tail), and less than 6x
+  from 3.14.11 and 3.15.3. Frame size is not varied. Splitting 1,000 frames
   with `get_frame_size()` and decompressing frame by frame hands them exactly
-  n. A `ZstdFile` over 1,000 frames of 4,000 random bytes hands its
+  n, the input's length. A `ZstdFile` over 1,000 frames of 4,000 random bytes hands its
   decompressors more than 4n, and at most n plus two 128 KiB read buffers
   (`io.DEFAULT_BUFFER_SIZE` on 3.14) per frame. One 10,000,000-byte frame
   decompresses with a peak above 5 MB.
@@ -111,7 +112,10 @@ Not settled here:
   the page assumes; with `nb_workers` above 0 a flush can drain whole jobs.
 * That the multi-frame proxies' counts are copies, rather than views, is read
   from `decompress()` taking `unused_data` (a new `bytes`) in
-  Lib/compression/zstd/__init__.py; the tests count bytes handed over.
+  Lib/compression/zstd/__init__.py, up to 3.14.10 and 3.15.2. From 3.14.11
+  and 3.15.3 `decompress()` hands out `memoryview` slices of the input, and
+  only what a decompressor leaves unconsumed is copied, into `unused_data`.
+  The tests count bytes handed over.
 * `ZstdDict.as_prefix` exists at runtime but is not in the official
   reference, and `ZstdFile.raw` is reported by the audit's runtime
   inspection although instances do not have it; the page documents neither.
@@ -145,6 +149,10 @@ except ImportError:
 
 PAGE = pathlib.Path(__file__).parent.parent / "docs" / "stdlib" / "compression.md"
 EXPECTED_BLOCKS = 8
+# Sliced: after the module-level 3.14 skip, pyright (pythonVersion 3.11) narrows a bare
+# `sys.version_info` comparison here and reports every later `with pytest.raises()` as Never.
+VERSION = sys.version_info[:3]
+LINEAR_MULTI_STREAM = VERSION >= (3, 15, 3) or (3, 14, 11) <= VERSION < (3, 15)
 
 
 def best_ns(func: Callable[[], Any], repeats: int = 5, inner: int = 1) -> float:
@@ -315,10 +323,10 @@ class TestCompressionLevels:
 
 
 class TestDecompress:
-    """`decompress(data)` | O(n + m) | O(n + m) for one frame, and
-    O(f·n + m) over f concatenated frames; splitting with `get_frame_size()`
-    first is O(n + m), and a `ZstdFile` recopies up to one read buffer per
-    frame boundary."""
+    """`decompress(data)` | O(n + m) | O(n + m) for one frame; over f
+    concatenated frames O(n + m) from 3.14.11 and 3.15.3 and O(f·n + m)
+    before; splitting with `get_frame_size()` first is O(n + m) everywhere,
+    and a `ZstdFile` recopies up to one read buffer per frame boundary."""
 
     RECORD = random_bytes(50) * 2
     FRAMES = 1_000
@@ -331,19 +339,23 @@ class TestDecompress:
         assert len(payload) < 1_000
         assert peak > 5_000_000, f"a 10 MB result peaked at {peak} bytes"
 
-    def test_every_frame_recopies_the_rest_of_the_input(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        frames = zstd.compress(self.RECORD) * self.FRAMES
-        counter = FedCounter(zstd.ZstdDecompressor)
-        monkeypatch.setattr(zstd, "ZstdDecompressor", counter)
+    def test_multi_frame_cost_follows_the_version(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        frame = zstd.compress(self.RECORD)
 
-        assert zstd.decompress(frames) == self.RECORD * self.FRAMES
+        def fed(frames: int) -> int:
+            counter = FedCounter(zstd.ZstdDecompressor)
+            monkeypatch.setattr(zstd, "ZstdDecompressor", counter)
+            assert zstd.decompress(frame * frames) == self.RECORD * frames
+            monkeypatch.undo()
+            return counter.fed
 
-        n = len(frames)
-        assert counter.fed > self.FRAMES * n // 4, (
-            f"{self.FRAMES} frames of {n} bytes fed {counter.fed} bytes; linear would be ~{n}"
-        )
+        small, large = fed(self.FRAMES), fed(4 * self.FRAMES)
+
+        ratio = large / small
+        if LINEAR_MULTI_STREAM:
+            assert ratio < 6, f"4x the frames fed x{ratio:.2f} the bytes; linear is ~x4"
+        else:
+            assert ratio > 12, f"4x the frames fed x{ratio:.2f} the bytes; f·n is ~x16"
 
     def test_splitting_with_get_frame_size_feeds_each_byte_once(
         self, monkeypatch: pytest.MonkeyPatch

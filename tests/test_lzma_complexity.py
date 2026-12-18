@@ -46,14 +46,18 @@ Measurement scope:
   `close()` writes the rest. After `flush()`, `compress()` and `flush()`
   raise `ValueError`.
 * `decompress()` of one 10,000,000-byte stream peaks above 5 MB. Over 1,000
-  concatenated streams of one byte it hands the decompressors it creates more
-  than s·n/4 bytes in total, where n is the input's length: every stream
-  recopies the rest. An `LZMAFile` over 1,000 streams of 4,000 random bytes
+  and 4,000 concatenated 60-byte streams of one byte each, the bytes it hands
+  the decompressors it creates grow more than 12x for the 4x step up to
+  3.14.10 and 3.15.2 (x16 measured: every stream recopies the rest), and less
+  than 6x from 3.14.11 and 3.15.3 (x4 measured). Stream size is not varied.
+  An `LZMAFile` over 1,000 streams of 4,000 random bytes
   hands them at most n plus one read buffer (`io.DEFAULT_BUFFER_SIZE`, 8 KiB
   before 3.14 and 128 KiB from it) per stream, and fewer than s·n/8.
   Garbage, a truncated stream, and a raw stream without filters raise;
   trailing bytes that are not a stream are dropped, and `FORMAT_AUTO` reads
-  a `FORMAT_ALONE` stream.
+  a `FORMAT_ALONE` stream. A second xz stream with eight bytes of its
+  header zeroed raises `LZMAError` in `decompress()` and an `LZMAFile` from
+  3.14.11 and 3.15.3, and is dropped before.
 * `LZMADecompressor.decompress()` given all but the last 100 bytes of a
   1,000,000-byte random stream returns over 990,000 bytes. With
   `max_length=4096` on a 10,000,000-byte bomb it returns exactly 4096 bytes
@@ -104,8 +108,10 @@ Not settled here:
 * That the multi-stream proxies' counts are copies, rather than views, is
   read from `decompress()` taking `unused_data` (a new `bytes`) in
   Lib/lzma.py and from `LZMADecompressor` building it with
-  `PyBytes_FromStringAndSize` in Modules/_lzmamodule.c; the tests count bytes
-  handed over.
+  `PyBytes_FromStringAndSize` in Modules/_lzmamodule.c, up to 3.14.10 and
+  3.15.2. From 3.14.11 and 3.15.3 `decompress()` hands out `memoryview`
+  slices of the input, and only what a decompressor leaves unconsumed is
+  copied, into `unused_data`. The tests count bytes handed over.
 * Bounds are in the bytes that go in and come out. Input whose compressed
   bytes produce no output - many empty concatenated streams, or
   `writelines()` over many empty items - costs time in the streams or items
@@ -116,6 +122,9 @@ Not settled here:
   class does not have it, and the inherited `readinto1()`, `detach()`,
   `truncate()` and `isatty()` are the `io` base class's; the page documents
   none of them.
+* Trailing junk is dropped through `decompress()` only; through `LZMAFile`,
+  and the loss of a valid stream after a damaged one before 3.14.11 and
+  3.15.3, are not exercised.
 """
 
 from __future__ import annotations
@@ -138,6 +147,7 @@ import pytest
 
 PAGE = pathlib.Path(__file__).parent.parent / "docs" / "stdlib" / "lzma.md"
 EXPECTED_BLOCKS = 7
+LINEAR_MULTI_STREAM = sys.version_info >= (3, 15, 3) or (3, 14, 11) <= sys.version_info < (3, 15)
 
 KIB = 1 << 10
 MIB = 1 << 20
@@ -412,9 +422,9 @@ class TestTheCompressorHoldsInput:
 
 
 class TestDecompress:
-    """`decompress(data)` | O(n + m) | O(m + D) for one stream, and
-    O(s·n + m) over s concatenated streams; an `LZMAFile` recopies at most one
-    read buffer per stream."""
+    """`decompress(data)` | O(n + m) | O(m + D) for one stream; over s
+    concatenated streams O(n + m) from 3.14.11 and 3.15.3 and O(s·n + m)
+    before. An `LZMAFile` recopies at most one read buffer per stream."""
 
     def test_one_stream_holds_the_output(self) -> None:
         payload = lzma.compress(b"x" * 10_000_000, preset=0)
@@ -424,20 +434,23 @@ class TestDecompress:
         assert len(payload) < 10_000
         assert peak > 5_000_000, f"a 10 MB result peaked at {peak} bytes"
 
-    def test_every_stream_recopies_the_rest_of_the_input(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        streams = 1_000
-        data = lzma.compress(b"x", preset=0) * streams
-        counter = FedCounter(lzma.LZMADecompressor)
-        monkeypatch.setattr(lzma, "LZMADecompressor", counter)
+    def test_multi_stream_cost_follows_the_version(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        stream = lzma.compress(b"x", preset=0)
 
-        assert lzma.decompress(data) == b"x" * streams
+        def fed(streams: int) -> int:
+            counter = FedCounter(lzma.LZMADecompressor)
+            monkeypatch.setattr(lzma, "LZMADecompressor", counter)
+            assert lzma.decompress(stream * streams) == b"x" * streams
+            monkeypatch.undo()
+            return counter.fed
 
-        n = len(data)
-        assert counter.fed > streams * n // 4, (
-            f"{streams} streams of {n} bytes fed {counter.fed} bytes; linear would be ~{n}"
-        )
+        small, large = fed(1_000), fed(4_000)
+
+        ratio = large / small
+        if LINEAR_MULTI_STREAM:
+            assert ratio < 6, f"4x the streams fed x{ratio:.2f} the bytes; linear is ~x4"
+        else:
+            assert ratio > 12, f"4x the streams fed x{ratio:.2f} the bytes; s·n is ~x16"
 
     def test_an_lzmafile_recopies_up_to_one_buffer_per_stream(
         self, monkeypatch: pytest.MonkeyPatch
@@ -461,6 +474,22 @@ class TestDecompress:
         with pytest.raises(lzma.LZMAError, match="ended before"):
             lzma.decompress(lzma.compress(b"x" * 1_000, preset=0)[:-3])
         assert lzma.decompress(lzma.compress(b"ok", preset=0) + b"junk") == b"ok"
+
+    def test_a_damaged_later_xz_stream_follows_the_version(self) -> None:
+        second = lzma.compress(b"x", preset=0)
+        assert second.startswith(b"\xfd7zXZ\x00")
+        damaged = lzma.compress(b"ok", preset=0) + second[:12] + bytes(8) + second[20:]
+
+        if LINEAR_MULTI_STREAM:
+            with pytest.raises(lzma.LZMAError, match="Corrupt input data"):
+                lzma.decompress(damaged)
+            with lzma.LZMAFile(io.BytesIO(damaged)) as f:
+                with pytest.raises(lzma.LZMAError, match="Corrupt input data"):
+                    f.read()
+        else:
+            assert lzma.decompress(damaged) == b"ok"
+            with lzma.LZMAFile(io.BytesIO(damaged)) as f:
+                assert f.read() == b"ok"
 
     def test_auto_reads_both_containers(self) -> None:
         alone = lzma.compress(b"legacy", format=lzma.FORMAT_ALONE, preset=0)

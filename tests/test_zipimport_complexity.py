@@ -20,13 +20,13 @@ Measurement scope:
   each other and under 1 MB, below one member's size, and no member is read.
 * A `find_spec()` miss and `is_package()` make at most five probes of the
   directory and read no member, at 10 entries and at 10,000 alike. Before
-  3.15.1 a `find_spec()` hit on a `.py` module or package reads its member
-  once and compiles it once; from 3.15.1 it reads and compiles nothing. A
-  namespace directory is found by lookups alone.
+  3.14.11 and 3.15.1 a `find_spec()` hit on a `.py` module or package reads
+  its member once and compiles it once; from those releases it reads and
+  compiles nothing. A namespace directory is found by lookups alone.
 * `get_code()`, `get_filename()` and `get_source()` read the member once per
   call and repeat it on the next call; `get_code()` compiles a `.py` member on
-  every call, as `get_filename()` does before 3.15.1, while from 3.15.1
-  `get_filename()` neither reads nor compiles one. Both compile nothing when a
+  every call, as `get_filename()` does before 3.14.11 and 3.15.1, while from
+  those releases `get_filename()` neither reads nor compiles one. Both compile nothing when a
   `.pyc` written by `compileall` with `legacy=True` sits beside it, and read
   that `.pyc` on every call; the archive's bytes are unchanged afterwards. A
   `.pyc` under `__pycache__` is not used, and one whose recorded source size
@@ -35,9 +35,9 @@ Measurement scope:
   while a 20,000-entry archive with a 10 KB member stays within 2x of a
   10-entry one.
 * Importing through `sys.path` reads a `.py` member twice and compiles it
-  twice before 3.15.1, once in `find_spec()` and once in `exec_module()`, and
-  once each from 3.15.1. A `.pyc` beside it is read twice on every version
-  and nothing is compiled. A module the archive lacks, looked up through
+  twice before 3.14.11 and 3.15.1, once in `find_spec()` and once in
+  `exec_module()`, and once each from those releases. A `.pyc` beside it is
+  read twice on every version and nothing is compiled. A module the archive lacks, looked up through
   `sys.path` with the archive first, makes between one and five probes of
   its 10,001-entry directory and reads nothing.
 * `invalidate_caches()` calls `_read_directory` inside the call on 3.11 and 3.12
@@ -77,6 +77,8 @@ Not settled here:
   (`END_CENTRAL_DIR_SIZE`, `STRING_END_ARCHIVE`, `MAX_COMMENT_LEN` and the
   rest), `cp437_table`, `path_sep` and `alt_path_sep` are implementation
   details outside `__all__` and are not documented.
+* Malformed source: no test checks whether a `SyntaxError` surfaces from
+  `find_spec()` or from `exec_module()`; the page prices only the reads.
 """
 
 from __future__ import annotations
@@ -102,7 +104,7 @@ PAGE = pathlib.Path(__file__).parent.parent / "docs" / "stdlib" / "zipimport.md"
 EXPECTED_BLOCKS = 4
 
 # gh-141276: get_filename(), and so find_spec(), names a .py member without reading it.
-NAMES_SOURCE_UNREAD = sys.version_info >= (3, 15, 1)
+NAMES_SOURCE_UNREAD = sys.version_info >= (3, 15, 1) or (3, 14, 11) <= sys.version_info < (3, 15)
 
 
 def peak_bytes(func: Callable[[], Any]) -> int:
@@ -304,7 +306,7 @@ class TestLookupsAreNameProbes:
             importer.is_package("missing")
         assert issubclass(zipimport.ZipImportError, ImportError)
 
-    def test_a_hit_on_source_reads_and_compiles_it_before_3_15_1(
+    def test_a_hit_on_source_reads_and_compiles_it_only_before_the_backport(
         self, tmp_path: pathlib.Path, calls: Calls
     ) -> None:
         archive = build(tmp_path / "a.zip", {"mod.py": "X = 1\n", "pkg/__init__.py": ""})
@@ -339,10 +341,10 @@ class TestLookupsAreNameProbes:
 class TestMembersAreReadEveryTime:
     """`get_code`, `get_filename`, `get_source`, `get_data` | O(b) | O(b): each
     call reads its member from disk, and `get_code` compiles a `.py` member
-    each time; `get_filename` does both before 3.15.1, and from 3.15.1 neither
-    for a `.py` member."""
+    each time; `get_filename` does both before 3.14.11 and 3.15.1, and from
+    those releases neither for a `.py` member."""
 
-    def test_get_code_compiles_every_call_and_get_filename_does_before_3_15_1(
+    def test_get_code_compiles_every_call_and_get_filename_only_before_the_backport(
         self, tmp_path: pathlib.Path, calls: Calls
     ) -> None:
         archive = build(tmp_path / "a.zip", {"mod.py": "X = 1\n"})
@@ -446,8 +448,8 @@ class TestMembersAreReadEveryTime:
 
 class TestImportingThroughSysPath:
     """Each module imported from an archive on `sys.path` is read and decoded
-    twice, once by `find_spec()` and once by `exec_module()`; from 3.15.1 a
-    `.py` member only by `exec_module()`."""
+    twice, once by `find_spec()` and once by `exec_module()`; from 3.14.11 and
+    3.15.1 a `.py` member only by `exec_module()`."""
 
     @pytest.fixture
     def on_path(self, monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[[str], None]]:

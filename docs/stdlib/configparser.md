@@ -42,8 +42,8 @@ that binds one getter per registered converter; the three built-in converters ma
 | `ConfigParser.add_section(section)` | O(1) | O(1) | `DuplicateSectionError` if it exists, `ValueError` for DEFAULT |
 | `ConfigParser.remove_option(section, option)` | O(1) | O(1) | Returns whether the option existed |
 | `ConfigParser.remove_section(section)` | O(1) | O(1) | Returns whether the section existed |
-| `ConfigParser.popitem()` | O(s) | O(s) | Lists every section to take the first; DEFAULT is never removed |
-| `ConfigParser.clear()` | O(s²) | O(s) | One `popitem()` per section; DEFAULT's options stay |
+| `ConfigParser.popitem()` | O(1 + p) | O(1) | p = sections removed from ahead of the first one left, which the scan for it still passes, so emptying a parser with repeated `popitem()` calls is quadratic. Before 3.14.11 and 3.15.3 it lists every section first, a pass over the whole section table, and O(s) space. DEFAULT is never removed |
+| `ConfigParser.clear()` | O(s) | O(s) | Removes the sections of one `sections()` list; before 3.14.11 and 3.15.3, one `popitem()` per section, O(s²). DEFAULT's options stay |
 | `ConfigParser.readfp(fp, filename=None)` | O(c + t) | O(c) | Python 3.11 only; use `read_file()` |
 | `configparser.SafeConfigParser(...)` | O(d) | O(d) | Python 3.11 only; a deprecated alias of `ConfigParser` |
 
@@ -65,7 +65,7 @@ that binds one getter per registered converter; the three built-in converters ma
 | `del proxy[option]` | O(1) | O(1) | `KeyError` for a name only DEFAULT supplies |
 | `option in proxy` | O(1) | O(1) | `has_option()` |
 | `len(proxy)`, iterating a `SectionProxy` | O(o + d) | O(o + d) | Builds `options()` first; the DEFAULT proxy iterates its dictionary directly |
-| `proxy.clear()` | O((o + 1)·(o + d)) + one expansion per option | O(o + d) | One `options()` list per option removed, and each value is fetched, so expanded, first; an expansion error stops it. Names only DEFAULT supplies stay |
+| `proxy.clear()` | O(o + d) | O(o + d) | One `options()` list, then each option is removed without its value being read. Before 3.14.11 and 3.15.3, O((o + 1)·(o + d)) + one expansion per option: one `options()` list per option removed, each value fetched, so expanded, first, and an expansion error stops it. Names only DEFAULT supplies stay |
 
 ### Interpolation
 
@@ -296,10 +296,11 @@ assert reread['db']['url'] == 'postgres://localhost/app'
 
 ## Emptying a Parser
 
-`clear()` is inherited from `MutableMapping` and calls `popitem()` once per section, and each
-`popitem()` lists every remaining section to take the first. That makes it quadratic in the
-section count. Removing the names from one `sections()` list is linear, and a fresh parser is
-O(1).
+From 3.14.11 and 3.15.3, `clear()` removes the names of one `sections()` list, which is linear
+in the section count. Earlier releases inherit `clear()` from `MutableMapping`, which calls
+`popitem()` once per section, and each `popitem()` lists every remaining section to take the
+first: quadratic. Removing the names from one `sections()` list yourself is linear on every
+release, and a fresh parser is O(1).
 
 ```python
 import configparser
@@ -313,7 +314,7 @@ assert config.sections() == []
 assert config.defaults() == {'kept': 'yes'}  # DEFAULT is never removed
 
 config.read_dict({f'section{i}': {'key': str(i)} for i in range(10)})
-config.clear()  # O(s²) - fine for ten sections, not for ten thousand
+config.clear()  # O(s); O(s²) before 3.14.11 and 3.15.3
 assert config.sections() == [] and config.defaults() == {'kept': 'yes'}
 ```
 
@@ -369,7 +370,8 @@ assert config['build'].getlist('Targets') == ['x86_64', 'arm64']  # proxies get 
 - Pass `fallback=` rather than checking `has_option()` first
 - Use `read_dict()` when merging many small sources into a big parser
 - Use `raw=True`, or `RawConfigParser`, for values you do not want expanded
-- Empty a parser from one `sections()` list, or replace it, rather than calling `clear()`
+- Empty a parser from one `sections()` list, or replace it, rather than calling `clear()` on
+  releases before 3.14.11 and 3.15.3
 
 ❌ **Avoid**:
 
@@ -386,6 +388,10 @@ assert config['build'].getlist('Targets') == ['x86_64', 'arm64']  # proxies get 
   `UNNAMED_SECTION` accept options before the first header; `MultilineContinuationError` added
 - **Python 3.14+**: `write()` raises `InvalidWriteError` for a key containing a delimiter or
   matching the section-header pattern; `UnnamedSectionDisabledError` added
+- **Python 3.14.11+ and 3.15.3+**: `ConfigParser.clear()` is linear in the sections and
+  `SectionProxy.clear()` in the options, and `SectionProxy.clear()` no longer expands the values it
+  removes, so a value it cannot expand no longer stops it; `popitem()` no longer lists every
+  section
 
 ## Related Modules
 

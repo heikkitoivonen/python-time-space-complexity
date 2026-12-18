@@ -55,6 +55,7 @@ CAPABILITIES = {
     "remote-debugging": "sys.remote_exec() enabled in the build",
     "sqlite3": "the sqlite3 module's _sqlite3 extension",
     "sqlite-serialize": "SQLite's serialize API",
+    "statx": "os.statx(), which a Linux build without statx() support lacks",
     "symlinks": "permission to create symbolic links",
     "terminfo": "a terminfo entry for TERM",
     "tkinter": "the tkinter module and its Tcl/Tk libraries",

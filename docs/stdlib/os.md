@@ -23,6 +23,7 @@ produced before anything can be done with them.
 | `os.stat(path)` | O(1) | O(1) | One syscall, following symlinks |
 | `os.lstat(path)` | O(1) | O(1) | Describes the link itself |
 | `os.fstat(fd)` | O(1) | O(1) | Describes the open file; no path to resolve, so it still works after the file is unlinked |
+| `os.statx(path, mask, *, flags=0, dir_fd=None, follow_symlinks=True)` | O(1) | O(1) | Python 3.15+, Linux 4.11+ with glibc 2.28+, and only in a build compiled with it: check `hasattr(os, 'statx')`. One syscall. `mask` names the fields wanted; the result's `stx_mask` names the ones the kernel filled, which can be more or fewer. `path` may be an open descriptor. Before 3.15.3, `follow_symlinks=False` is ignored and the call describes the link's target |
 | `os.access(path, mode)` | O(1) | O(1) | `effective_ids=True` needs `os.supports_effective_ids` |
 | `os.path.exists(path)` | O(1) | O(1) | One stat |
 | `os.path.lexists(path)` | O(1) | O(1) | One lstat; true for a broken symlink |
@@ -439,12 +440,51 @@ Every field is one attribute read on a struct sequence.
 | `stat_result.st_birthtime_ns` | O(1) | O(1) | 3.12+ |
 | `stat_result.st_flags` | O(1) | O(1) | BSD and macOS |
 | `stat_result.st_gen` | O(1) | O(1) | BSD |
-| `stat_result.st_rsize` | O(1) | O(1) | macOS |
-| `stat_result.st_creator` | O(1) | O(1) | macOS |
-| `stat_result.st_type` | O(1) | O(1) | macOS |
+| `stat_result.st_rsize`, `stat_result.st_creator`, `stat_result.st_type` | O(1) | O(1) | Classic Mac OS fields, listed in the documentation before 3.14.11 and 3.15.3; no supported build sets them, so reading one raises `AttributeError` |
 | `stat_result.st_fstype` | O(1) | O(1) | Solaris |
 | `stat_result.st_file_attributes` | O(1) | O(1) | Windows |
 | `stat_result.st_reparse_tag` | O(1) | O(1) | Windows |
+
+### statx_result
+
+Python 3.15+. Not a struct sequence: the result holds the kernel's `struct statx` and cannot be indexed or unpacked, and each read converts its field into a Python object again. A field whose `STATX_*` bit is missing from `stx_mask` reads as `None`; the fields marked always present have no bit and are never `None`. A field marked with a kernel header version exists only in a build compiled against headers that new.
+
+| Operation | Time | Space | Notes |
+|-----------|------|-------|-------|
+| `statx_result.stx_mask` | O(1) | O(1) | Always present; the bits of the fields filled, which can differ from the `mask` asked for |
+| `statx_result.stx_mode` | O(1) | O(1) | Type and permission bits |
+| `statx_result.stx_ino` | O(1) | O(1) |  |
+| `statx_result.stx_nlink` | O(1) | O(1) |  |
+| `statx_result.stx_uid` | O(1) | O(1) |  |
+| `statx_result.stx_gid` | O(1) | O(1) |  |
+| `statx_result.stx_size` | O(1) | O(1) | Bytes, without reading the file; for a link, the length of its target |
+| `statx_result.stx_blocks` | O(1) | O(1) |  |
+| `statx_result.stx_blksize` | O(1) | O(1) | Always present |
+| `statx_result.stx_atime` | O(1) | O(1) | Float seconds |
+| `statx_result.stx_btime` | O(1) | O(1) | Creation time, where the filesystem records it |
+| `statx_result.stx_ctime` | O(1) | O(1) |  |
+| `statx_result.stx_mtime` | O(1) | O(1) |  |
+| `statx_result.stx_atime_ns` | O(1) | O(1) | Integer nanoseconds, without the float rounding |
+| `statx_result.stx_btime_ns` | O(1) | O(1) |  |
+| `statx_result.stx_ctime_ns` | O(1) | O(1) |  |
+| `statx_result.stx_mtime_ns` | O(1) | O(1) |  |
+| `statx_result.stx_attributes` | O(1) | O(1) | Always present; `stat.STATX_ATTR_*` bits |
+| `statx_result.stx_attributes_mask` | O(1) | O(1) | Always present; which `stx_attributes` bits the filesystem supports |
+| `statx_result.stx_dev` | O(1) | O(1) | Always present |
+| `statx_result.stx_dev_major` | O(1) | O(1) | Always present |
+| `statx_result.stx_dev_minor` | O(1) | O(1) | Always present |
+| `statx_result.stx_rdev` | O(1) | O(1) | Always present |
+| `statx_result.stx_rdev_major` | O(1) | O(1) | Always present |
+| `statx_result.stx_rdev_minor` | O(1) | O(1) | Always present |
+| `statx_result.stx_mnt_id` | O(1) | O(1) | Kernel headers 5.8+ |
+| `statx_result.stx_dio_mem_align` | O(1) | O(1) | Kernel headers 6.1+ |
+| `statx_result.stx_dio_offset_align` | O(1) | O(1) | Kernel headers 6.1+ |
+| `statx_result.stx_subvol` | O(1) | O(1) | Kernel headers 6.10+ |
+| `statx_result.stx_atomic_write_unit_min` | O(1) | O(1) | Kernel headers 6.11+ |
+| `statx_result.stx_atomic_write_unit_max` | O(1) | O(1) | Kernel headers 6.11+ |
+| `statx_result.stx_atomic_write_segments_max` | O(1) | O(1) | Kernel headers 6.11+ |
+| `statx_result.stx_dio_read_offset_align` | O(1) | O(1) | Kernel headers 6.14+ |
+| `statx_result.stx_atomic_write_unit_max_opt` | O(1) | O(1) | Kernel headers 6.16+ |
 
 ### statvfs_result
 
@@ -653,7 +693,7 @@ prefix live at a time.
   supplementary-group families above
 - **Linux**: `os.eventfd()`, `os.memfd_create()`, `os.timerfd_create()`,
   `os.pidfd_open()`, `os.getrandom()`, `os.splice()`, `os.copy_file_range()`,
-  `os.setns()`, `os.unshare()`
+  `os.setns()`, `os.unshare()`, `os.statx()`
 - **Windows**: `os.startfile()`, `os.add_dll_directory()`, the handle
   inheritance functions, the drive and volume listings, and
   `os.path.isreserved()`. `os.path.normcase()` case-folds here and is O(L),
@@ -699,6 +739,10 @@ prefix live at a time.
   `os.grantpt()`, `os.unlockpt()`, `os.ptsname()` and `os.path.isreserved()`
 - **Python 3.14+**: `os.readinto()` fills a caller-supplied buffer where
   `os.read()` allocates. Adds `os.reload_environ()`
+- **Python 3.15+**: adds `os.statx()` and `os.statx_result` on Linux, in a build
+  compiled with `statx()`
+- **Python 3.15.3+**: `os.statx(..., follow_symlinks=False)` describes a symbolic
+  link itself. 3.15.0 to 3.15.2 ignore the argument and describe the target
 
 ## Related Modules
 

@@ -110,6 +110,14 @@ Not settled by execution:
   follow that convention rather than measuring the kernel, so a row reading
   O(1) for a single-syscall C function is checked for behaviour and for
   independence from the obvious size variable, not for its syscall count.
+* os.statx's follow_symlinks before 3.15.3. The fix, gh-158998, is three
+  lines in Modules/posixmodule.c that add AT_SYMLINK_NOFOLLOW to the flags
+  when follow_symlinks is false; 3.15.0 to 3.15.2 dropped it, so those
+  releases describe the target. No local build of those releases has
+  os.statx, so the test runs only from 3.15.3. The kernel header versions on
+  the statx_result rows are read from the availability notes in
+  Doc/library/os.rst and the HAVE_STRUCT_STATX_* guards beside the getters;
+  the test checks only the fields this build has.
 * os.getgrouplist and os.initgroups resolve through the platform's name
   service. A local file, a directory server over the network and a cache in
   front of either give three different costs for the same call, which is why
@@ -137,9 +145,9 @@ Not settled by execution:
   os.add_dll_directory, os.get_handle_inheritable, os.set_handle_inheritable,
   os.listdrives, os.listvolumes, os.listmounts, os.path.isreserved, the
   Windows stat_result fields (st_file_attributes, st_reparse_tag), the BSD and
-  macOS ones (st_flags, st_gen, st_rsize, st_creator, st_type, st_birthtime,
-  st_birthtime_ns), os.chflags, os.lchflags, os.lchmod and os.plock. The
-  POSIX-only tests below skip on Windows rather than assert.
+  macOS ones (st_flags, st_gen, st_birthtime, st_birthtime_ns), os.chflags,
+  os.lchflags, os.lchmod and os.plock. The POSIX-only tests below skip on
+  Windows rather than assert.
 * The Windows clauses on the realpath, relpath, ismount and normpath rows. The
   counting here wraps os.stat and os.lstat, which ntpath does not call for
   them; tests/test_ntpath_complexity.py counts the nt calls behind ntpath instead.
@@ -1831,6 +1839,127 @@ class TestSingleSyscallOperations:
         assert info.st_size == 7
 
 
+STATX_FIELD_BITS = {
+    "stx_mode": ("STATX_TYPE", "STATX_MODE"),
+    "stx_nlink": ("STATX_NLINK",),
+    "stx_uid": ("STATX_UID",),
+    "stx_gid": ("STATX_GID",),
+    "stx_ino": ("STATX_INO",),
+    "stx_size": ("STATX_SIZE",),
+    "stx_blocks": ("STATX_BLOCKS",),
+    "stx_atime": ("STATX_ATIME",),
+    "stx_atime_ns": ("STATX_ATIME",),
+    "stx_btime": ("STATX_BTIME",),
+    "stx_btime_ns": ("STATX_BTIME",),
+    "stx_ctime": ("STATX_CTIME",),
+    "stx_ctime_ns": ("STATX_CTIME",),
+    "stx_mtime": ("STATX_MTIME",),
+    "stx_mtime_ns": ("STATX_MTIME",),
+    "stx_mnt_id": ("STATX_MNT_ID",),
+    "stx_dio_mem_align": ("STATX_DIOALIGN",),
+    "stx_dio_offset_align": ("STATX_DIOALIGN",),
+    "stx_dio_read_offset_align": ("STATX_DIO_READ_ALIGN",),
+    "stx_subvol": ("STATX_SUBVOL",),
+    "stx_atomic_write_unit_min": ("STATX_WRITE_ATOMIC",),
+    "stx_atomic_write_unit_max": ("STATX_WRITE_ATOMIC",),
+    "stx_atomic_write_segments_max": ("STATX_WRITE_ATOMIC",),
+    "stx_atomic_write_unit_max_opt": ("STATX_WRITE_ATOMIC",),
+}
+
+
+def statx_bit(name: str) -> int:
+    """A STATX_* constant; typeshed has none at the 3.11 floor pyright checks."""
+    return getattr(os, name)
+
+
+STATX_ALWAYS_PRESENT = (
+    "stx_mask",
+    "stx_blksize",
+    "stx_attributes",
+    "stx_attributes_mask",
+    "stx_dev",
+    "stx_dev_major",
+    "stx_dev_minor",
+    "stx_rdev",
+    "stx_rdev_major",
+    "stx_rdev_minor",
+)
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "statx"), reason="missing statx: this build was compiled without statx()"
+)
+@pytest.mark.skipif(sys.version_info < (3, 15), reason="os.statx is 3.15+")
+@pytest.mark.skipif(sys.platform != "linux", reason="statx(2) is a Linux system call")
+class TestStatx:
+    """`os.statx()` and `os.statx_result`: one call, fields converted on each read."""
+
+    @staticmethod
+    def statx(path: Any, mask: int, **kwargs: Any) -> Any:
+        return getattr(os, "statx")(path, mask, **kwargs)  # noqa: B009 - typeshed 3.15+
+
+    def test_a_field_is_none_exactly_when_its_bit_is_missing(self, tmp_path: pathlib.Path) -> None:
+        target = tmp_path / "f.txt"
+        target.write_bytes(b"x" * 5000)
+        for mask_name in ("STATX_SIZE", "STATX_BASIC_STATS", "STATX_BTIME"):
+            result = self.statx(target, statx_bit(mask_name))
+            filled = result.stx_mask
+            checked = 0
+            for field, bits in STATX_FIELD_BITS.items():
+                if not hasattr(result, field):
+                    continue  # built against kernel headers too old for it
+                has_bit = any(filled & statx_bit(bit) for bit in bits)
+                value = getattr(result, field)
+                assert (value is None) is (not has_bit), (mask_name, field, value)
+                checked += 1
+            assert checked >= 15
+            for field in STATX_ALWAYS_PRESENT:
+                assert isinstance(getattr(result, field), int), field
+        assert self.statx(target, statx_bit("STATX_SIZE")).stx_size == 5000
+
+    def test_the_result_is_not_a_sequence(self, tmp_path: pathlib.Path) -> None:
+        target = tmp_path / "f.txt"
+        target.write_text("x", encoding="utf-8")
+        result = self.statx(target, statx_bit("STATX_BASIC_STATS"))
+        assert not isinstance(result, tuple)
+        with pytest.raises(TypeError):
+            result[0]
+        with pytest.raises(TypeError):
+            tuple(result)
+        assert result.stx_mtime_ns is not None
+        assert result.stx_mtime_ns > 2**40, "a nanosecond timestamp is far past any int cache"
+        assert result.stx_mtime_ns is not result.stx_mtime_ns, "converted again on each read"
+        assert result.stx_mtime_ns == result.stx_mtime_ns
+
+    def test_a_descriptor_describes_the_open_file(self, tmp_path: pathlib.Path) -> None:
+        target = tmp_path / "f.txt"
+        target.write_bytes(b"abc")
+        fd = os.open(target, os.O_RDONLY)
+        try:
+            by_fd = self.statx(fd, statx_bit("STATX_SIZE") | statx_bit("STATX_INO"))
+        finally:
+            os.close(fd)
+        by_path = self.statx(target, statx_bit("STATX_SIZE") | statx_bit("STATX_INO"))
+        assert (by_fd.stx_size, by_fd.stx_ino) == (3, by_path.stx_ino)
+
+    @pytest.mark.skipif(
+        sys.version_info < (3, 15, 3), reason="follow_symlinks=False is ignored before 3.15.3"
+    )
+    def test_follow_symlinks_false_describes_the_link(self, tmp_path: pathlib.Path) -> None:
+        target = tmp_path / "target.txt"
+        target.write_bytes(b"x" * 5000)
+        link = tmp_path / "link"
+        link.symlink_to(target)
+        mask = statx_bit("STATX_TYPE") | statx_bit("STATX_SIZE")
+
+        followed = self.statx(link, mask)
+        own = self.statx(link, mask, follow_symlinks=False)
+
+        assert stat_module.S_ISREG(followed.stx_mode) and followed.stx_size == 5000
+        assert stat_module.S_ISLNK(own.stx_mode)
+        assert own.stx_size == len(os.fsencode(str(target))), "a link's size is its target path"
+
+
 class TestDescriptorOperations:
     """The descriptor tables: byte counts where the rows carry one."""
 
@@ -1871,6 +2000,14 @@ class TestDescriptorOperations:
         assert (by_descriptor.st_ino, by_descriptor.st_dev) == (by_path.st_ino, by_path.st_dev)
         assert by_descriptor.st_size == 10
         assert by_descriptor.st_nlink == 0, "the file has no name left"
+
+    def test_the_classic_mac_os_fields_are_never_set(self, tmp_path: pathlib.Path) -> None:
+        """`st_rsize`, `st_creator`, `st_type`: documented, but no build sets them."""
+        result = os.stat(tmp_path)
+
+        for name in ("st_rsize", "st_creator", "st_type"):
+            with pytest.raises(AttributeError):
+                getattr(result, name)
 
     @pytest.mark.skipif(not hasattr(os, "readinto"), reason="os.readinto is 3.14+")
     def test_readinto_fills_the_callers_buffer(self, tmp_path: pathlib.Path) -> None:

@@ -12,7 +12,9 @@ Measurement scope:
 
 * `Parse()` fed 4,096-byte pieces peaks under 100 KB for 20,000 and for
   200,000 flat elements, while one `Parse()` of the 200,000-element document
-  peaks above its 800,007 bytes. Fed the same way, 20,000 nested elements
+  peaks above its 800,007 bytes with an Expat before 2.11.0 and under 100 KB
+  from 2.11.0, which reads a parser's first `Parse()` call in place, up to
+  1 MiB of it. Larger documents and later calls are not measured. Fed the same way, 20,000 nested elements
   peak more than 10x above 20,000 flat ones, which is the d term.
   `ParseFile()` over 200,000 elements peaks under 100 KB. A parser given
   `isfinal=True` raises `ExpatError` ("parsing finished") on the next call.
@@ -163,11 +165,16 @@ class TestParseHoldsThePieceAndTheOpenElements:
         assert peak_bytes(lambda: feed(small)) < 100_000
         assert peak_bytes(lambda: feed(large)) < 100_000
 
-    def test_one_parse_holds_its_data(self) -> None:
+    def test_one_parse_copies_its_data_before_expat_2_11(self) -> None:
         document = flat(200_000)
         parse_whole(flat(10))
 
-        assert peak_bytes(lambda: parse_whole(document)) > len(document)
+        peak = peak_bytes(lambda: parse_whole(document))
+
+        if pyexpat.version_info >= (2, 11, 0):
+            assert peak < 100_000, f"{len(document)} bytes read in place peaked at {peak}"
+        else:
+            assert peak > len(document), f"{len(document)} bytes copied peaked at {peak}"
 
     def test_open_elements_are_held(self) -> None:
         feed(flat(10))

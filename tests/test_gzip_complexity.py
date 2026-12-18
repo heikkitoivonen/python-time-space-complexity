@@ -2,7 +2,8 @@
 
 The page prices gzip in the bytes that go in and come out: one-shot calls hold
 the whole result, `decompress()` recopies the rest of its input per member from
-3.11, and a `GzipFile` decompresses as it is read, emulates `seek()` by
+3.11 up to 3.14.10 and 3.15.2 and reads members in O(n + m) from 3.14.11 and
+3.15.3, and a `GzipFile` decompresses as it is read, emulates `seek()` by
 decompressing, and passes compressed output on as zlib's buffers fill. Space is
 settled by traced allocation, laziness and seeking by a `BytesIO` that counts
 the bytes taken from it, the multi-member cost by a `zlib` proxy that counts
@@ -18,10 +19,13 @@ Measurement scope:
   the header's mtime is 0 unless one is passed, and two calls return equal
   bytes; before 3.14 it is the current time.
 * `decompress()` of one 10,000,000-byte member peaks above 5 MB. Over 1,000
-  concatenated members of 4,000 random bytes, it hands the decompressors it
-  creates more than s·n/4 bytes, where n is the input's length. A `GzipFile` over the
-  same input hands them at most n plus one read buffer (`READ_BUFFER_SIZE`,
-  128 KiB, from 3.12; `io.DEFAULT_BUFFER_SIZE`, 8 KiB, before) per member.
+  and 4,000 concatenated 21-byte members of one byte each, the bytes it hands
+  the decompressors it creates grow more than 12x for the 4x step up to
+  3.14.10 and 3.15.2 (x16 measured: every member recopies the rest), and less
+  than 6x from 3.14.11 and 3.15.3 (x4 measured). Member size is not varied.
+  A `GzipFile` over 1,000 members of 4,000 random bytes hands them at most n,
+  the input's length, plus one read buffer (`READ_BUFFER_SIZE`, 128 KiB,
+  from 3.12; `io.DEFAULT_BUFFER_SIZE`, 8 KiB, before) per member.
   Garbage and trailing bytes that are not a member raise `BadGzipFile`, a
   corrupted CRC or length raises it, as does a member cut to its first byte;
   one cut after two or five bytes, or three short of its end, raises
@@ -74,12 +78,16 @@ Not settled here:
   `flush()`, `close()` and `tell()` rest on those constants, and are not
   timed. `peek()` and the read and seek bounds also rest on the page's
   assumption that compressed bytes produce output.
-* The O(n) term in one-member `decompress()` space from 3.11 is the copy
-  `data[fp.tell():]` in Lib/gzip.py; it only matters for a member whose
+* The O(n) term in one-member `decompress()` space from 3.11 is the copy of
+  the input after the header that Lib/gzip.py hands its decompressor,
+  `data[fp.tell():]` up to 3.14.10 and 3.15.2 and a `BytesIO.read()` of the
+  whole rest from 3.14.11 and 3.15.3; it only matters for a member whose
   compressed bytes produce little output, which is not measured.
 * That the multi-member proxies' counts are copies, rather than views, is
   read from `decompress()` slicing `data[fp.tell():]` and
-  `do.unused_data[8:]` in Lib/gzip.py; the tests count bytes handed over.
+  `do.unused_data[8:]` in Lib/gzip.py up to 3.14.10 and 3.15.2, and reading
+  `BytesIO` chunks from 3.14.11 and 3.15.3; the tests count bytes handed
+  over.
 * Bounds are in the bytes that go in and come out. Input whose compressed
   bytes produce no output - many empty members, or long runs of zero padding
   - costs time in the bytes passed over and is outside those bounds.
@@ -112,6 +120,7 @@ import pytest
 PAGE = pathlib.Path(__file__).parent.parent / "docs" / "stdlib" / "gzip.md"
 EXPECTED_BLOCKS = 5
 READ_BUFFER = getattr(gzip, "READ_BUFFER_SIZE", io.DEFAULT_BUFFER_SIZE)
+LINEAR_MULTI_MEMBER = sys.version_info >= (3, 15, 3) or (3, 14, 11) <= sys.version_info < (3, 15)
 
 
 def best_ns(func: Callable[[], Any], repeats: int = 3, inner: int = 1) -> float:
@@ -268,9 +277,10 @@ class TestOneShotCompress:
 
 
 class TestDecompress:
-    """`decompress(data)` | O(n + m) | O(n + m) for one member, and O(s·n + m)
-    over s concatenated members from 3.11; a `GzipFile` recopies at most one
-    read buffer per member."""
+    """`decompress(data)` | O(n + m) | O(n + m) for one member; over s
+    concatenated members O(n + m) from 3.14.11 and 3.15.3 and O(s·n + m)
+    before, from 3.11. A `GzipFile` recopies at most one read buffer per
+    member."""
 
     MEMBERS = 1_000
 
@@ -286,19 +296,23 @@ class TestDecompress:
         assert len(payload) < 20_000
         assert peak > 5_000_000, f"a 10 MB result peaked at {peak} bytes"
 
-    def test_every_member_recopies_the_rest_of_the_input(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        data = self.members
-        counter = FedZlib()
-        monkeypatch.setattr(gzip, "zlib", counter)
+    def test_multi_member_cost_follows_the_version(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        member = gzip.compress(b"x", mtime=0)
 
-        assert gzip.decompress(data) == random_bytes(4_000) * self.MEMBERS
+        def fed(members: int) -> int:
+            counter = FedZlib()
+            monkeypatch.setattr(gzip, "zlib", counter)
+            assert gzip.decompress(member * members) == b"x" * members
+            monkeypatch.undo()
+            return counter.fed
 
-        n = len(data)
-        assert counter.fed > self.MEMBERS * n // 4, (
-            f"{self.MEMBERS} members of {n} bytes fed {counter.fed}; linear would be ~{n}"
-        )
+        small, large = fed(1_000), fed(4_000)
+
+        ratio = large / small
+        if LINEAR_MULTI_MEMBER:
+            assert ratio < 6, f"4x the members fed x{ratio:.2f} the bytes; linear is ~x4"
+        else:
+            assert ratio > 12, f"4x the members fed x{ratio:.2f} the bytes; s·n is ~x16"
 
     def test_a_gzipfile_recopies_up_to_one_buffer_per_member(
         self, monkeypatch: pytest.MonkeyPatch

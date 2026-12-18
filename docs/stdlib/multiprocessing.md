@@ -186,7 +186,7 @@ call `TerminateProcess()` and `interrupt()` is unavailable, there is no resource
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `multiprocessing.shared_memory.ShareableList(sequence=None, *, name=None)` | O(z) | O(z) | Packs every item into a new block of z bytes, which grows with the item count and the str and bytes lengths; attaching by `name` is O(e) |
-| `ShareableList[i]`, `ShareableList[i] = x` | O(1) | O(1) | A str or bytes slot costs its size, fixed when the list is built at the next multiple of 8 above the item's encoded length; a longer value raises `ValueError`. The list's length is fixed |
+| `ShareableList[i]`, `ShareableList[i] = x` | O(1) | O(1) | A str or bytes slot costs its size, fixed when the list is built: from 3.14.11 and 3.15.3 the smallest multiple of 8 that holds the item's encoded bytes; before, the next multiple of 8 above its length in characters, which can cut a non-ASCII str short when it is packed. A longer value raises `ValueError`. The list's length is fixed |
 | `len(ShareableList)` | O(1) | O(1) | |
 | `ShareableList.count(value)`, `ShareableList.index(value)` | O(z) | O(1) | Read the items one at a time, `index()` up to the first match |
 | `ShareableList.format` | O(e) | O(e) | A new string of every item's struct format |
@@ -553,6 +553,7 @@ if __name__ == "__main__":
 - **Python 3.13+**: `Pool()` defaults to `os.process_cpu_count()` workers; `SharedMemory` takes `track=False`
 - **Python 3.14+**: The default start method on POSIX other than macOS is `forkserver`, not `fork`; `Process.interrupt()`, `Lock.locked()`, `RLock.locked()`, `Semaphore.locked()` and `SyncManager.set()` added
 - **Python 3.14.9+ and 3.15.1+**: The default start method is chosen on first use; on POSIX other than macOS it is `forkserver` only when a temporary file can be created, and `spawn` otherwise
+- **Python 3.14.11+ and 3.15.3+**: A `ShareableList` str or bytes slot is the smallest multiple of 8 holding the item's encoded bytes, so a non-ASCII str is no longer cut short and an item whose length is a multiple of 8 gets no spare 8 bytes
 
 ## Related Modules
 

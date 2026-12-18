@@ -22,7 +22,7 @@ at a cost outside them.
 |-----------|------|-------|-------|
 | `gzip.compress(data, compresslevel=9, *, mtime=0)` | O(m) | O(n) | Linear at every level; the level changes the constant, not the growth. Memory follows the output, not the input |
 | `gzip.decompress(data)` | O(n + m) | O(n + m) | One member. m can be far larger than n |
-| `gzip.decompress(data)` over s concatenated members | O(s·n + m) | O(n + m) | Each member after the first copies the rest of the input again; a `GzipFile` over the same bytes recopies at most one read buffer per member |
+| `gzip.decompress(data)` over s concatenated members | O(n + m) from 3.14.11 and 3.15.3; O(s·n + m) before | O(n + m) | Earlier releases copy the rest of the input again for each member after the first. A `GzipFile` over the same bytes recopies at most one read buffer per member |
 
 ### GzipFile
 
@@ -78,10 +78,10 @@ assert total == 10_000_000
 
 ## Concatenated Members
 
-A gzip file may hold several members one after another: appending to a file adds one, and so
-does concatenating two files. `decompress()` reads them all, but it hands each member the rest
-of the input as a fresh copy, so it costs O(s·n). A `GzipFile` reads the same
-bytes a buffer at a time and recopies at most one buffer per member.
+A gzip file may hold several members one after another: appending to a file adds one, and so does
+concatenating two files. `decompress()` reads them all in O(n + m) from 3.14.11 and 3.15.3. Earlier
+releases hand each member the rest of the input as a fresh copy, so they cost O(s·n + m). A
+`GzipFile` reads the same bytes a buffer at a time and recopies at most one buffer per member.
 
 ```python
 import gzip
@@ -93,7 +93,7 @@ with gzip.GzipFile(fileobj=target, mode="wb") as f:
 with gzip.GzipFile(fileobj=target, mode="ab") as f:  # appends a second member
     f.write(b"second")
 
-assert gzip.decompress(target.getvalue()) == b"first second"  # O(s·n + m)
+assert gzip.decompress(target.getvalue()) == b"first second"  # O(n + m) from 3.14.11, 3.15.3
 
 target.seek(0)
 with gzip.GzipFile(fileobj=target) as f:
@@ -191,8 +191,8 @@ assert size == 4_000_000
 - Read a large file in chunks or lines, so memory follows the chunk rather than m
 - Decompress untrusted input through `GzipFile` reads of bounded size, or a `zlib` decompressor
   with `max_length`, since m can be far larger than n
-- Read inputs of many concatenated members through `GzipFile`, which recopies one buffer per
-  member where `decompress()` recopies the rest of the input
+- Before 3.14.11 and 3.15.3, read inputs of many concatenated members through `GzipFile`, which
+  recopies one buffer per member where `decompress()` recopies the rest of the input
 - Call `flush()` when another process must be able to read what has been written so far
 
 ❌ **Avoid**:
@@ -202,13 +202,16 @@ assert size == 4_000_000
 
 ## Version Notes
 
-- **Python 3.11+**: `decompress()` decodes each member itself and copies the rest of the input
-  per member, so s members cost O(s·n + m); on 3.10 it reads through a `GzipFile` in O(n + m)
+- **Python 3.11+**: `decompress()` decodes each member itself; on 3.10 it reads through a
+  `GzipFile` in O(n + m). Up to 3.14.10 and 3.15.2, 3.13.18 and the older lines included, it
+  copies the rest of the input per member, so s members cost O(s·n + m)
 - **Python 3.13+**: `GzipFile.mode` is `'rb'` or `'wb'`; before, it is the integer
   `gzip.READ` or `gzip.WRITE`
 - **Python 3.14+**: `compress()` writes an mtime of 0 by default, so equal input gives equal
   output; before, it writes the current time
 - **Python 3.14+**: The module is also available as `compression.gzip`
+- **Python 3.14.11+ and 3.15.3+**: `decompress()` no longer recopies the rest of the input per
+  member, so s members cost O(n + m)
 
 ## Related Modules
 

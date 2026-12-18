@@ -208,7 +208,7 @@ values.
 |-----------|------|-------|-------|
 | `BaseCookie()`, `SimpleCookie()` | O(1) | O(1) | With no argument |
 | `BaseCookie(rawdata)`, `SimpleCookie(rawdata)` | `load()` | `load()` | A non-empty argument is loaded during construction, at that row's cost |
-| `BaseCookie.load(rawdata)` | O(n) | O(n) | n = the header's length. The string is parsed into pending items and applied only once parsing finished, so a value the *parser* refuses leaves the object untouched. Two endings do not: junk the pattern cannot match ends the parse quietly and applies what came before it, and a name `Morsel.set` rejects raises `CookieError` part way through applying |
+| `BaseCookie.load(rawdata)` | O(n) | O(n) | n = the header's length. The string is parsed into pending items and applied only once parsing finished, so a value the *parser* refuses leaves the object untouched. Two endings do not: junk the pattern cannot match ends the parse quietly and applies what came before it, and a name `Morsel.set` rejects raises `CookieError` part way through applying, as from 3.14.11 and 3.15.3 does a quoted attribute value other than `comment` holding a `;` |
 | `BaseCookie[name]` | O(1) | O(1) | Dict lookup |
 | `BaseCookie[name] = value` | O(v) | O(v) | Encodes the value through `value_encode` |
 | `BaseCookie.output(attrs, header, sep)` | O(c·L·log c + c·v) | O(c·v) | c = cookies held, L = the longest name, v = one rendered cookie's length; the items are sorted by name first, so output is alphabetical rather than in insertion order |
@@ -219,17 +219,19 @@ values.
 
 One cookie: its value plus the reserved attributes. From 3.11.15, 3.12.13, 3.13.12 and 3.14.3,
 and on 3.15, every write below scans the values it is given for control characters and refuses
-them; earlier patch releases store them unscanned.
+them; earlier patch releases store them unscanned. From 3.14.11 and 3.15.3, the writes to a single
+attribute - `Morsel[attr] = value`, `setdefault()` and `update()` - also refuse a `;` in any
+attribute but `comment`.
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `Morsel()` | O(1) | O(1) | Every reserved key is created empty, so the key set is fixed and no accessor below grows with anything |
 | `Morsel.set(key, val, coded_val)` | O(len(key) + v) | O(len(key)) | Checks the name against the reserved set, lowercasing it to do so, and against the legal-character set, and scans all three strings for control characters. The values are then stored by reference; the space is the lowercased name |
-| `Morsel[attr] = value` | O(v) | O(1) | Only a reserved attribute; any other key raises `CookieError`. The value is scanned for control characters, which are refused |
+| `Morsel[attr] = value` | O(v) | O(1) | Only a reserved attribute; any other key raises `CookieError`. The value is scanned for control characters, which are refused, and from 3.14.11 and 3.15.3 for a `;`, refused in every attribute but `comment` |
 | `Morsel.isReservedKey(K)` | O(len(K)) | O(len(K)) | Lowercases the key, then looks it up; the lookup is the O(1) part, and nothing here follows how many cookies exist |
 | `Morsel.output(attrs, header)`, `Morsel.js_output(attrs)`, `Morsel.OutputString(attrs)` | O(v) | O(v) | The value plus the reserved keys that were set, of which there is a fixed number. `js_output` is deprecated in Python 3.15 |
 | `Morsel.copy()` | O(1) | O(1) | A new `Morsel` over the fixed key set, independent of the original |
-| `Morsel.update(values)` | O(u·v) | O(u) | u = entries supplied, which are collected into a dict before any key is checked, so an invalid batch is allocated before it is refused; each value is scanned for control characters |
+| `Morsel.update(values)` | O(u·v) | O(u) | u = entries supplied, which are collected into a dict before any key is checked, so an invalid batch is allocated before it is refused; each value is scanned for control characters, and from 3.14.11 and 3.15.3 for a `;` |
 | `Morsel.setdefault(key, val)` | O(v) | O(1) | Validates the key and scans the value for control characters, then behaves as `dict.setdefault`. On a morsel that still has its full key set it never stores, because every reserved key already exists as an empty string; after `del morsel['domain']` it does |
 | `Morsel.key`, `Morsel.value`, `Morsel.coded_value` | O(1) | O(1) | The name, the decoded value, and the value as it appears in the header |
 | `Morsel.expires`, `Morsel.path`, `Morsel.comment`, `Morsel.domain`, `Morsel.secure`, `Morsel.httponly`, `Morsel.samesite`, `Morsel.version`, `Morsel.partitioned` | O(1) | O(1) | Reserved *keys*, read as `morsel['path']`: unlike `key`, `value` and `coded_value` they are not attributes, and `morsel.path` raises AttributeError. `max-age` is a key too, spelled with the dash. `partitioned` is Python 3.14+ |
@@ -461,9 +463,11 @@ as it was rather than holding the pairs that preceded the problem.
 That is not the same as all-or-nothing, and two endings break it. When the
 pattern simply stops matching, parsing ends quietly and everything gathered so
 far is applied, so trailing junk leaves a partly filled object. And a name that
-survives the parser but that `Morsel.set` refuses raises `CookieError` while the
-items are being applied, after the earlier ones already landed. Check what you
-got rather than assuming the whole string arrived.
+survives the parser but that `Morsel.set` refuses raises `CookieError` while
+the items are being applied, after the earlier ones already landed; from
+3.14.11 and 3.15.3 so does an attribute value other than `comment` that the
+parser accepts in quotes but that holds a `;`, such as `Path="/a;b"`. Check
+what you got rather than assuming the whole string arrived.
 
 ```python
 from http.cookies import SimpleCookie
@@ -563,6 +567,7 @@ assert policy.allowed_domains() is None               # nothing restricted
 - **Python 3.12+**: `HTTPStatus.is_success` and its four siblings; `HTTPConnection.get_proxy_response_headers()`; `SimpleHTTPRequestHandler.index_pages`
 - **Python 3.13+**: `CGIHTTPRequestHandler` is deprecated; it is removed in Python 3.15
 - **Python 3.14+**: `HTTPSServer` and `ThreadingHTTPSServer`; `Morsel.partitioned`
+- **Python 3.14.11+ and 3.15.3+**: setting a `Morsel` attribute other than `comment` to a value containing `;` raises `CookieError`, through `[attr] =`, `setdefault()` or `update()`
 - **Python 3.15+**: `CGIHTTPRequestHandler` is removed; the blank line ending a header block no longer counts toward the 100-line cap, so 100 headers parse; `HTTPConnection(max_response_headers=...)` sets that cap per connection; `SimpleHTTPRequestHandler.default_content_type` and `extra_response_headers`; `BaseCookie.js_output()` and `Morsel.js_output()` are deprecated
 
 ## Related Documentation

@@ -156,7 +156,7 @@ Python 3.13 and earlier only; both classes were removed in 3.14.
 |-----------|------|-------|-------|
 | `urllib.robotparser.RobotFileParser(url='')`, `RobotFileParser.set_url(url)` | O(n) | O(n) | Nothing is fetched |
 | `RobotFileParser.read()` | O(s) + round trip | O(s) | Fetches the whole file, then parses it; a 401 or 403 disallows everything, another 4xx allows everything |
-| `RobotFileParser.parse(lines)` | O(s) | O(s) | On 3.13.14+ and 3.14.5+, a user-agent listed in g separate one-rule groups is merged one group at a time, O(g²); give each agent one group |
+| `RobotFileParser.parse(lines)` | O(s) | O(s) | On 3.13.14+, 3.14.5 to 3.14.10 and 3.15.0 to 3.15.2, a user-agent listed in g separate one-rule groups is merged one group at a time, O(g²), and a group naming the same agent k times keeps k copies of its r rules, O(k²·r) time and O(k·r) space, which a lookup then checks; give each agent one group, named once. From 3.14.11 and 3.15.3 both are O(s) |
 | `RobotFileParser.can_fetch(useragent, url)` | O(g + n·(r + 1)) | O(n) | `False` until `read()` or `parse()` has run. A wildcard rule is a regular-expression match rather than a prefix test |
 | `RobotFileParser.crawl_delay(useragent)`, `RobotFileParser.request_rate(useragent)` | O(g) | O(1) | `None` until the file has been read, or when the group sets no value |
 | `RobotFileParser.site_maps()` | O(1) | O(1) | The stored list itself, or `None` when there is none |
@@ -461,8 +461,8 @@ assert rebuilt == 'https://example.com/search?q=python&page=2'
 - Iterating the lines of a response that may have no line breaks: each line is held whole
 - A cookie jar that only grows: every request checks every domain in it
 - A `data:` URL for a large payload - it is decoded in full before `urlopen()` returns
-- Repeating a user-agent across many groups in `robots.txt` - merging them is quadratic on the
-  releases that merge
+- Repeating a user-agent across many groups in `robots.txt` - merging them is quadratic on
+  3.13.14+, 3.14.5 to 3.14.10 and 3.15.0 to 3.15.2
 
 ## Version Notes
 
@@ -476,6 +476,8 @@ assert rebuilt == 'https://example.com/search?q=python&page=2'
   rules, the longest matching rule wins with `Allow` taking ties, and groups naming the same agent
   are merged. Earlier releases, and 3.11 and 3.12, match literal prefixes and use the first group
   and the first rule that apply
+- **Python 3.14.11+ and 3.15.3+**: `RobotFileParser.parse()` merges the groups naming one agent in
+  linear time, and a group that names an agent more than once keeps one copy of its rules
 
 ## Related Modules
 

@@ -60,6 +60,7 @@ for a peer, the operating system, or the clock. The wait is not priced.
 | `AbstractEventLoopPolicy.set_child_watcher(watcher)` | O(h) | O(1) | Python 3.13 and earlier; closes the watcher it replaces |
 | `asyncio.EventLoop` | O(1) | O(1) | Python 3.13+; the platform's loop class, `SelectorEventLoop` on Unix |
 | `asyncio.AbstractEventLoop` | - | - | The interface the loop classes implement; defines no bounds of its own |
+| `asyncio.BaseEventLoop` | - | - | The partial implementation of `AbstractEventLoop` that every loop class asyncio ships derives from, and a base for a custom loop. The scheduling, task and executor rows below price its methods; the platform subclass supplies the socket reads and writes, and a selector loop the file-descriptor watchers |
 
 ### AbstractEventLoop scheduling
 

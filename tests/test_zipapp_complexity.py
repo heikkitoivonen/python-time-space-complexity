@@ -45,10 +45,10 @@ Measurement scope:
   3.13.3 sorts before opening it and checks for an existing target.
 * The compile at every start is a subprocess per archive that replaces
   `builtins.compile` before importing the package. Each `.py` member imported
-  compiles twice before 3.15.1: `zipimporter.get_filename()` compiles the
-  member to learn its path while the spec is being built, and `get_code()`
-  compiles it again to execute it. From 3.15.1 `get_filename()` finds it by
-  name, and it compiles once. The same tree packed after
+  compiles twice before 3.14.11 and 3.15.1: `zipimporter.get_filename()`
+  compiles the member to learn its path while the spec is being built, and
+  `get_code()` compiles it again to execute it. From 3.14.11 and 3.15.1
+  `get_filename()` finds it by name, and it compiles once. The same tree packed after
   `compileall.compile_dir(legacy=True)` with timestamp invalidation compiles
   nothing; editing one source after compiling makes that one member compile
   again and the other not; and the same bytecode packed under `__pycache__`
@@ -571,8 +571,9 @@ def imports_from(archive: pathlib.Path) -> tuple[list[str], int, int]:
     return compiled, inflations, value
 
 
-# gh-141276: from 3.15.1 zipimport's get_filename() no longer compiles a source member.
-COMPILES_PER_IMPORT = 1 if sys.version_info >= (3, 15, 1) else 2
+# gh-141276: from 3.14.11 and 3.15.1 zipimport's get_filename() no longer compiles a source member.
+COMPILES_ONCE = sys.version_info >= (3, 15, 1) or (3, 14, 11) <= sys.version_info < (3, 15)
+COMPILES_PER_IMPORT = 1 if COMPILES_ONCE else 2
 BOTH = ["/pkg/__init__.py"] * COMPILES_PER_IMPORT + ["/pkg/helper.py"] * COMPILES_PER_IMPORT
 
 

@@ -35,7 +35,7 @@ token split across `Parse()` calls until the token is complete.
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `xmlparser.Parse(data, isfinal=False)` | O(c) amortized | O(c + d) | Amortized over the calls that feed one document, with internal entities counted after expansion: a short call can complete a long token held from earlier calls. Fed in pieces, the parser holds one piece and the open elements, not the document. After `isfinal=True` the parser is finished, and a further call raises `ExpatError` |
+| `xmlparser.Parse(data, isfinal=False)` | O(c) amortized | O(c + d) | Amortized over the calls that feed one document, with internal entities counted after expansion: a short call can complete a long token held from earlier calls. Fed in pieces, the parser holds one piece and the open elements, not the document. With Expat 2.11.0+ the data of a parser's first call, up to 1 MiB, is read in place rather than copied. After `isfinal=True` the parser is finished, and a further call raises `ExpatError` |
 | `xmlparser.ParseFile(file)` | O(n) | O(d) | Reads `file` 2,048 bytes at a time until it is exhausted |
 | `xmlparser.StartElementHandler` | O(a) per element | O(a) | Receives a new attribute dict per element; `ordered_attributes` makes it a flat list |
 | `xmlparser.CharacterDataHandler` | O(c) per call | O(c) | A text run arrives in several calls, split at newlines and entity references, unless `buffer_text` is set |
@@ -90,9 +90,12 @@ assert events == [
 
 ### Feeding a Large Document in Pieces
 
-One `Parse()` over a whole document holds the whole document while it runs. Fed in pieces, the
-parser holds the current piece, the open elements and any token still incomplete, so memory follows
-the piece size and the depth. `ParseFile()` does the same from a file.
+One `Parse()` over a whole document needs all of it in memory at once, and Expat copies it into a
+buffer of its own; from Expat 2.11.0 a parser's first `Parse()` call is read in place instead, up to
+1 MiB of it, and afterwards Expat keeps only its context bytes (1,024 in the bundled build) and any
+token left incomplete. Fed in pieces, the parser holds the current piece, the open elements and any
+token still incomplete, so memory follows the piece size and the depth. `ParseFile()` does the same
+from a file.
 
 ```python
 import io
@@ -287,6 +290,9 @@ if hasattr(parser, 'SetAllocTrackerActivationThreshold'):
 - **Python 3.13+, 3.12.3+, 3.11.9+, 3.10.14+**: Added `SetReparseDeferralEnabled()` and
   `GetReparseDeferralEnabled()`. Deferral itself needs Expat 2.6+; a build linking an older Expat
   rescans a split token on every `Parse()` call
+- **Python 3.14.11+ and 3.15.3+**: the bundled Expat is 2.11.0, which reads a parser's first
+  `Parse()` call in place, up to 1 MiB of it, instead of copying it. A build that links the
+  system's Expat follows that Expat's version; `pyexpat.version_info` names it
 - **All Python 3**: `SetBillionLaughsAttackProtection*()` and `SetAllocTracker*()` exist only where
   the Python release and its linked Expat both provide them, which varies by patch release and build
 

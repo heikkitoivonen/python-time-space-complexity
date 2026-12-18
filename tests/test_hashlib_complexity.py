@@ -56,8 +56,8 @@ Measurement scope:
   `seek(100)` it matches the bytes from 100. A `BytesIO` whose `bytes` the
   caller still references peaks over 8 MB on the first call and under 50 KB
   on the second; one holding the only reference, and one that was written,
-  peak under 50 KB; a `BytesIO` is hashed whole after a seek. A `StringIO`
-  raises `ValueError`.
+  peak under 50 KB; after a seek, a `BytesIO` is hashed from its position on
+  3.14.11+ and 3.15.3+ and whole before. A `StringIO` raises `ValueError`.
 * The GIL claim is a timing test on a machine with at least two CPUs in its
   affinity mask: four threads each making one `update()` of 16 MB finish in
   under 0.8x the sequential time, and four threads each making 8,000 updates
@@ -110,6 +110,9 @@ Not settled here:
 * The measurements hold the algorithm at SHA-256 (BLAKE2b for its own rows
   and SHAKE128 for the XOF rows), the SHAKE input at 4 bytes, and the
   `hash_name` of `pbkdf2_hmac()` at 'sha256'.
+* An object with `getbuffer()` that is not a `BytesIO`: from 3.14.11 and
+  3.15.3 `file_digest()` reads it through `readinto()`, before through its
+  buffer. The page does not price that case and no test passes one.
 """
 
 from __future__ import annotations
@@ -557,7 +560,8 @@ class CountingFile:
 
 class TestFileDigest:
     """`file_digest(fileobj, digest)` | O(n) | O(1): one fixed buffer from the
-    current position; a `BytesIO` is hashed whole from its own buffer."""
+    current position; a `BytesIO` is hashed from its own buffer, whole before
+    3.14.11 and 3.15.3."""
 
     SIZE = 8 * 2**20
 
@@ -600,12 +604,17 @@ class TestFileDigest:
         assert 200_000 < peak < 1_000_000, f"an 8 MB file peaked at {peak} bytes"
         assert counting.calls == self.SIZE // 2**18 + 1, f"{counting.calls} readinto() calls"
 
-    def test_a_bytesio_is_hashed_whole_whatever_its_position(self) -> None:
+    def test_a_bytesio_is_hashed_from_its_position_on_new_releases(self) -> None:
+        from_position = sys.version_info >= (3, 15, 3) or (3, 14, 11) <= sys.version_info < (3, 15)
         payload = os.urandom(1_000)
         buffer = io.BytesIO(payload)
         buffer.seek(100)
 
-        assert file_digest(buffer, "sha256").digest() == hashlib.sha256(payload).digest()
+        digest = file_digest(buffer, "sha256").digest()
+
+        hashed, skipped = (payload[100:], payload) if from_position else (payload, payload[100:])
+        assert digest == hashlib.sha256(hashed).digest()
+        assert digest != hashlib.sha256(skipped).digest()
 
     def test_a_bytesio_sharing_its_bytes_is_copied_once(self) -> None:
         payload = os.urandom(self.SIZE)
@@ -613,6 +622,7 @@ class TestFileDigest:
         sole = io.BytesIO(os.urandom(self.SIZE))  # the BytesIO holds the only one
         owned = io.BytesIO()
         owned.write(payload)
+        owned.seek(0)
 
         first = peak_bytes(lambda: file_digest(shared, "sha256"))
         second = peak_bytes(lambda: file_digest(shared, "sha256"))

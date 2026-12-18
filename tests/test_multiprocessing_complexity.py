@@ -129,7 +129,10 @@ Measurement scope:
   unregistered that a child merely attached to; one created with
   ``track=False`` (3.13+) is still there. ``ShareableList`` keeps its length,
   takes a 7-byte str in the 8-byte slot of a 4-byte one and refuses 9 bytes
-  with ValueError, and gives an 8-byte value a 16-byte slot, shares writes with a
+  with ValueError. On 3.14.11+ and 3.15.3+ it gives an 8-byte value an 8-byte
+  slot, an empty one none and five two-byte characters 16 bytes, which read
+  back whole; earlier releases give them 16, 8 and 8, the last reading back
+  one character short. It shares writes with a
   list attached by name, grows by at least 9,000 bytes for a 10,000-character
   str, reads every one of 100 items for ``count()`` and at most seven for
   ``index(5)``, and returns a new ``format`` string per access.
@@ -180,7 +183,8 @@ Not settled here:
   NotImplementedError and a ``BoundedSemaphore`` checks over-release only
   for an initial value of 1: the tests skip those assertions or guard them
   on ``sys.platform``, so no run here verifies them. The SharedMemory and
-  ShareableList tests look blocks up in /dev/shm and run on Linux only.
+  ShareableList tests look blocks up in /dev/shm and run on Linux only,
+  except the ShareableList slot sizes, which run everywhere.
 * Windows, where ``Pipe()`` returns a PipeConnection, ``Listener`` uses a
   named pipe whose ``last_accepted`` stays None, the signals are
   TerminateProcess, ``interrupt()`` is missing, there is no resource
@@ -190,8 +194,10 @@ Not settled here:
 
 Not varied: pool workers beyond two except for the default count, pickled
 sizes beyond a few kilobytes except for the 4 MiB blocking send, manager
-serializers other than pickle, ``initializer`` and ``maxtasksperchild``, and
-contention between more than one child process on a primitive.
+serializers other than pickle, ``initializer`` and ``maxtasksperchild``,
+contention between more than one child process on a primitive, and
+assigning a multibyte str to a ``ShareableList`` slot, whose capacity is only
+checked with ASCII and bytes values.
 
 Every helper thread is a daemon and every child is joined or killed, so a
 failing assertion cannot hang the interpreter at exit. A child is never killed
@@ -235,6 +241,8 @@ EXPECTED_BLOCKS = 12
 WAIT = 10.0
 SHORT = 0.05
 POSIX = sys.platform != "win32"
+# ShareableList sizes a str or bytes slot from its encoded length from these releases.
+ENCODED_SLOTS = sys.version_info >= (3, 15, 3) or (3, 14, 11) <= sys.version_info < (3, 15)
 
 
 def wait_until(predicate: Callable[[], bool], timeout: float = WAIT) -> bool:
@@ -1994,6 +2002,30 @@ class CountingList(multiprocessing.shared_memory.ShareableList):
         return super().__getitem__(position)
 
 
+class TestShareableListSlots:
+    """The slot a str or bytes item gets, which no /dev/shm lookup is needed to see."""
+
+    def test_a_slot_is_sized_from_the_encoded_length_on_new_releases(self) -> None:
+        """3.14.11+ and 3.15.3+: the smallest multiple of 8 holding the encoded bytes.
+
+        Before, the next multiple of 8 above the length in characters, so five
+        two-byte characters got an 8-byte slot and were cut short when packed.
+        """
+        values = ["", "a" * 8, "é" * 5, b"x" * 8]
+        items: Any = cast("Any", multiprocessing.shared_memory.ShareableList)(values)
+        try:
+            slots = [int(size) for size in re.findall(r"(\d+)s", items.format)]
+            if ENCODED_SLOTS:
+                assert slots == [0, 8, 16, 8]
+                assert list(items) == values
+            else:
+                assert slots == [8, 16, 8, 16]
+                assert items[2] == "é" * 4, "ten bytes packed into eight"
+        finally:
+            items.shm.close()
+            items.shm.unlink()
+
+
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="looks blocks up in /dev/shm")
 class TestShareableListRows:
     """ShareableList() and its members."""
@@ -2012,9 +2044,10 @@ class TestShareableListRows:
                 items[2] = "textabcde"
             eight = cast("Any", multiprocessing.shared_memory.ShareableList)([b"12345678"])
             try:
-                eight[0] = b"x" * 16
+                slot = 8 if ENCODED_SLOTS else 16
+                eight[0] = b"x" * slot
                 with pytest.raises(ValueError, match="exceeds available storage"):
-                    eight[0] = b"x" * 17
+                    eight[0] = b"x" * (slot + 1)
             finally:
                 eight.shm.close()
                 eight.shm.unlink()

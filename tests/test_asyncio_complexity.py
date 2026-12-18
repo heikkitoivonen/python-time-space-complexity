@@ -2206,6 +2206,37 @@ class TestLoopReferences:
     def test_event_loop_is_a_loop_class(self) -> None:
         assert issubclass(api("EventLoop"), asyncio.AbstractEventLoop)
 
+    def test_every_shipped_loop_class_derives_from_base_event_loop(self) -> None:
+        """`asyncio.BaseEventLoop` - its scheduling methods are the ones every shipped loop runs.
+
+        The socket reads and writes are the platform subclass's, and so are a
+        selector loop's descriptor watchers: `sock_recv`, `sock_sendall`,
+        `add_reader` and `add_writer` are not defined on BaseEventLoop, while
+        `call_soon`, `call_later`, `create_task` and `sock_sendfile` are.
+        """
+        assert issubclass(asyncio.BaseEventLoop, asyncio.AbstractEventLoop)
+        assert issubclass(asyncio.SelectorEventLoop, asyncio.BaseEventLoop)
+        if sys.platform == "win32":
+            assert issubclass(api("ProactorEventLoop"), asyncio.BaseEventLoop)
+        if sys.version_info >= (3, 13):
+            assert issubclass(api("EventLoop"), asyncio.BaseEventLoop)
+        loop = asyncio.new_event_loop()
+        try:
+            assert isinstance(loop, asyncio.BaseEventLoop)
+            assert type(loop).call_soon is asyncio.BaseEventLoop.call_soon
+            assert type(loop).call_later is asyncio.BaseEventLoop.call_later
+            assert type(loop).create_task is asyncio.BaseEventLoop.create_task
+            assert "sock_sendfile" in vars(asyncio.BaseEventLoop)
+            for name in ("sock_recv", "sock_sendall", "add_reader", "add_writer"):
+                assert name not in vars(asyncio.BaseEventLoop), name
+            for name in ("sock_recv", "sock_sendall"):
+                assert getattr(type(loop), name) is not getattr(asyncio.BaseEventLoop, name), name
+            for name in ("add_reader", "add_writer"):
+                selector = getattr(asyncio.SelectorEventLoop, name)
+                assert selector is not getattr(asyncio.BaseEventLoop, name), name
+        finally:
+            loop.close()
+
     def test_the_runner_reuses_one_loop_across_runs(self) -> None:
         async def which() -> Any:
             return asyncio.get_running_loop()

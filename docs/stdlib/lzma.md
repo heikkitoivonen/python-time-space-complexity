@@ -24,7 +24,7 @@ the input at every preset; the preset and `PRESET_EXTREME` change that amount, n
 |-----------|------|-------|-------|
 | `lzma.compress(data, format=FORMAT_XZ, check=-1, preset=None, filters=None)` | O(m + D) | O(n + D) | Builds a compressor, so a tiny input at preset 9 still pays for D; memory follows the output, not the input |
 | `lzma.decompress(data, format=FORMAT_AUTO, memlimit=None, filters=None)` | O(n + m) | O(m + D) | One stream. m can be far larger than n |
-| `lzma.decompress(data)` over s concatenated streams | O(s·n + m) | O(n + m + D) | Each stream after the first copies the rest of the input again; an `LZMAFile` over the same bytes recopies at most one read buffer per stream |
+| `lzma.decompress(data)` over s concatenated streams | O(n + m) from 3.14.11 and 3.15.3; O(s·n + m) before | O(n + m + D) | Earlier releases copy the rest of the input again for each stream after the first. An `LZMAFile` over the same bytes recopies at most one read buffer per stream |
 
 ### LZMACompressor
 
@@ -153,9 +153,15 @@ assert total == 10_000_000
 ## Concatenated Streams
 
 An xz file may hold several streams one after another: appending to a file adds one, and so does
-concatenating two files. `decompress()` reads them all, but hands each new decompressor the rest
-of the input as a fresh copy, so it costs O(s·n). An `LZMAFile` reads the same bytes a buffer at a
-time and recopies at most one buffer per stream.
+concatenating two files. `decompress()` reads them all in O(n + m) from 3.14.11 and 3.15.3.
+Earlier releases hand each new decompressor the rest of the input as a fresh copy, so they cost
+O(s·n + m). An `LZMAFile` reads the same bytes a buffer at a time and recopies at most one buffer per
+stream.
+
+Bytes after a stream that do not start another are dropped as trailing data, by `decompress()` and
+an `LZMAFile` alike. A later xz stream whose header starts with the xz magic bytes but whose data
+right after it is invalid raises `LZMAError` from 3.14.11 and 3.15.3; earlier releases drop it, and
+everything after it, as trailing data. A later stream that is cut short raises on every release.
 
 ```python
 import io
@@ -167,7 +173,7 @@ with lzma.LZMAFile(target, "wb", preset=0) as f:
 with lzma.LZMAFile(target, "ab", preset=0) as f:  # appends a second stream
     f.write(b"second")
 
-assert lzma.decompress(target.getvalue()) == b"first second"  # O(s·n + m)
+assert lzma.decompress(target.getvalue()) == b"first second"  # O(n + m) from 3.14.11, 3.15.3
 
 target.seek(0)
 with lzma.LZMAFile(target) as f:
@@ -266,8 +272,8 @@ assert size == 4_000_000
 - Pass `memlimit` when decompressing untrusted input, and `max_length` to
   `LZMADecompressor.decompress()`, since both D and m can be far larger than n
 - Read a large file in chunks or lines, so memory follows the chunk rather than m
-- Read files of many concatenated streams through `LZMAFile`, which recopies one buffer per stream
-  where `decompress()` recopies the rest of the input
+- Before 3.14.11 and 3.15.3, read files of many concatenated streams through `LZMAFile`, which
+  recopies one buffer per stream where `decompress()` recopies the rest of the input
 
 ❌ **Avoid**:
 
@@ -281,6 +287,12 @@ assert size == 4_000_000
 
 - **Python 3.13+**: Added `LZMAFile.mode` and `LZMAFile.name`
 - **Python 3.14+**: The module is also available as `compression.lzma`
+- **Python 3.14.11+ and 3.15.3+**: `decompress()` no longer recopies the rest of the input per
+  stream, so s streams cost O(n + m); up to 3.14.10 and 3.15.2, 3.13.18 and the older lines
+  included, they cost O(s·n + m)
+- **Python 3.14.11+ and 3.15.3+**: A later xz stream with intact magic bytes and invalid data
+  after them raises `LZMAError` in `decompress()` and an `LZMAFile` instead of being dropped as
+  trailing data
 
 ## Related Modules
 

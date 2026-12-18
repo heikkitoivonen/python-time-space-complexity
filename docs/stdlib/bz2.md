@@ -23,7 +23,7 @@ the input.
 |-----------|------|-------|-------|
 | `bz2.compress(data, compresslevel=9)` | O(m) | O(n) | Each block is sorted on its own, so time is linear in m at any level; memory follows the output, not the input |
 | `bz2.decompress(data)` | O(n + m) | O(m) | One stream. m can be far larger than n |
-| `bz2.decompress(data)` over s concatenated streams | O(s·n + m) | O(n + m) | Each stream after the first copies the rest of the input again; a `BZ2File` over the same bytes recopies at most one read buffer per stream |
+| `bz2.decompress(data)` over s concatenated streams | O(n + m) from 3.14.11 and 3.15.3; O(s·n + m) before | O(n + m) | Earlier releases copy the rest of the input again for each stream after the first. A `BZ2File` over the same bytes recopies at most one read buffer per stream |
 
 ### BZ2Compressor
 
@@ -118,10 +118,15 @@ assert total == 10_000_000
 
 ## Concatenated Streams
 
-A bzip2 file may hold several streams one after another: appending to a file adds one, and so
-does concatenating two files. `decompress()` reads them all, but hands each new decompressor the
-rest of the input as a fresh copy, so it costs O(s·n). A `BZ2File` reads the same bytes a buffer
-at a time and recopies at most one buffer per stream.
+A bzip2 file may hold several streams one after another: appending to a file adds one, and so does
+concatenating two files. `decompress()` reads them all in O(n + m) from 3.14.11 and 3.15.3. Earlier
+releases hand each new decompressor the rest of the input as a fresh copy, so they cost O(s·n + m).
+A `BZ2File` reads the same bytes a buffer at a time and recopies at most one buffer per stream.
+
+Bytes after a stream that do not start another are dropped as trailing data, by `decompress()` and a
+`BZ2File` alike. A later stream whose header is intact, `BZh` and a block-size digit, but whose data
+right after it is invalid raises `OSError` from 3.14.11 and 3.15.3; earlier releases drop it, and
+everything after it, as trailing data. A later stream that is cut short raises on every release.
 
 ```python
 import bz2
@@ -133,7 +138,7 @@ with bz2.BZ2File(target, "wb") as f:
 with bz2.BZ2File(target, "ab") as f:  # appends a second stream
     f.write(b"second")
 
-assert bz2.decompress(target.getvalue()) == b"first second"  # O(s·n + m)
+assert bz2.decompress(target.getvalue()) == b"first second"  # O(n + m) from 3.14.11, 3.15.3
 
 target.seek(0)
 with bz2.BZ2File(target) as f:
@@ -230,8 +235,8 @@ assert size == 4_000_000
 - Read a large file in chunks or lines, so memory follows the chunk rather than m
 - Pass `max_length` to `BZ2Decompressor.decompress()` for untrusted input, since m can be far
   larger than n
-- Read files of many concatenated streams through `BZ2File`, which recopies one buffer per
-  stream where `decompress()` recopies the rest of the input
+- Before 3.14.11 and 3.15.3, read files of many concatenated streams through `BZ2File`, which
+  recopies one buffer per stream where `decompress()` recopies the rest of the input
 - Lower `compresslevel` to shrink B, and with it libbzip2's working memory and the cost of the
   first byte out of each block
 
@@ -245,6 +250,11 @@ assert size == 4_000_000
 
 - **Python 3.13+**: Added `BZ2File.mode` and `BZ2File.name`
 - **Python 3.14+**: The module is also available as `compression.bz2`
+- **Python 3.14.11+ and 3.15.3+**: `decompress()` no longer recopies the rest of the input per
+  stream, so s streams cost O(n + m); up to 3.14.10 and 3.15.2, 3.13.18 and the older lines
+  included, they cost O(s·n + m)
+- **Python 3.14.11+ and 3.15.3+**: A later stream with an intact header and invalid data after it
+  raises `OSError` in `decompress()` and a `BZ2File` instead of being dropped as trailing data
 
 ## Related Modules
 

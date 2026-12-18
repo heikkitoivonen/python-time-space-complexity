@@ -52,7 +52,7 @@ per algorithm, so a bound in them alone is constant for a given hash.
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `hashlib.file_digest(fileobj, digest, /)` | O(n) | O(1) for a file; O(n) once for a `BytesIO` still sharing its `bytes` | Python 3.11+. Reads a binary file through one fixed buffer (256 KiB) from its current position; a `BytesIO` is hashed whole from its buffer, and one still sharing the `bytes` it was built from copies them on the first call |
+| `hashlib.file_digest(fileobj, digest, /)` | O(n) | O(1) for a file; O(n) once for a `BytesIO` still sharing its `bytes` | Python 3.11+. Reads a binary file through one fixed buffer (256 KiB) from its current position; a `BytesIO` is hashed from its buffer in one call - from its current position from 3.14.11 and 3.15.3, whole before - and one still sharing the `bytes` it was built from copies them on the first call |
 | `hashlib.algorithms_guaranteed` | O(1) | O(1) | A set of the 14 names every build provides; membership is O(1) |
 | `hashlib.algorithms_available` | O(1) | O(1) | A set built once at import; includes what the linked OpenSSL adds |
 
@@ -148,13 +148,16 @@ assert len(set(digests)) == 4
 
 `file_digest()` reads a binary file through one fixed buffer, so memory stays flat however large
 the file is. It reads from the file's current position. A `BytesIO` takes a different path: its
-whole buffer is hashed in one call, and a `BytesIO` that still shares the `bytes` it was built
-from, because the caller kept a reference, copies them the first time its buffer is exposed.
+buffer is hashed in one call, and a `BytesIO` that still shares the `bytes` it was built from,
+because the caller kept a reference, copies them the first time its buffer is exposed. From
+3.14.11 and 3.15.3 that call starts at the current position, as a file read does; earlier
+releases hash the whole buffer, whatever the position.
 
 ```python
 import hashlib
 import io
 import os
+import sys
 import tempfile
 
 payload = os.urandom(300_000)
@@ -173,10 +176,12 @@ with tempfile.TemporaryDirectory() as folder:
         tail = hashlib.file_digest(f, hashlib.sha256)  # from the current position
     assert tail.digest() == hashlib.sha256(payload[100:]).digest()
 
-# A BytesIO is hashed whole, whatever its position
+# A BytesIO is hashed from its position from 3.14.11 and 3.15.3, whole before
+from_position = sys.version_info >= (3, 15, 3) or (3, 14, 11) <= sys.version_info < (3, 15)
 buffer = io.BytesIO(payload)
 buffer.seek(100)
-assert hashlib.file_digest(buffer, 'sha256').digest() == hashlib.sha256(payload).digest()
+hashed = payload[100:] if from_position else payload
+assert hashlib.file_digest(buffer, 'sha256').digest() == hashlib.sha256(hashed).digest()
 
 # Text mode is rejected
 try:
@@ -354,6 +359,8 @@ assert duplicates == [[0, 2]]
 
 - **Python 3.11+**: Added `file_digest()`
 - **Python 3.12+**: `pbkdf2_hmac()` comes only from OpenSSL; a build without it has no `pbkdf2_hmac` at all
+- **Python 3.14.11+ and 3.15.3+**: `file_digest()` hashes a `BytesIO` from its current position;
+  earlier releases, every 3.11, 3.12 and 3.13 release included, hash its whole buffer
 - **Python 3.15+**: passing the initial data as `string=` emits `DeprecationWarning`. Earlier
   versions accept `data=` or `string=` on some constructors and not others, so pass the data
   positionally

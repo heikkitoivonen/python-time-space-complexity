@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "python_version": "3.15",
-  "documentation_version": "3.15.2",
+  "documentation_version": "3.15.3",
   "source_url": "https://docs.python.org/3.15/objects.inv",
-  "inventory_sha256": "4ca707e693ec0bfcf92ecf119f4deadea7669b41cc0c535b23cdc798363cb5db",
+  "inventory_sha256": "9bbc9714ced4485e0efdb27d013c85cb4ed4ca85b26aff1dc433f1ecc2374f54",
   "apis": {
     "__future__._Feature": {
       "kind": "class",
@@ -1084,6 +1084,10 @@
     "asyncio.Barrier.wait": {
       "kind": "method",
       "source": "https://docs.python.org/3.15/library/asyncio-sync.html#asyncio.Barrier.wait"
+    },
+    "asyncio.BaseEventLoop": {
+      "kind": "class",
+      "source": "https://docs.python.org/3.15/library/asyncio-eventloop.html#asyncio.BaseEventLoop"
     },
     "asyncio.BaseProtocol": {
       "kind": "class",
@@ -23565,10 +23569,6 @@
       "kind": "attribute",
       "source": "https://docs.python.org/3.15/library/os.html#os.stat_result.st_blocks"
     },
-    "os.stat_result.st_creator": {
-      "kind": "attribute",
-      "source": "https://docs.python.org/3.15/library/os.html#os.stat_result.st_creator"
-    },
     "os.stat_result.st_ctime": {
       "kind": "attribute",
       "source": "https://docs.python.org/3.15/library/os.html#os.stat_result.st_ctime"
@@ -23629,17 +23629,9 @@
       "kind": "attribute",
       "source": "https://docs.python.org/3.15/library/os.html#os.stat_result.st_reparse_tag"
     },
-    "os.stat_result.st_rsize": {
-      "kind": "attribute",
-      "source": "https://docs.python.org/3.15/library/os.html#os.stat_result.st_rsize"
-    },
     "os.stat_result.st_size": {
       "kind": "attribute",
       "source": "https://docs.python.org/3.15/library/os.html#os.stat_result.st_size"
-    },
-    "os.stat_result.st_type": {
-      "kind": "attribute",
-      "source": "https://docs.python.org/3.15/library/os.html#os.stat_result.st_type"
     },
     "os.stat_result.st_uid": {
       "kind": "attribute",
@@ -30505,6 +30497,10 @@
       "kind": "function",
       "source": "https://docs.python.org/3.15/library/sys.html#sys._jit.is_enabled"
     },
+    "sys._path0": {
+      "kind": "attribute",
+      "source": "https://docs.python.org/3.15/library/sys.html#sys._path0"
+    },
     "sys._xoptions": {
       "kind": "attribute",
       "source": "https://docs.python.org/3.15/library/sys.html#sys._xoptions"
@@ -31825,6 +31821,34 @@
       "kind": "module",
       "source": "https://docs.python.org/3.15/library/termios.html#module-termios"
     },
+    "termios.TCIFLUSH": {
+      "kind": "attribute",
+      "source": "https://docs.python.org/3.15/library/termios.html#termios.TCIFLUSH"
+    },
+    "termios.TCIOFF": {
+      "kind": "attribute",
+      "source": "https://docs.python.org/3.15/library/termios.html#termios.TCIOFF"
+    },
+    "termios.TCIOFLUSH": {
+      "kind": "attribute",
+      "source": "https://docs.python.org/3.15/library/termios.html#termios.TCIOFLUSH"
+    },
+    "termios.TCION": {
+      "kind": "attribute",
+      "source": "https://docs.python.org/3.15/library/termios.html#termios.TCION"
+    },
+    "termios.TCOFLUSH": {
+      "kind": "attribute",
+      "source": "https://docs.python.org/3.15/library/termios.html#termios.TCOFLUSH"
+    },
+    "termios.TCOOFF": {
+      "kind": "attribute",
+      "source": "https://docs.python.org/3.15/library/termios.html#termios.TCOOFF"
+    },
+    "termios.TCOON": {
+      "kind": "attribute",
+      "source": "https://docs.python.org/3.15/library/termios.html#termios.TCOON"
+    },
     "termios.TCSADRAIN": {
       "kind": "attribute",
       "source": "https://docs.python.org/3.15/library/termios.html#termios.TCSADRAIN"
@@ -31836,6 +31860,30 @@
     "termios.TCSANOW": {
       "kind": "attribute",
       "source": "https://docs.python.org/3.15/library/termios.html#termios.TCSANOW"
+    },
+    "termios.TIOCGSIZE": {
+      "kind": "attribute",
+      "source": "https://docs.python.org/3.15/library/termios.html#termios.TIOCGSIZE"
+    },
+    "termios.TIOCGWINSZ": {
+      "kind": "attribute",
+      "source": "https://docs.python.org/3.15/library/termios.html#termios.TIOCGWINSZ"
+    },
+    "termios.TIOCSSIZE": {
+      "kind": "attribute",
+      "source": "https://docs.python.org/3.15/library/termios.html#termios.TIOCSSIZE"
+    },
+    "termios.TIOCSWINSZ": {
+      "kind": "attribute",
+      "source": "https://docs.python.org/3.15/library/termios.html#termios.TIOCSWINSZ"
+    },
+    "termios.VMIN": {
+      "kind": "attribute",
+      "source": "https://docs.python.org/3.15/library/termios.html#termios.VMIN"
+    },
+    "termios.VTIME": {
+      "kind": "attribute",
+      "source": "https://docs.python.org/3.15/library/termios.html#termios.VTIME"
     },
     "termios.tcdrain": {
       "kind": "function",
@@ -37578,7 +37626,7 @@
       "source": "https://docs.python.org/3.15/library/types.html#types.CoroutineType"
     },
     "types.DynamicClassAttribute": {
-      "kind": "function",
+      "kind": "class",
       "source": "https://docs.python.org/3.15/library/types.html#types.DynamicClassAttribute"
     },
     "types.EllipsisType": {
@@ -42857,6 +42905,10 @@
       "kind": "method",
       "source": "https://docs.python.org/3.15/library/xmlrpc.client.html#xmlrpc.client.DateTime.encode"
     },
+    "xmlrpc.client.Error": {
+      "kind": "class",
+      "source": "https://docs.python.org/3.15/library/xmlrpc.client.html#xmlrpc.client.Error"
+    },
     "xmlrpc.client.Fault": {
       "kind": "class",
       "source": "https://docs.python.org/3.15/library/xmlrpc.client.html#xmlrpc.client.Fault"
@@ -42892,6 +42944,10 @@
     "xmlrpc.client.ProtocolError.url": {
       "kind": "attribute",
       "source": "https://docs.python.org/3.15/library/xmlrpc.client.html#xmlrpc.client.ProtocolError.url"
+    },
+    "xmlrpc.client.ResponseError": {
+      "kind": "class",
+      "source": "https://docs.python.org/3.15/library/xmlrpc.client.html#xmlrpc.client.ResponseError"
     },
     "xmlrpc.client.ServerProxy": {
       "kind": "class",

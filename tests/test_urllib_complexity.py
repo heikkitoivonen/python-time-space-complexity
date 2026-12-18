@@ -92,17 +92,21 @@ Measurement scope:
   parse. An agent matching none of g named groups makes `can_fetch()`,
   `crawl_delay()` and `request_rate()` call `Entry.applies_to` g times at
   g = 10 and 1,000. A single group naming A agents is scanned once per
-  unmatched lookup before RFC 9309 and A times on the RFC 9309 releases,
-  whose name-to-group map lists the group once per agent, so each lookup
-  there costs A² name comparisons; the page prices a group as naming a few
-  agents, and this test records the shape at A = 10 and 100. The selected
+  unmatched lookup before RFC 9309 and from 3.14.11 and 3.15.3, and A times
+  on the RFC 9309 releases before those, whose name-to-group map lists the
+  group once per agent, so each lookup there costs A² name comparisons; the
+  page prices a group as naming a few agents, and this test records the
+  shape at A = 10 and 100. The selected
   group's rules are each tested once for an
   allowed URL at 10 and 1,000 rules, and a blocked URL stops at the first on
   releases before RFC 9309. Parse and lookup peaks grow more than 20x from a
   10,000 to a 1,000,000 character rule path at one rule. Repeating one agent
-  across g single-rule groups copies 2 + 3 + ... + g rule references on the
-  RFC 9309 releases (3.13.14+, 3.14.5+) and none before; one group holding
-  the same rules copies none. Wildcard rules are compiled once, at parse
+  across g single-rule groups, at g = 10 and 1,000, copies 2 + 3 + ... + g
+  rule references on the RFC 9309 releases (3.13.14+, 3.14.5+) before
+  3.14.11 and 3.15.3, g from those releases, and none before RFC 9309; one
+  group holding the same rules copies none. One group naming the same agent
+  k times over two rules keeps 2k rules for it on the same RFC 9309 releases
+  and two from 3.14.11 and 3.15.3, at k = 10 and 1,000. Wildcard rules are compiled once, at parse
   time, and reused by lookups. The version-dependent answers - wildcards,
   `$`, longest match with `Allow` winning ties, merged groups - are asserted
   per release, including a longer `Disallow` beating a shorter `Allow`,
@@ -123,8 +127,8 @@ Measurement scope:
 Not settled here:
 
 * That on Windows `urlretrieve()` returns an unusable path for an absolute
-  `file:` URL: its test is guarded to Windows, and CI, which runs on Linux,
-  skips it; the page's example for that row is skipped on Windows.
+  `file:` URL: its test is guarded to Windows, so only the Windows CI job
+  runs it; the page's example for that row is skipped on Windows.
 * Real network behaviour: HTTP and HTTPS connection cost, TLS, FTP and
   `CacheFTPHandler` reuse, proxies in use, and `read()` of a real
   `robots.txt`. The in-process handler stands in for the peer, so what is
@@ -133,8 +137,8 @@ Not settled here:
   `AbstractDigestAuthHandler.get_authorization` in Lib/urllib/request.py;
   only the retry count is observed.
 * `getproxies()` on macOS and Windows reads system settings when no
-  `*_proxy` variable is set; only Linux runs here, so that fallback is
-  sourced, not run, and the environment test is skipped elsewhere.
+  `*_proxy` variable is set; the environment test is skipped on both, so
+  that fallback is sourced, not run.
 * A wildcard rule's matching cost is the regular expression's, which is
   `re`'s to document; only that the matcher is prepared once is observed.
 * The audit lists `BaseHandler.default_open`, `unknown_open` and
@@ -146,7 +150,9 @@ Not settled here:
 Axes not varied: URI length in password lookups, which the n in O(u·n)
 reads from `is_suburi` in Lib/urllib/request.py; non-ASCII and IDNA host names, `safe` sets beyond the
 default, header counts on the in-process peer, several agents per robots.txt
-group, and user-agent name length, which the page prices at O(1).
+group beyond the unmatched lookup at 10 and 100 of them, user-agent name
+length, which the page prices at O(1), and the merge work for one agent named
+k times in a group, where only the kept rule count is asserted.
 """
 
 from __future__ import annotations
@@ -186,6 +192,8 @@ URLRETRIEVE_FILE_PATH = (
 
 # RFC 9309 was backported to these maintenance releases, not to 3.11 or 3.12.
 ROBOT_RFC_9309 = sys.version_info >= (3, 14, 5) or ((3, 13, 14) <= sys.version_info < (3, 14))
+# From these, merging is linear and a group is checked once however many agents it names.
+ROBOT_LINEAR_MERGE = sys.version_info >= (3, 15, 3) or (3, 14, 11) <= sys.version_info < (3, 15)
 HAS_URLOPENER = sys.version_info < (3, 14)
 
 SMALL, LARGE = 10_000, 1_000_000
@@ -1434,7 +1442,7 @@ class TestRobotFileParser:
             assert calls[0] == groups, (method, groups, calls[0])
 
     @pytest.mark.parametrize("agents", [10, 100])
-    def test_a_group_naming_many_agents_is_scanned_once_per_agent_under_rfc_9309(
+    def test_an_unmatched_lookup_scans_a_many_agent_group_per_release(
         self, monkeypatch: pytest.MonkeyPatch, agents: int
     ) -> None:
         entry_type = urllib.robotparser.Entry  # type: ignore[attr-defined]
@@ -1452,7 +1460,7 @@ class TestRobotFileParser:
 
         parser.can_fetch("nomatch", "https://example.com/")
 
-        assert calls[0] == (agents if ROBOT_RFC_9309 else 1)
+        assert calls[0] == (agents if ROBOT_RFC_9309 and not ROBOT_LINEAR_MERGE else 1)
 
     def test_a_named_agent_wins_over_the_wildcard(self) -> None:
         parser = self._parser(
@@ -1545,33 +1553,46 @@ class TestRobotFileParser:
 
         assert parser.can_fetch("bot", "https://example.com/public") is expected
 
-    def test_repeated_groups_are_merged_quadratically(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_repeated_groups_are_merged(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """One fixed-length agent and one rule per group isolate merge work.
 
-        The RFC implementation copies 2 + 3 + ... + g references, and one
-        group holding the same rules copies none.
+        Every entry's rule list counts the references each concatenation,
+        copy or extension writes: 2 + 3 + ... + g on the quadratic releases,
+        g on the linear ones, and none for one group holding the same rules.
         """
         copied = [0]
-        if ROBOT_RFC_9309:
-            original = urllib.robotparser.merge_entries  # type: ignore[attr-defined]
+        entry_type = urllib.robotparser.Entry  # type: ignore[attr-defined]
+        original_init = entry_type.__init__
 
-            class CountingRules(list[Any]):
-                def __add__(self, other: list[Any]) -> list[Any]:  # type: ignore[override]
-                    copied[0] += len(self) + len(other)
-                    return super().__add__(other)
+        class CountingRules(list[Any]):
+            def __add__(self, other: list[Any]) -> CountingRules:  # type: ignore[override]
+                copied[0] += len(self) + len(other)
+                return CountingRules(list(self) + list(other))
 
-            def merge(first: Any, second: Any) -> Any:
-                first.rulelines = CountingRules(first.rulelines)
-                return original(first, second)
+            def copy(self) -> CountingRules:
+                copied[0] += len(self)
+                return CountingRules(self)
 
-            monkeypatch.setattr(urllib.robotparser, "merge_entries", merge)
+            def extend(self, other: Any) -> None:
+                other = list(other)
+                copied[0] += len(other)
+                super().extend(other)
+
+        def init(entry: Any) -> None:
+            original_init(entry)
+            entry.rulelines = CountingRules()
+
+        monkeypatch.setattr(entry_type, "__init__", init)
 
         for size in (10, 1000):
             copied[0] = 0
             parser = self._parser(["User-agent: bot", "Disallow: /blocked"] * size)
-            assert copied[0] == (size * (size + 1) // 2 - 1 if ROBOT_RFC_9309 else 0)
+            if ROBOT_LINEAR_MERGE:
+                assert copied[0] == size
+            elif ROBOT_RFC_9309:
+                assert copied[0] == size * (size + 1) // 2 - 1
+            else:
+                assert copied[0] == 0
 
             copied[0] = 0
             combined = self._parser(["User-agent: bot"] + ["Disallow: /blocked"] * size)
@@ -1579,6 +1600,15 @@ class TestRobotFileParser:
             for path in ("/blocked", "/allowed"):
                 url = "https://example.com" + path
                 assert combined.can_fetch("bot", url) == parser.can_fetch("bot", url)
+
+    @pytest.mark.parametrize("repeats", [10, 1000])
+    def test_a_group_naming_one_agent_repeatedly(self, repeats: int) -> None:
+        parser = self._parser(["User-agent: bot"] * repeats + ["Disallow: /a", "Allow: /a/b"])
+
+        assert not parser.can_fetch("bot", "https://example.com/a/c")
+        if ROBOT_RFC_9309:
+            rules = parser.groups["bot"].rulelines  # type: ignore[attr-defined]
+            assert len(rules) == (2 if ROBOT_LINEAR_MERGE else 2 * repeats)
 
     def test_wildcard_rules_are_compiled_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Counts public `re.compile` requests, which may hit the regex
