@@ -137,6 +137,19 @@ by x8 deep against bushy; a one-character CSV row costs 923x more against a
 10,000-field header than a 10-field one. Each of those gaps is a size variable
 the row was missing.
 
+**Settle a dunder row by observation.** `iter(x) is x`, a stream still at
+offset 0 after `iter()`, a counting iterator recording how many strings one
+`__next__` takes, and `pytest.raises` matching the refusal message at every
+protocol from 0 to `pickle.HIGHEST_PROTOCOL` need no timing. Read the dunder's source before
+naming it in a row that already prices its operation: `DictReader.__next__`
+skips blank records, so one call can take several from the reader - a loop a
+row labelled only "iterating" leaves unstated.
+
+**Name the classes a subclass claim was tested on.** Any subclass can add state
+that breaks the claim, so the csv page says that `csv.excel`, `csv.excel_tab`
+and `csv.unix_dialect` instances pickle, the classes its test round-trips,
+rather than every `Dialect` subclass.
+
 Place a stdlib page's prose-claim tests in its `tests/test_<module>_complexity.py`,
 creating the file if it does not exist. Prose claims on builtin pages go in
 `tests/test_builtin_claims.py`, organized by page, unless the builtin already

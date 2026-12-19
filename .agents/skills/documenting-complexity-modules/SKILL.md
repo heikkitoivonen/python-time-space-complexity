@@ -163,9 +163,15 @@ did:
    with the class name where there is one. Write the Operation cell as the
    qualified call with its signature (`csv.DictReader(f, fieldnames=None, ...)`,
    `DictWriter.writerow(rowdict)`), the qualified name for an attribute or
-   constant (`DictReader.fieldnames`, `csv.QUOTE_ALL`), and a short label for
-   a protocol such as iteration ("Iterating a `DictReader`"), so the audit can
-   match the name. Price every row, including constants and exception
+   constant (`DictReader.fieldnames`, `csv.QUOTE_ALL`), and for a protocol the
+   operation as a reader writes it, then its dunder qualified by its own class
+   (`next(dict_reader)`, `DictReader.__next__()`, iterating a `DictReader`), so
+   the audit can match the name. Spell a dunder under its class's name or the
+   owner spelling `RETURNED_TYPES` gives (`reader.__next__()`). The audit also
+   accepts a bare dunder beneath a heading naming the class, but never an
+   instance alias: the page's `reader = csv.DictReader(...)` would otherwise
+   let `reader.__iter__()` in the reader table cover `DictReader.__iter__`.
+   Price every row, including constants and exception
    classes: reading a constant is O(1) attribute access, so say O(1) rather
    than leaving a dash, and a class whose construction does work gets that
    cost instead.
@@ -320,6 +326,40 @@ Inspect the official inventory for relevant supported-version APIs absent from
 the running interpreter; run another version only when resolving a claim about
 that version. One platform's successful audit does not establish all-platform
 coverage.
+
+### Dunder Methods
+
+The audit gates class dunder methods only for the modules in `DUNDER_MODULES`
+in `scripts/audit_documentation.py`. The manifests carry no dunders, so it
+finds them at runtime. Converting a page means adding its module to that set in
+the same change and resolving the misses the scoped audit then reports.
+
+A dunder counts when the class resolves it to a definition outside `builtins`:
+one the class defines, or one it inherits from a stdlib base. What `object`,
+`dict` or `Exception` supply belongs on their own pages, data such as `__doc__`,
+`__dict__` or `__hash__ = None` is not a method, `__init__` and `__new__` are
+priced by the constructor row, and `__annotate__` is annotation machinery. Only
+classes the official inventory documents under the module, and the types in
+`RETURNED_TYPES`, contribute, so a re-exported class (`csv.StringIO`) adds
+nothing.
+
+A module that hands out objects it never binds, as `csv.reader()` and
+`csv.writer()` do, needs a `RETURNED_TYPES` entry: the inventory's spelling
+(`csv.csvreader`), the binding of the type (`_csv.Reader`), and the owner name
+the page uses (`reader`). A type reached through an attribute needs an entry
+per inventory path, even when the paths resolve to one type:
+`csv.csvreader.dialect` and `csv.csvwriter.dialect` are both `_csv.Dialect`.
+Without one, the inventory's names for that type are
+listed under documented-but-unresolved rather than as misses, and the gate
+stays green over them, so read that list before trusting a pass.
+
+Name a dunder in the row that already prices its operation, or give it a row of
+its own. A dunder that refuses work is often the most useful row about it:
+`reader.dialect.__reduce_ex__(protocol)` raising `TypeError` is what tells a reader the
+dialect cannot be pickled or copied. A dunder added in a later release
+(`DictReader.__class_getitem__`, 3.12) carries the version in its Notes, earns
+a Version Notes entry only on the grounds *Document the Common Case* lists, and
+stays out of the examples, which run on the oldest supported Python too.
 
 ### A Foreign Platform's Gap Is Not This Platform's Blocker
 
