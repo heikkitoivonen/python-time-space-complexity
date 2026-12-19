@@ -25,8 +25,11 @@ Measurement scope:
 * `create()` alone, with `close()` outside the timer, is timed against
   `call()` of a trivial function on an existing interpreter and costs more
   than 20x. No argument of its own moves it; the process's mappings do. Both
-  run on the main thread at the process's ambient mapping count, as does the
-  `close()` comparison below; each side pays the `v` term.
+  are timed from a worker thread, so neither pays the `v` term below, and
+  measure x2,172 to x3,822 on 3.14.11 and 3.15.2 on aarch64. On the main
+  thread, at the mapping count of a full test run on x86_64, that term brings
+  the ratio down to about x18. The `close()` comparison below runs on the main
+  thread at the process's ambient mapping count; each side pays the `v` term.
 * `list_all()` gains one entry per `create()` and loses it on `close()`;
   `get_current()` is the main interpreter while one is held.
 * `close()` makes `exec()` raise `InterpreterNotFoundError`; its O(m) is
@@ -182,14 +185,16 @@ class TestInterpretersAreCostlyToCreate:
 
     @pytest.mark.timing
     def test_create_dwarfs_a_call(self, interp: Any) -> None:
-        call = best_ns(lambda: interp.call(int))
+        def create_ns() -> float:
+            best = float("inf")
+            for _ in range(3):
+                start = time.perf_counter_ns()
+                created = interpreters.create()
+                best = min(best, time.perf_counter_ns() - start)
+                created.close()
+            return best
 
-        create = float("inf")
-        for _ in range(3):
-            start = time.perf_counter_ns()
-            created = interpreters.create()
-            create = min(create, time.perf_counter_ns() - start)
-            created.close()
+        call, create = in_worker_thread(lambda: (best_ns(lambda: interp.call(int)), create_ns()))
         assert create > 20 * call, f"create {create:.0f}ns, call {call:.0f}ns"
 
     def test_a_closed_interpreter_is_gone(self) -> None:

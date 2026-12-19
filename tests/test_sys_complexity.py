@@ -9,9 +9,7 @@ an import miss calls every `sys.meta_path` finder, and the `sys.path_hooks`
 scan happens once per path entry. Where only a stopwatch separates two growth
 classes - the frame walk, the first intern, installing a tracer, the
 `sys.monitoring` instrumentation, the insert loop - the test measures the same
-operation at two input sizes and asserts on the ratio. The one stopwatch test
-that does not vary a size is the module-name comparison, which times two
-different collection types instead; its scope is below.
+operation at two input sizes and asserts on the ratio.
 
 Measurement scope:
 
@@ -31,11 +29,11 @@ Measurement scope:
   stack while the call is made, 6.1e-06s against 6.1e-04s. The fixed
   stop-the-world cost is what keeps the ratio at 100 rather than 990.
 * `name in sys.builtin_module_names` against `name in sys.stdlib_module_names`
-  for a name at the end of the tuple: 0.068s against 0.0027s for 100,000
-  lookups over 100 and 297 entries, a factor of 25. This one contrasts two
-  fixed collections rather than two sizes of one, so it separates a scan from
-  a hash lookup without establishing either growth curve; the types it asserts
-  alongside are what carry the O(b) and O(1) in the rows.
+  with each name a `str` subclass whose `__eq__` counts its calls: the
+  tuple's last name is compared once per entry, `b` times, and its first name
+  once, while `"json"` is compared once by the frozenset. That counts
+  comparisons over the one tuple the build has rather than timing two sizes of
+  it; the types asserted alongside carry the O(b) and O(1) in the rows.
 * `sys.settrace(fn)`: installing and removing a tracer while a frame of 110
   bytes of bytecode is live against one of 98,998, 100 calls per sample and
   the best of five. Flat on 3.11 - 1.2e-07s against 1.2e-07s on 3.11.17,
@@ -154,7 +152,7 @@ import textwrap
 import threading
 import time
 import timeit
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Collection, Iterator
 from types import FrameType
 from typing import Any
 
@@ -1838,21 +1836,32 @@ class TestModulesAndPath:
         assert "sys" in sys.builtin_module_names
         assert "json" in sys.stdlib_module_names
 
-    @pytest.mark.timing
     def test_the_tuple_is_scanned_and_the_frozenset_is_not(self) -> None:
         """The O(b) note on `sys.builtin_module_names`, against the frozenset
         beside it. The worst case for the scan is the last entry, which is the
         one the tuple has to walk to.
         """
+
+        class Name(str):
+            compared = 0
+
+            def __eq__(self, other: object) -> bool:
+                Name.compared += 1
+                return str.__eq__(self, other)
+
+            __hash__ = str.__hash__
+
+        def comparisons(name: str, collection: Collection[str]) -> int:
+            Name.compared = 0
+            assert Name(name) in collection
+            return Name.compared
+
         names = sys.builtin_module_names
-        target = names[-1]
+        last = comparisons(names[-1], names)
+        first = comparisons(names[0], names)
+        hashed = comparisons("json", sys.stdlib_module_names)
 
-        scanned = per_call(lambda: target in names, 100_000)
-        hashed = per_call(lambda: target in sys.stdlib_module_names, 100_000)
-
-        assert scanned > hashed * 5, (
-            f"{len(names)} entries scanned {scanned:.2e}s against a frozenset {hashed:.2e}s"
-        )
+        assert (last, first, hashed) == (len(names), 1, 1)
 
 
 NEEDS_315 = pytest.mark.skipif(sys.version_info < (3, 15), reason="Python 3.15+ API")

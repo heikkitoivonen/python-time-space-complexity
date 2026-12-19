@@ -7,8 +7,9 @@ string being parsed and `f` for a format. The fixed-size framing is settled by
 object sizes and a range check, the tzinfo cost model by a counting `tzinfo`,
 the format cache by observing `_strptime`'s cache, and the growth of the
 string conversions by traced allocation and timing ratios over 100x size
-steps. Each growth ratio is bounded on both sides: above 20x, so the term is
-there, and below 1,000x, so it is not quadratic.
+steps, and one 1,000x step for `strptime()`'s n term. Each growth ratio is
+bounded on both sides: above 20x, so the term is there, and below 10x the
+size step, so it is not quadratic.
 
 Measurement scope:
 
@@ -25,9 +26,12 @@ Measurement scope:
   `tzinfo.fromutc()` calls `utcoffset()` and `dst()`. The accessors
   answer `None` without a `tzinfo`.
 * `strptime()`'s n term: the format `"%Y %m"`, with its regex cached, parses
-  inputs whose whitespace run grows from 1,000 to 100,000 characters; time
-  grows between 20x and 1,000x and the traced peak stays under 4 KB at both
-  sizes.
+  inputs whose whitespace run grows from 1,000 to 1,000,000 characters, and
+  time grows between 20x and 10,000x. A 1,000-character parse costs about
+  4us, most of it fixed, so a 100x step from there measures about x17 on
+  x86_64; the 1,000x step measures x493 to x533 on 3.14.11 and 3.15.2 on
+  aarch64. The traced peak stays under 4 KB for 1,000- and 100,000-character
+  inputs.
   Its f term: a format whose whitespace run grows from 1,000 to 100,000
   characters, parsing the same 7-character input with the format cache
   emptied before each call, costs between 20x and 1,000x more; a format of
@@ -357,14 +361,14 @@ class TestStrptime:
     @pytest.mark.timing
     def test_time_follows_the_input(self) -> None:
         short = "2024" + " " * 1_000 + "01"
-        long = "2024" + " " * 100_000 + "01"
+        long = "2024" + " " * 1_000_000 + "01"
         datetime.strptime(short, "%Y %m")  # compile the format first
 
         short_ns = best_ns(lambda: datetime.strptime(short, "%Y %m"), inner=20)
         long_ns = best_ns(lambda: datetime.strptime(long, "%Y %m"), inner=20)
 
-        assert short_ns * 20 < long_ns < short_ns * 1_000, (
-            f"100x the input cost x{long_ns / short_ns:.1f} ({short_ns:.0f}ns to {long_ns:.0f}ns)"
+        assert short_ns * 20 < long_ns < short_ns * 10_000, (
+            f"1,000x the input cost x{long_ns / short_ns:.1f} ({short_ns:.0f}ns to {long_ns:.0f}ns)"
         )
 
     def test_space_does_not_follow_the_input(self) -> None:

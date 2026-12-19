@@ -37,7 +37,8 @@ Measurement scope:
   output length; the class constants are the page's numbers.
 * `pbkdf2_hmac('sha256')`: 1,000 and 100,000 iterations cost between 30x
   and 500x (i); `dklen` 32 against 33 between 1.5x and 4x and 32 against 320
-  between 5x and 50x (c); a 1 MB password against a 2-byte one at 1,000
+  between 5x and 50x (c), the three timed in turn in each of five rounds; a
+  1 MB password against a 2-byte one at 1,000
   iterations costs under 50x, where keying per iteration would give
   thousands, and at one iteration the same password costs under 4x across
   `dklen` 32 and 320, where keying per block would give 10x (m once); a 1 MB
@@ -166,6 +167,17 @@ def best_ns(func: Callable[[], Any], repeats: int = 7, inner: int = 1) -> float:
         elapsed = (time.perf_counter_ns() - start) / inner
         best = elapsed if best is None else min(best, elapsed)
     assert best is not None
+    return best
+
+
+def best_interleaved_ns(funcs: list[Callable[[], Any]], rounds: int = 5) -> list[float]:
+    """Fastest run of each function in nanoseconds, timing them in turn each round."""
+    best = [float("inf")] * len(funcs)
+    for _ in range(rounds):
+        for index, func in enumerate(funcs):
+            start = time.perf_counter_ns()
+            func()
+            best[index] = min(best[index], time.perf_counter_ns() - start)
     return best
 
 
@@ -455,9 +467,9 @@ class TestPbkdf2:
 
     @pytest.mark.timing
     def test_one_byte_past_the_digest_size_costs_a_whole_block(self) -> None:
-        one_ns = best_ns(self.derive(iterations=10_000, dklen=32), repeats=3)
-        two_ns = best_ns(self.derive(iterations=10_000, dklen=33), repeats=3)
-        ten_ns = best_ns(self.derive(iterations=10_000, dklen=320), repeats=3)
+        one_ns, two_ns, ten_ns = best_interleaved_ns(
+            [self.derive(iterations=10_000, dklen=dklen) for dklen in (32, 33, 320)]
+        )
 
         assert 1.5 < two_ns / one_ns < 4, f"dklen 33 cost x{two_ns / one_ns:.2f} of dklen 32"
         assert 5 < ten_ns / one_ns < 50, f"dklen 320 cost x{ten_ns / one_ns:.2f} of dklen 32"
