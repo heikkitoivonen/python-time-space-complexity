@@ -25,8 +25,15 @@ unclassified runtime discoveries in a separate report section; `__all__` is
 supporting evidence for review, not automatic promotion to the actionable list.
 Only explicitly documented instance attributes supplement runtime inspection.
 Unavailable or unresolved documented APIs are listed separately. Constants,
-class dunders, and single-underscore modules such as `_thread` and `_tkinter`
-with their submodules, and `__main__` entry points, are excluded. `antigravity`
+single-underscore modules such as `_thread` and `_tkinter` with their
+submodules, and `__main__` entry points, are excluded. So are class dunders,
+except in the modules listed in `DUNDER_MODULES` in
+`scripts/audit_documentation.py`. There, every dunder method of a class the
+inventory documents, or of a type in `RETURNED_TYPES`, is gated even though the
+manifest omits it. Dunders resolved from `object` or another builtin type, data
+such as `__doc__`, the `__annotate__` annotation function, and `__init__` and
+`__new__`, which the class's own row prices, are not. Without a manifest for the running Python none
+of them is ranked. `antigravity`
 and `idlelib.idle` are audited from their source, because importing them runs a
 program.
 A name mention is coverage evidence, not verification of a complexity claim.

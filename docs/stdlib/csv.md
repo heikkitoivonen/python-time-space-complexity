@@ -16,7 +16,8 @@ also retains its O(m + h) header separately from the per-row storage.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `csv.reader(csvfile, dialect, **fmtparams)` | O(1) | O(1) | Wraps any iterable of strings; nothing is read yet |
-| `next(reader)`, iterating a reader | O(k) | O(k) | k = row length; the parsed row is the only thing held |
+| `iter(reader)`, `reader.__iter__()` | O(1) | O(1) | Returns the reader itself, so a second loop resumes where the first stopped |
+| `next(reader)`, `reader.__next__()`, iterating a reader | O(k) | O(k) | k = row length; the parsed row is the only thing held |
 | `reader.line_num` | O(1) | O(1) | Strings taken from the input so far, not rows: from a file, a quoted field spanning two lines advances it by two |
 | `reader.dialect` | O(1) | O(1) | The validated dialect object, built once with the reader |
 
@@ -35,7 +36,9 @@ also retains its O(m + h) header separately from the per-row storage.
 |-----------|------|-------|-------|
 | `csv.DictReader(f, fieldnames=None, restkey=None, restval=None)` | O(1) | O(1) | The header is not read until `.fieldnames` is touched or iteration starts |
 | `DictReader.fieldnames` | O(m + h) | O(m + h) | Reads and keeps the header on first access when fieldnames are omitted; subsequent access is O(1) |
-| Iterating a `DictReader` | O(k + m) per row | O(k + m) per row | After one-time header processing; missing fields use `restval`, and `restkey` collects surplus fields |
+| `iter(dict_reader)`, `DictReader.__iter__()` | O(1) | O(1) | Returns the reader itself and reads nothing, not even the header |
+| `next(dict_reader)`, `DictReader.__next__()`, iterating a `DictReader` | O(k + m) per row | O(k + m) per row | After one-time header processing; missing fields use `restval`, and `restkey` collects surplus fields; blank records are skipped, so one call can take several from the reader |
+| `csv.DictReader[str]`, `DictReader.__class_getitem__()` | O(1) | O(1) | Python 3.12+; a `types.GenericAlias` for type annotations |
 
 ### DictWriter
 
@@ -45,6 +48,7 @@ also retains its O(m + h) header separately from the per-row storage.
 | `DictWriter.writeheader()` | O(m + h) | O(m + h) | Builds a header dictionary and renders all header characters |
 | `DictWriter.writerow(rowdict)` | O(m + k) | O(m + k) | Successful rows without surplus keys: projects the field order, validates keys by default, and renders all row characters |
 | `DictWriter.writerows(rowdicts)` | O(n·(m + k)) | O(m + k) | Rows without surplus keys: one `writerow` per dictionary through a lazy `map`, so the peak is the widest row, not the batch |
+| `csv.DictWriter[str]`, `DictWriter.__class_getitem__()` | O(1) | O(1) | Python 3.12+; a `types.GenericAlias` for type annotations |
 
 ### Dialects and field limits
 
@@ -56,6 +60,7 @@ also retains its O(m + h) header separately from the per-row storage.
 | `csv.get_dialect(name)` | O(1) | O(1) | Dict lookup |
 | `csv.list_dialects()` | O(d) | O(d) | d = registered dialects |
 | `csv.Dialect`, `csv.excel`, `csv.excel_tab`, `csv.unix_dialect` | O(1) | O(1) | Attribute holders; validated once when a reader or writer is built |
+| `pickle.dumps(reader.dialect)`, `reader.dialect.__reduce__()`, `reader.dialect.__reduce_ex__(protocol)` | O(1) | O(1) | Raises `TypeError` for the dialect a reader, a writer or `get_dialect()` returns, so `copy.copy()` fails too; instances of `csv.excel`, `csv.excel_tab` and `csv.unix_dialect` pickle |
 | `Dialect.delimiter`, `Dialect.quotechar`, `Dialect.escapechar`, `Dialect.doublequote`, `Dialect.skipinitialspace`, `Dialect.lineterminator`, `Dialect.quoting`, `Dialect.strict` | O(1) | O(1) | Format parameters, supplied by a `Dialect` subclass or as keyword arguments and copied into a reader or writer when it is built; changing them afterwards does not reach anything already built |
 
 ### Sniffer
@@ -90,6 +95,7 @@ data = "name,age\nAlice,30\nBob,25\n"
 
 # LAZY: O(k) memory - one row at a time (preferred for large files)
 reader = csv.reader(io.StringIO(data))  # O(1) - reads nothing yet
+assert iter(reader) is reader           # O(1) - a reader is its own iterator
 header = next(reader)                   # O(k)
 assert header == ['name', 'age']
 for row in reader:                      # O(k) per row
@@ -185,6 +191,7 @@ import io
 data = "name,age,city\nAlice,30,NYC\nBob,25,LA\n"
 
 reader = csv.DictReader(io.StringIO(data))  # O(1) - the header is not read yet
+assert iter(reader) is reader  # O(1) - still nothing read
 assert reader.fieldnames == ['name', 'age', 'city']  # O(m + h) once, then O(1)
 
 for row in reader:      # O(k + m) per row
@@ -318,6 +325,33 @@ semicolons = csv.reader(io.StringIO("a;b\n"), delimiter=';')
 assert next(semicolons) == ['a', 'b']
 ```
 
+### Pickling a Dialect
+
+The validated dialect a reader or writer holds, and the one `get_dialect()` returns, refuses to
+be pickled or copied. `csv.excel()`, an instance of a `Dialect` subclass, is an ordinary object
+and pickles.
+
+```python
+import copy
+import csv
+import io
+import pickle
+
+reader = csv.reader(io.StringIO("a;b\n"), delimiter=';')
+
+for attempt in (pickle.dumps, copy.copy):
+    try:
+        attempt(reader.dialect)  # O(1) - refused
+    except TypeError as error:
+        assert 'cannot pickle' in str(error)
+    else:
+        raise AssertionError('a built dialect was copied')
+
+# An instance of the excel Dialect subclass is an ordinary object
+restored = pickle.loads(pickle.dumps(csv.excel()))
+assert restored.delimiter == ','
+```
+
 ## Sniffing an Unknown Format
 
 `Sniffer` is the one part of the module that is not a single pass over one row. Both of its
@@ -397,6 +431,7 @@ assert dict(counts) == {'NYC': 2, 'LA': 1}  # O(unique cities)
 ## Version Notes
 
 - **Python 3.12+**: Added `QUOTE_STRINGS` and `QUOTE_NOTNULL`
+- **Python 3.12+**: `DictReader[str]` and `DictWriter[str]` are valid in type annotations
 - **All Python 3**: Open files with `newline=''`, or embedded newlines in quoted fields break
 
 ## Related Modules
