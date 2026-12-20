@@ -7,10 +7,10 @@ produce bytes copy what they return - except that, because nothing can change it
 a strip that strips nothing, a `replace()` that finds nothing. For the mutable counterpart, which always
 copies, see [bytearray](bytearray.md).
 
-`n` is the bytes in the receiver, `k` is the bytes in the other operand (the data concatenated,
-the slice covered, or the characters of a hex string), `m` is the bytes in a pattern (`sub`,
-`old`, `prefix`, `suffix`, `sep`), `p` is the parts handed to `join()`, and `w` is the bytes in
-the result where that differs from `n`. Reading one byte, or one item of a `bytes`, is O(1). The
+`n` is the bytes in the receiver, `k` is the bytes in the other operand (the data concatenated
+or compared, the slice covered, or the characters of a hex string), `m` is the bytes in a pattern
+(`sub`, `old`, `prefix`, `suffix`, `sep`), `p` is the parts handed to `join()`, and `w` is the
+bytes in the result where that differs from `n`. Reading one byte, or one item of a `bytes`, is O(1). The
 `decode()` row assumes a codec and error handler whose cost and output are proportional to their
 input, as the byte-oriented codecs are, and the `%` row assumes values whose formatting costs
 what it emits.
@@ -21,17 +21,20 @@ what it emits.
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `len(b)` | O(1) | O(1) | |
-| `b[i]` | O(1) | O(1) | An `int` in `range(256)`; `b[i] = v` raises `TypeError` |
-| `b[i:j]`, `b[i:j:step]` | O(k) | O(k) | A copy of the k bytes covered; a step-1 slice covering all of `b` is `b` itself, O(1). `memoryview(b)` is the O(1) alternative |
-| `x in b` | O(n) | O(1) | `x` is an `int` or bytes-like; one longer than `b` returns at once |
-| `b + other`, `b += other` | O(n + k) | O(n + k) | `other` is any bytes-like. `+=` cannot grow `b` in place, so a loop of them copies everything accumulated each time |
-| `b * count` | O(n·count) | O(n·count) | O(1) for a count of 1, which returns `b` itself, and for a count of 0 or less, which returns `b''` |
-| `b == other`, `b != other` | O(n) | O(1) | O(1) when the lengths differ; `<` and the other orderings walk to the first difference |
-| `for x in b` | O(n) | O(1) | One `int` per byte; `iter(b)` on its own is O(1) |
-| `hash(b)` | O(n) the first time, then O(1) | O(1) | Cached on the object; an equal `bytes` built separately hashes its n bytes again |
-| `b % values` | O(n + w) | O(n + w) | w = result length |
-| `memoryview(b)` | O(1) | O(1) | A read-only view of the same buffer; slicing the view is O(1) as well |
+| `len(b)`, `bytes.__len__()` | O(1) | O(1) | |
+| `b[i]`, `bytes.__getitem__(i)` | O(1) | O(1) | An `int` in `range(256)`; `b[i] = v` raises `TypeError` |
+| `b[i:j]`, `b[i:j:step]`, `bytes.__getitem__(slice)` | O(k) | O(k) | A copy of the k bytes covered; a step-1 slice covering all of `b` is `b` itself, O(1). `memoryview(b)` is the O(1) alternative |
+| `x in b`, `bytes.__contains__(x)` | O(n) | O(1) | `x` is an `int` or bytes-like; one longer than `b` returns at once |
+| `b + other`, `b += other`, `bytes.__add__(other)` | O(n + k) | O(n + k) | `other` is any bytes-like. O(1) when one operand is empty and the other is an exact `bytes`, which is returned itself. `+=` cannot grow `b` in place, so a loop of them copies everything accumulated each time |
+| `b * count`, `count * b`, `bytes.__mul__(count)`, `bytes.__rmul__(count)` | O(n·count) | O(n·count) | O(1) for a count of 1, which returns `b` itself, and for a count of 0 or less, which returns `b''` |
+| `b == other`, `b != other`, `bytes.__eq__(other)`, `bytes.__ne__(other)` | O(n) | O(1) | O(1) when the lengths differ |
+| `b < other`, `b <= other`, `b > other`, `b >= other`, `bytes.__lt__(other)`, `bytes.__le__(other)`, `bytes.__gt__(other)`, `bytes.__ge__(other)` | O(min(n, k)) | O(1) | Stops at the first byte that differs, and compares the lengths only when there is none. All six comparison dunders return `NotImplemented` for an `other` that is not a `bytes`, and the operator then asks `other` |
+| `iter(b)`, `bytes.__iter__()` | O(1) | O(1) | |
+| `for x in b` | O(n) | O(1) | One `int` per byte |
+| `hash(b)`, `bytes.__hash__()` | O(n) the first time, then O(1) | O(1) | Cached on the object; an equal `bytes` built separately hashes its n bytes again |
+| `b % values`, `bytes.__mod__(values)` | O(n + w) | O(n + w) | w = result length |
+| `bytes.__rmod__(other)` | O(1), O(k + w) when `other` is a `bytes` | O(1), O(k + w) when `other` is a `bytes` | Returns `NotImplemented` for any other `other`, so `5 % b` raises `TypeError`; a `bytes` `other` is formatted with `b` as its values. `bytearray(b"%s") % b` never reaches it: `bytearray` formats it |
+| `memoryview(b)`, `bytes.__buffer__(flags)` | O(1) | O(1) | A read-only view of the same buffer; slicing the view is O(1) as well. `bytes.__buffer__()` is Python 3.12+ |
 
 ### Searching
 
@@ -78,6 +81,15 @@ copy; the others always build a new object, except that the case-changing method
 | `decode(encoding='utf-8', errors='strict')` | O(n) | O(n) | |
 | `hex(sep, bytes_per_sep)` | O(n) | O(n) | Two characters per byte, plus any separators |
 | `bytes.fromhex(string)` | O(k) | O(k) | k = characters, one byte per pair; whitespace between pairs is skipped. Class method |
+| `bytes(b)`, `bytes.__bytes__()` | O(1) | O(1) | `b` itself; an instance of a `bytes` subclass that does not override it gets an exact copy, O(n). See [bytes()](bytes_func.md) |
+
+### Object protocol
+
+| Operation | Time | Space | Notes |
+|-----------|------|-------|-------|
+| `b.name`, `bytes.__getattribute__(name)` | O(1) | O(1) | |
+| `repr(b)`, `str(b)`, `bytes.__repr__()`, `bytes.__str__()` | O(n) | O(n) | `str()` returns the same text, and under `python -b` also issues a `BytesWarning` |
+| `bytes.__getnewargs__()` | O(n) | O(n) | A one-tuple holding an exact `bytes` of the same n bytes |
 
 ## Unchanged Results Are the Receiver
 
@@ -90,6 +102,7 @@ always build a new object from a non-empty `bytes`.
 data = b"Hello"
 
 assert data[:] is data  # O(1) - the whole buffer, step 1
+assert data + b"" is data  # O(1) - nothing to add
 assert bytes(data) is data  # O(1) - see bytes()
 assert data.strip() is data  # O(1) - nothing to strip, only the ends are read
 assert data.replace(b"z", b"y") is data  # O(n) to search, O(1) space
@@ -145,8 +158,8 @@ assert b"".join([fast]) is fast  # a single bytes part is returned itself
 ## Hashing and Dictionary Keys
 
 A `bytes` computes its hash the first time it is asked and keeps it, so a key used many times
-hashes its bytes once. The cache belongs to the object: a fresh slice or concatenation that
-produces an equal `bytes` is a new object, and hashing it reads every byte again. A successful
+hashes its bytes once. The cache belongs to the object: a slice or concatenation that builds a new
+`bytes`, even an equal one, does not share it, and hashing that reads every byte again. A successful
 lookup with a distinct but equal key also compares the two, reading all k bytes of the key.
 
 ```python

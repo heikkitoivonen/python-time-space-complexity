@@ -226,7 +226,11 @@ PROGRAM_MODULES = {"antigravity", "idlelib.idle"}
 # Modules whose classes' dunder methods are audited API, and builtin types, which have a page
 # each, named one at a time as builtins.<type>. build_api_manifest.py leaves every dunder out
 # of the manifests, so these are found at runtime instead; see audited_dunders().
-DUNDER_MODULES = {"csv", "builtins.bytearray"}
+DUNDER_MODULES = {
+    "csv",
+    "builtins.bytearray",
+    "builtins.bytes",
+}
 # A class's own row prices its construction, and __annotate__ is annotation metadata.
 UNAUDITED_DUNDERS = {"__init__", "__new__", "__annotate__", "__annotate_func__"}
 # Types a module hands out without binding them, keyed by the spelling the official

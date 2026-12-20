@@ -18,18 +18,28 @@ Measurement scope:
   `b[:]` and `b[::1]` are the receiver and trace no allocation where `b[1:]`
   of 10,000,000 bytes traces at least that, and a `memoryview` and a slice of
   one trace under 1,000 bytes. Item assignment raises `TypeError` and writing
-  through the view raises `TypeError` for read-only memory.
+  through the view raises `TypeError` for read-only memory. On 3.12+,
+  `__buffer__(0)` returns a read-only `memoryview` of the object and traces
+  under 1,000 bytes on 10,000,000; before 3.12 it is asserted absent.
 * `b + other` scales in each operand separately and leaves both untouched;
   `b * count` scales in the receiver and in the count, measured on 10,000
   and 1,000,000-byte receivers so the result stays under 100 MB. `b * 1` is
-  the receiver and `b * 0` and `b * -1` are empty. Building the same
+  the receiver and `b * 0` and `b * -1` are empty; `count * b` equals
+  `b * count`. `b + b""`, `b"" + b` and `b + bytearray()` are the exact
+  `bytes` operand, and `b + b""` traces under 1,000 bytes on 10,000,000;
+  `b"" + bytearray(b"x")` and a subclass instance plus `b""` are new exact
+  `bytes`. Building the same
   1,000,000 bytes by `+=` from 1,000 chunks costs more than five times
   building them from 100, where `b"".join()` of the same chunks costs under
   three times.
 * `==` between equal 10,000,000-byte objects scales, and between objects of
   different length it does not. `<` between equal-length objects scales when
   they differ only in the last byte and does not when they differ in the
-  first. Iterating with `sum()` scales.
+  first. A 100,000-byte operand on either side costs the same against a
+  100,001- and a 10,000,000-byte one of equal prefix - the min(n, k) of the
+  ordering row - and a prefix orders before the longer object. All six
+  comparison dunders return `NotImplemented` for a `bytearray` operand,
+  where the operators still answer. Iterating with `sum()` scales.
 * `hash()` of a freshly built object scales with its length, timed with the
   object built outside the measurement; a second `hash()` of the same object
   costs the same at both sizes.
@@ -38,7 +48,11 @@ Measurement scope:
   result alone at a fixed two-byte format string, using a `bytes` value.
   A format string of 10,000,000 `-` flags and one `%s`, formatting `b""`,
   returns `b""` and traces a peak of at least 10,000,000 bytes: the n in
-  the space column.
+  the space column. `__rmod__()` returns `NotImplemented` for an int, a
+  `str` and a `bytearray` operand - for an int at the same cost for 100,000
+  and 10,000,000 bytes - and formats a `bytes` one with the receiver as its
+  value, scaling with that template's length; `bytearray(b"<%s>") % b` is a
+  `bytearray` and does not call the `__rmod__()` of a `bytes` subclass.
 * Searching: `find()`, `rfind()` and `in` for an absent byte, `count()` for a
   present one and `in` with a `bytes` pattern scale with the receiver.
   `find()` over a 1,000-byte `start:end` region costs the same in 100,000-
@@ -97,6 +111,24 @@ Measurement scope:
   times as much as the same bytes with a digit in front; `decode()`, `hex()`,
   `isascii()` and `bytes.fromhex()` scale. `fromhex()` takes a `bytes`
   argument from 3.14 and raises `TypeError` before.
+* `__bytes__()` and `bytes()` return an exact `bytes` itself, and for a
+  subclass instance that does not override `__bytes__()` both return an
+  equal exact `bytes`. `__bytes__()` of an exact `bytes` traces under 1,000
+  bytes and costs the same at 100,000 and 10,000,000 bytes, and of a
+  subclass instance traces a full-size peak and scales; the cost of
+  `bytes()` itself is measured in tests/test_bytes_func_complexity.py.
+* `repr()` and `str()` give the same text, `str()` warns under `-b` and not
+  without it, and `repr()` traces a full-size peak and scales. Looking up
+  `b.find` costs the same at 100,000 and 10,000,000 bytes.
+  `__getnewargs__()` of 10,000,000 bytes returns a one-tuple holding an
+  equal exact `bytes` that is not the receiver, traces a full-size peak and
+  scales; for a subclass instance it holds an exact `bytes` too. Whether
+  `pickle` and `copy` call it is not claimed.
+* Each dunder the audit gates for `bytes` on the running interpreter is
+  named on the page as `bytes.__x__(`, and removing those mentions leaves
+  it undocumented; a `bytearray.__x__()` mention does not stand in for it.
+  `__getattribute__` is gated on 3.11 to 3.13 only, where `vars(bytes)`
+  holds it.
 * Every fenced Python block runs in its own subprocess, and a mutated
   assertion in one of them is asserted to fail.
 
@@ -110,7 +142,8 @@ Not settled here:
 * The receiver-identity paths are read from Objects/bytesobject.c and
   Objects/stringlib/{transmogrify,split,partition,join}.h, the same from
   v3.11.14 through v3.14.2; only the pinned interpreter is run locally. They
-  are asserted for an exact `bytes`; a subclass is checked only for `strip()`.
+  are asserted for an exact `bytes`; for a subclass, only `strip()`, `+`
+  with an empty operand, `__bytes__()` and `__getnewargs__()` are checked.
 * The `%` row is measured with `%s` and a `bytes` value. Formatting an `int`
   with `%d` costs what `int` to decimal costs, which the page leaves to the
   value; other conversions are not varied.
@@ -136,6 +169,8 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
+
+from scripts import audit_documentation as audit
 
 PAGE = pathlib.Path(__file__).parent.parent / "docs" / "builtins" / "bytes.md"
 EXPECTED_BLOCKS = 7
@@ -265,6 +300,23 @@ class TestSlicesCopyViewsShare:
         assert view[1:3].tobytes() == b"\x00\x00"
         view.release()
 
+    @pytest.mark.skipif(sys.version_info < (3, 12), reason="__buffer__() exists from 3.12")
+    def test_the_buffer_dunder_exports_a_read_only_view(self) -> None:
+        data = bytes(LARGE)
+        peak = peak_bytes(lambda: data.__buffer__(0).release())
+        view: Any = data.__buffer__(0)
+
+        assert isinstance(view, memoryview) and view.obj is data and view.readonly
+        assert len(view) == LARGE
+        assert peak < 1_000, f"__buffer__() peaked at {peak} bytes"
+        with pytest.raises(TypeError, match="read-only"):
+            view[0] = 1
+        view.release()
+
+    @pytest.mark.skipif(sys.version_info >= (3, 12), reason="__buffer__() exists from 3.12")
+    def test_the_buffer_dunder_is_absent_before_3_12(self) -> None:
+        assert not hasattr(bytes, "__buffer__")
+
     @pytest.mark.timing
     @FRESH_PAGES_ON_WINDOWS
     def test_a_slice_costs_its_own_length_not_the_receiver_s(self) -> None:
@@ -280,8 +332,9 @@ class TestSlicesCopyViewsShare:
 
 
 class TestConcatenationAndRepetition:
-    """`b + other`, `b += other` | O(n + k); `b * count` | O(n·count), O(1)
-    for a count of 1 or of 0 or less."""
+    """`b + other`, `b += other` | O(n + k), O(1) when one operand is empty
+    and the other is an exact `bytes`; `b * count`, `count * b` |
+    O(n·count), O(1) for a count of 1 or of 0 or less."""
 
     def test_concatenation_builds_a_new_object_and_leaves_both_alone(self) -> None:
         original = b"hello"
@@ -297,9 +350,25 @@ class TestConcatenationAndRepetition:
     def test_repetition_by_one_is_the_receiver_and_by_zero_is_empty(self) -> None:
         data = b"ab"
 
-        assert data * 3 == b"ababab"
-        assert data * 1 is data
+        assert data * 3 == b"ababab" and 3 * data == data * 3
+        assert data * 1 is data and 1 * data is data
         assert data * 0 == b"" and data * -1 == b""
+
+    def test_an_empty_operand_returns_the_other_exact_bytes(self) -> None:
+        class Packet(bytes):
+            pass
+
+        data = bytes(LARGE)
+        packet = Packet(b"hello")
+
+        assert data + b"" is data and b"" + data is data
+        assert data + bytearray() is data
+        peak = peak_bytes(lambda: data + b"")
+        assert peak < 1_000, f"adding b'' to {LARGE} bytes peaked at {peak} bytes"
+        from_a_bytearray = b"" + bytearray(b"x")
+        from_a_subclass = packet + b""
+        assert from_a_bytearray == b"x" and type(from_a_bytearray) is bytes
+        assert from_a_subclass == b"hello" and type(from_a_subclass) is bytes
 
     @pytest.mark.timing
     @FRESH_PAGES_ON_WINDOWS
@@ -359,8 +428,10 @@ class TestConcatenationAndRepetition:
 
 
 class TestComparisonsAndIteration:
-    """`==` | O(n), O(1) when the lengths differ; orderings walk to the first
-    difference; iteration | O(n), `iter(b)` O(1)."""
+    """`==` | O(n), O(1) when the lengths differ; `<` and the other orderings
+    | O(min(n, k)), stopping at the first difference; the comparison dunders
+    return `NotImplemented` for an `other` that is not a `bytes`; iteration |
+    O(n), `iter(b)` O(1)."""
 
     def test_the_documented_results(self) -> None:
         data = b"ab"
@@ -368,6 +439,17 @@ class TestComparisonsAndIteration:
         assert data == b"ab" and data != b"abc" and data < b"b" and data > b"aa"
         assert list(data) == [97, 98]
         assert data != bytearray(b"x") and data == bytearray(b"ab")
+        assert data < b"abc" and not b"abc" < data and b"b" > b"abc"
+
+    def test_the_dunders_decline_an_operand_that_is_not_bytes(self) -> None:
+        data = b"ab"
+        other = bytearray(b"ab")
+
+        for name in ("__eq__", "__ne__", "__lt__", "__le__", "__gt__", "__ge__"):
+            assert getattr(data, name)(other) is NotImplemented, name
+            assert getattr(data, name)(b"ab") is not NotImplemented, name
+        assert data == other and data <= other and data >= other
+        assert not data < other and not data > other and data < bytearray(b"b")
 
     @pytest.mark.timing
     def test_equality_walks_equal_lengths_and_shortcuts_different_ones(self) -> None:
@@ -393,6 +475,21 @@ class TestComparisonsAndIteration:
         assert small < small_last and large < large_first
         assert_linear("< differing in the last byte", at_the_end)
         assert at_the_start < CONSTANT, f"< differing at once cost x{at_the_start:.2f}"
+
+    @pytest.mark.timing
+    def test_ordering_walks_only_the_shorter_operand(self) -> None:
+        """O(min(n, k)): a hundredfold longer operand of equal prefix, on
+        either side, costs the same."""
+        small, small_longer, large = bytes(SMALL), bytes(SMALL + 1), bytes(LARGE)
+
+        longer_other = growth(lambda: small < small_longer, lambda: small < large, inner=10)
+        longer_receiver = growth(lambda: small_longer < small, lambda: large < small, inner=10)
+
+        assert small < large and not large < small
+        assert longer_other < CONSTANT, f"< against a 100x longer operand cost x{longer_other:.2f}"
+        assert longer_receiver < CONSTANT, (
+            f"< on a 100x longer receiver cost x{longer_receiver:.2f}"
+        )
 
     @pytest.mark.timing
     def test_iteration_scales_and_making_an_iterator_does_not(self) -> None:
@@ -441,8 +538,14 @@ class TestHashIsCached:
         assert cached < CONSTANT, f"a cached hash() cost x{cached:.2f} on 100x the bytes"
 
 
+# typeshed does not declare the reflected slot bytes defines.
+RMOD = vars(bytes)["__rmod__"]
+
+
 class TestFormatting:
-    """`b % values` | O(n + w) | O(n + w)."""
+    """`b % values` | O(n + w) | O(n + w); `bytes.__rmod__(other)` | O(1),
+    `NotImplemented`, for an `other` that is not a `bytes`, and formats a
+    `bytes` `other` at O(k + w)."""
 
     def test_the_documented_results(self) -> None:
         assert b"%s-%d" % (b"x", 5) == b"x-5"
@@ -469,6 +572,41 @@ class TestFormatting:
 
         assert_linear("% over 100x the template", by_template)
         assert_linear("% over 100x the result", by_result)
+
+    def test_the_reflected_operator_formats_only_a_bytes_template(self) -> None:
+        data = b"abc"
+
+        for other in (5, "%s", bytearray(b"%s")):
+            assert RMOD(data, other) is NotImplemented
+        assert RMOD(data, b"<%s>") == b"<abc>"
+        with pytest.raises(TypeError):
+            5 % data  # type: ignore[operator]
+        formatted = bytearray(b"<%s>") % data
+        assert formatted == b"<abc>" and type(formatted) is bytearray
+
+    def test_a_bytearray_template_never_calls_it(self) -> None:
+        class Refusing(bytes):
+            def __rmod__(self, other: object) -> object:
+                raise AssertionError("bytearray formatting reached __rmod__")
+
+        assert bytearray(b"<%s>") % Refusing(b"abc") == b"<abc>"
+
+    @pytest.mark.timing
+    def test_rejecting_a_non_bytes_does_not_scale_with_the_receiver(self) -> None:
+        small, large = letters(SMALL), letters(LARGE)
+
+        ratio = growth(lambda: RMOD(small, 5), lambda: RMOD(large, 5), inner=100)
+
+        assert ratio < CONSTANT, f"__rmod__() on 100x the bytes cost x{ratio:.2f}"
+
+    @pytest.mark.timing
+    @FRESH_PAGES_ON_WINDOWS
+    def test_a_bytes_template_scales_with_its_length(self) -> None:
+        small_template, large_template = letters(SMALL) + b"%s", letters(LARGE) + b"%s"
+
+        ratio = growth(lambda: RMOD(b"x", small_template), lambda: RMOD(b"x", large_template))
+
+        assert_linear("__rmod__() over 100x the template", ratio)
 
 
 class TestSearching:
@@ -966,6 +1104,138 @@ class TestPredicatesAndConversions:
 
         for name, ratio in ratios.items():
             assert_linear(name, ratio)
+
+
+class TestBytesOfABytes:
+    """`bytes(b)`, `bytes.__bytes__()` | O(1) | O(1), `b` itself; an
+    instance of a `bytes` subclass gets an exact copy, O(n)."""
+
+    def test_an_exact_bytes_is_itself_and_a_subclass_is_copied(self) -> None:
+        class Packet(bytes):
+            pass
+
+        data = bytes(LARGE)
+        packet = Packet(data)
+
+        assert data.__bytes__() is data and bytes(data) is data
+        for copied in (packet.__bytes__(), bytes(packet)):
+            assert type(copied) is bytes and copied == data
+        exact = peak_bytes(data.__bytes__)
+        subclass = peak_bytes(packet.__bytes__)
+        assert exact < 1_000, f"__bytes__() of an exact bytes peaked at {exact} bytes"
+        assert subclass >= LARGE, f"__bytes__() of a {LARGE}-byte subclass peaked at {subclass}"
+
+    @pytest.mark.timing
+    @FRESH_PAGES_ON_WINDOWS
+    def test_only_the_subclass_copy_scales(self) -> None:
+        class Packet(bytes):
+            pass
+
+        small, large = letters(SMALL), letters(LARGE)
+        small_packet, large_packet = Packet(small), Packet(large)
+
+        exact = growth(small.__bytes__, large.__bytes__, inner=100)
+        subclass = growth(small_packet.__bytes__, large_packet.__bytes__, inner=3)
+
+        assert exact < CONSTANT, f"__bytes__() of an exact bytes cost x{exact:.2f} on 100x"
+        assert_linear("__bytes__() of a subclass", subclass)
+
+
+class TestObjectProtocol:
+    """`b.name` | O(1); `repr(b)`, `str(b)` | O(n) | O(n), the same text,
+    with a `BytesWarning` from `str()` under `-b`; `__getnewargs__()` |
+    O(n) | O(n), a one-tuple holding a copy."""
+
+    def test_str_is_repr_and_warns_under_dash_b(self) -> None:
+        data = b"a'\x00"
+        command = "str(b'a')"
+
+        assert repr(data) == str(data) == 'b"a\'\\x00"'
+        warned, quiet = (
+            subprocess.run(
+                [sys.executable, *flags, "-c", command],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            for flags in (["-b"], [])
+        )
+        assert "BytesWarning: str() on a bytes instance" in warned.stderr
+        assert quiet.stderr == ""
+
+    def test_repr_allocates_its_text(self) -> None:
+        data = letters(LARGE)
+
+        peak = peak_bytes(lambda: repr(data))
+
+        assert peak >= LARGE, f"repr() of {LARGE} bytes peaked at {peak}"
+
+    @pytest.mark.timing
+    @FRESH_PAGES_ON_WINDOWS
+    def test_repr_scales_and_attribute_lookup_does_not(self) -> None:
+        small, large = letters(SMALL), letters(LARGE)
+
+        representing = growth(lambda: repr(small), lambda: repr(large), inner=3)
+        lookup = growth(lambda: small.find, lambda: large.find, inner=100)
+
+        assert_linear("repr(b)", representing)
+        assert lookup < CONSTANT, f"b.find lookup cost x{lookup:.2f} on 100x the bytes"
+
+    def test_getnewargs_holds_a_copy(self) -> None:
+        class Packet(bytes):
+            pass
+
+        data = letters(LARGE)
+
+        args = data.__getnewargs__()
+        assert type(args) is tuple and len(args) == 1
+        (copied,) = args
+        assert copied == data and copied is not data and type(copied) is bytes
+        (from_subclass,) = Packet(b"abc").__getnewargs__()
+        assert from_subclass == b"abc" and type(from_subclass) is bytes
+        peak = peak_bytes(data.__getnewargs__)
+        assert peak >= LARGE, f"__getnewargs__() of {LARGE} bytes peaked at {peak}"
+
+    @pytest.mark.timing
+    @FRESH_PAGES_ON_WINDOWS
+    def test_getnewargs_scales_with_the_bytes(self) -> None:
+        small, large = letters(SMALL), letters(LARGE)
+
+        ratio = growth(small.__getnewargs__, large.__getnewargs__, inner=3)
+
+        assert_linear("__getnewargs__()", ratio)
+
+
+class TestEveryDunderHasItsOwnMention:
+    """Each dunder the audit gates for `bytes` is covered by the page only
+    through its own `bytes.__x__(` mention, not by another class's."""
+
+    def test_bytes_is_gated_for_every_dunder_it_defines(self) -> None:
+        expected = {
+            "__add__", "__bytes__", "__contains__", "__getitem__", "__getnewargs__",
+            "__hash__", "__iter__", "__len__", "__mod__", "__mul__", "__repr__",
+            "__rmod__", "__rmul__", "__str__",
+            "__eq__", "__ne__", "__lt__", "__le__", "__gt__", "__ge__",
+        }  # fmt: skip
+        if sys.version_info >= (3, 12):
+            expected.add("__buffer__")
+        if sys.version_info < (3, 14):
+            expected.add("__getattribute__")
+
+        assert "builtins.bytes" in audit.DUNDER_MODULES
+        assert audit.audited_dunders(bytes) == expected
+
+    @pytest.mark.parametrize("dunder", sorted(audit.audited_dunders(bytes)))
+    def test_the_page_covers_it_only_through_its_own_mention(self, dunder: str) -> None:
+        name = f"builtins.bytes.{dunder}"
+        text = PAGE.read_text(encoding="utf-8")
+        removed = text.replace(f"`bytes.{dunder}(", "`removed(")
+
+        assert removed != text, f"bytes.{dunder}() is not on the bytes page"
+        assert audit.documents_name(text, "builtins", name, dedicated=True)
+        assert not audit.documents_name(removed, "builtins", name, dedicated=True)
+        # Another class's dunder does not stand in for it.
+        assert not audit.documents_name(f"`bytearray.{dunder}()`", "builtins", name, dedicated=True)
 
 
 def _blocks() -> list[tuple[int, str]]:
