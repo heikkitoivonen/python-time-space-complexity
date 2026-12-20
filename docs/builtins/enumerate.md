@@ -16,10 +16,13 @@ which holds for a `start` that fits in a machine word.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `enumerate(iterable, start=0)` | O(1) | O(1) | Calls `iter(iterable)` once and takes no items; a non-iterable raises `TypeError` here |
-| `next()` on an enumerate object | O(1) | O(1) | Takes one item from the underlying iterator |
+| `next()` on an enumerate object, `enumerate.__next__()` | O(1) | O(1) | Takes one item from the underlying iterator |
+| `iter()` on an enumerate object, `enumerate.__iter__()` | O(1) | O(1) | Returns the object itself, so a second loop resumes where the first stopped |
 | Iterating an enumerate object | O(n) | O(1) | Tuples are produced one at a time, not accumulated |
 | `list(enumerate(iterable))` | O(n) | O(n) | Holds all n tuples |
-| `enumerate[T]` | O(1) | O(1) | A generic alias for type hints |
+| `enumerate.__reduce__()` | O(1) | O(1) | Returns the underlying iterator and the next index; see [Copying and Pickling](#copying-and-pickling) |
+| Attribute lookup on an enumerate object, `enumerate.__getattribute__(name)` | O(1) | O(1) | |
+| `enumerate[T]`, `enumerate.__class_getitem__(item)` | O(1) | O(1) | A `types.GenericAlias` for type hints |
 
 ## Basic Usage
 
@@ -81,6 +84,7 @@ assert next(pairs) == (4, 4)      # O(1) - resumes where the loop stopped
 
 ```python
 pairs = enumerate(['a', 'b'])
+assert iter(pairs) is pairs       # O(1) - the object is its own iterator
 assert list(pairs) == [(0, 'a'), (1, 'b')]
 assert list(pairs) == []          # already exhausted
 
@@ -105,6 +109,39 @@ To reverse or index the pairs, build a list first, which costs O(n) time and spa
 pairs = list(enumerate(['a', 'b', 'c']))      # O(n)
 assert pairs[::-1] == [(2, 'c'), (1, 'b'), (0, 'a')]
 assert pairs[1] == (1, 'b')
+```
+
+## Copying and Pickling
+
+`enumerate.__reduce__()` gives the underlying iterator and the next index, not the pairs, so
+copying works on that iterator. `copy.copy()` shares it: the copy and the original take items from
+one iterator and keep separate counters. Pickling and `copy.deepcopy()` pickle or deep-copy the
+iterator, at whatever that costs; both fail for a generator, which cannot be pickled.
+
+```python
+import copy
+import pickle
+
+pairs = enumerate(['a', 'b', 'c', 'd'])
+assert next(pairs) == (0, 'a')
+
+cls, (iterator, index) = pairs.__reduce__()   # O(1)
+assert cls is enumerate and index == 1
+assert type(iterator).__name__ == 'list_iterator'
+
+shared = copy.copy(pairs)                     # O(1) - the same list iterator
+assert next(shared) == (1, 'b')
+assert next(pairs) == (1, 'c')                # one iterator, two counters
+
+restored = pickle.loads(pickle.dumps(pairs))  # pickles the list iterator
+assert list(restored) == [(2, 'd')]
+
+try:
+    pickle.dumps(enumerate(x for x in 'ab'))
+except TypeError as exc:
+    assert "cannot pickle 'generator' object" in str(exc)
+else:
+    raise AssertionError("a generator was pickled")
 ```
 
 ## enumerate() vs range(len(...))
