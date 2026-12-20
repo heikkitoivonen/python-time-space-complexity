@@ -237,6 +237,7 @@ DUNDER_MODULES = {
     "builtins.filter",
     "builtins.float",
     "builtins.frozendict",
+    "builtins.frozenset",
 }
 # A class's own row prices its construction, and __annotate__ is annotation metadata.
 UNAUDITED_DUNDERS = {"__init__", "__new__", "__annotate__", "__annotate_func__"}
