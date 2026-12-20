@@ -13,11 +13,13 @@ method body, which costs what it does.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `classmethod(func)`, `@classmethod` | O(1) | O(1) | Once, when the class body runs |
-| `Cls.method`, `obj.method` | O(1) | O(1) | Builds a new bound method on each access, with the class as `__self__` |
+| `Cls.method`, `obj.method`, `classmethod.__get__(instance, owner=None)` | O(1) | O(1) | Builds a new bound method on each access, with the class as `__self__` |
 | `Cls.method(...)` | O(1) | O(1) | Plus the method body; the class is passed as the first argument |
 | Looking up an inherited classmethod | O(1) | O(1) | The type attribute cache answers repeated lookups at any depth |
 | First lookup after the class or a base changes | O(d) | O(d) | Walks the MRO, then the result is cached again |
 | Lookup on a class modified and read over and over (3.13+) | O(d) | O(1) | The class stops being cached; see [Class State and the Attribute Cache](#class-state-and-the-attribute-cache) |
+| `repr(classmethod(func))`, `classmethod.__repr__()` | O(r) | O(r) | r = characters in the wrapped callable's `repr()`, which the text embeds; plus the cost of that call |
+| `classmethod[T]`, `classmethod.__class_getitem__(item)` | O(1) | O(1) | Python 3.14+; a `types.GenericAlias` for type annotations |
 
 ## Basic Usage
 
@@ -64,10 +66,10 @@ assert (p2.x, p2.y) == (3.5, 4.5)
 
 ## Binding the Class
 
-The class stores the `classmethod` object itself. Reading the attribute calls its `__get__()`,
-which builds a bound method whose `__self__` is the class - also when the attribute is read
-through an instance, whose only contribution is its type. An instance attribute of the same
-name shadows the classmethod, because it is a non-data descriptor.
+The class stores the `classmethod` object itself. Reading the attribute calls its
+`classmethod.__get__()`, which builds a bound method whose `__self__` is the class - also when
+the attribute is read through an instance, whose only contribution is its type. An instance
+attribute of the same name shadows the classmethod, because it is a non-data descriptor.
 
 ```python
 class Example:
@@ -84,6 +86,7 @@ assert Example.info is not Example.info  # a fresh object on each access
 assert Example.info == Example.info  # but equal ones
 
 obj = Example()
+assert descriptor.__get__(obj) == obj.info  # O(1) - what reading obj.info does
 assert obj.info.__self__ is Example  # the instance is not passed
 assert obj.info() == Example.info() == "I am Example"
 ```
@@ -233,6 +236,7 @@ assert Vector.from_dict({"x": 3, "y": 4}).to_list() == [3, 4]
 
 ## Version Notes
 
+- **Python 3.14+**: `classmethod` is subscriptable at runtime: `classmethod[T]` is a `types.GenericAlias`
 - **Python 3.13+**: `classmethod` no longer wraps other descriptors: `@classmethod` over `@property` gives a bound method, not the property's value. The chaining was deprecated in 3.11
 - **Python 3.13+**: A class modified and read over and over stops using the type attribute cache, and lookups on it are O(d)
 - **Python 3.10+**: A `classmethod` copies `__name__`, `__qualname__`, `__module__` and `__doc__` from its function, and exposes the function as `__wrapped__`
