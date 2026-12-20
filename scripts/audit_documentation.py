@@ -223,9 +223,10 @@ SPECIAL_BUILTINS = {"__import__"}
 # Importing these runs a program (antigravity opens a web browser, idlelib.idle starts
 # IDLE), so their names are read from source instead.
 PROGRAM_MODULES = {"antigravity", "idlelib.idle"}
-# Modules whose classes' dunder methods are audited API. build_api_manifest.py leaves every
-# dunder out of the manifests, so these are found at runtime instead; see audited_dunders().
-DUNDER_MODULES = {"csv"}
+# Modules whose classes' dunder methods are audited API, and builtin types, which have a page
+# each, named one at a time as builtins.<type>. build_api_manifest.py leaves every dunder out
+# of the manifests, so these are found at runtime instead; see audited_dunders().
+DUNDER_MODULES = {"csv", "builtins.bytearray"}
 # A class's own row prices its construction, and __annotate__ is annotation metadata.
 UNAUDITED_DUNDERS = {"__init__", "__new__", "__annotate__", "__annotate_func__"}
 # Types a module hands out without binding them, keyed by the spelling the official
@@ -620,11 +621,11 @@ def is_dunder(name: str) -> bool:
 
 
 def audited_dunders(cls: type) -> set[str]:
-    """Dunder methods a class resolves to a definition outside ``builtins``.
+    """Dunder methods a class defines, or resolves to a definition outside ``builtins``.
 
     What ``object`` and the other builtin types supply belongs on their own pages, even
-    when a later base also defines the name, and data such as ``__doc__``, ``__dict__``
-    or ``__hash__ = None`` is not a method.
+    when a later base also defines the name, so a builtin type counts only its own; data
+    such as ``__doc__``, ``__dict__`` or ``__hash__ = None`` is not a method.
     """
     candidates = {
         member
@@ -635,7 +636,7 @@ def audited_dunders(cls: type) -> set[str]:
     return {
         member
         for member in candidates
-        if field_owner(cls, member).__module__ != "builtins"
+        if ((owner := field_owner(cls, member)) is cls or owner.__module__ != "builtins")
         and (
             callable(value := inspect.getattr_static(cls, member, None))
             or isinstance(value, (classmethod, staticmethod))
@@ -694,7 +695,8 @@ def inspect_public_api(
     imports. Constants are excluded, and so are class dunder members outside
     DUNDER_MODULES; __import__ remains included as a builtin API. In a DUNDER_MODULES
     module, the classes the inventory documents under its name, and its RETURNED_TYPES,
-    contribute their audited_dunders(), marked ``dunder``. A ``__main__`` binding is never
+    contribute their audited_dunders(), marked ``dunder``; so does a documented class
+    named in DUNDER_MODULES itself, such as builtins.bytearray. A ``__main__`` binding is never
     resolved: that would run the program. No API functions or constructors are called;
     descriptors are inspected statically.
     """
@@ -724,7 +726,9 @@ def inspect_public_api(
             visit_members(name, obj, ancestors)
 
     def visit_members(name: str, cls: type, ancestors: tuple[type, ...]) -> None:
-        audited = module.__name__ in DUNDER_MODULES and (name in apis or name in RETURNED_TYPES)
+        audited = (module.__name__ in DUNDER_MODULES or name in DUNDER_MODULES) and (
+            name in apis or name in RETURNED_TYPES
+        )
         for member, dunder in member_names(cls, hints, audited):
             value = inspect.getattr_static(cls, member, None)
             visit(f"{name}.{member}", value, (*ancestors, cls), dunder)
@@ -1018,6 +1022,9 @@ def documents_member(text: str, owner: str, member: str, dedicated: bool) -> boo
     if not is_dunder(member) and any(mentions(text, f"{alias}.{member}") for alias in aliases):
         return True
     if dedicated:
+        # A dunder qualified by another class, `bytes.__iter__`, is that class's.
+        if is_dunder(member):
+            return re.search(r"(?<![\w.])" + re.escape(member) + r"(?!\w)", text) is not None
         return mentions(text, member)
     lines = text.splitlines()
     for index, line in enumerate(lines):

@@ -271,11 +271,15 @@ def test_builtin_descriptors_do_not_break_inventory(module: str) -> None:
     result = audit.inspect_module_worker(module)
     assert result["errors"] == []
     names = {item["name"] for item in result["items"]}
-    assert not any(
-        name.count(".") >= 2 and name.rsplit(".", 1)[-1].startswith("__") for name in names
-    )
+    dunders = {
+        name for name in names if name.count(".") >= 2 and name.rsplit(".", 1)[-1].startswith("__")
+    }
+    # Only the builtin types named in DUNDER_MODULES contribute dunders.
+    assert dunders == {item["name"] for item in result["items"] if item.get("dunder")}
+    assert {name.rsplit(".", 1)[0] for name in dunders} <= audit.DUNDER_MODULES
     if module == "builtins":
         assert "builtins.type.mro" in names
+        assert "builtins.bytearray.__iter__" in dunders
         assert "builtins.memoryview.nbytes" in names
         assert "builtins.__import__" in names
         assert "builtins.__debug__" not in names
@@ -1250,3 +1254,45 @@ def test_csv_inventories_its_dunders_and_returned_types() -> None:
     # A re-exported class the inventory does not document under csv adds no dunders.
     assert "csv.StringIO" in names
     assert not any(name.startswith("csv.StringIO.__") for name in names)
+
+
+def test_a_builtin_type_audits_only_the_dunders_it_defines() -> None:
+    dunders = audit.audited_dunders(bytearray)
+
+    assert {"__iter__", "__getitem__", "__mod__", "__reduce_ex__", "__alloc__"} <= dunders
+    # object's own, data and the constructor pair are left out.
+    assert not dunders & {"__format__", "__setattr__", "__hash__", "__doc__", "__init__", "__new__"}
+    assert ("__buffer__" in dunders) == (sys.version_info >= (3, 12))
+    # bool inherits int's arithmetic; that belongs on the int page.
+    assert "__and__" in vars(bool) and "__add__" not in vars(bool)
+    assert "__and__" in audit.audited_dunders(bool)
+    assert "__add__" not in audit.audited_dunders(bool)
+
+
+def test_a_builtin_type_is_gated_when_named_in_dunder_modules(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(audit, "DUNDER_MODULES", {"builtins.bytearray"})
+    items = audit.inspect_public_api(audit.builtins)["items"]
+    dunders = {item["name"] for item in items if item.get("dunder")}
+
+    assert dunders == {f"builtins.bytearray.{name}" for name in audit.audited_dunders(bytearray)}
+    assert not any(name.startswith("builtins.bytes.__") for name in {i["name"] for i in items})
+
+
+BYTEARRAY_PAGE = Path(__file__).parent.parent / "docs" / "builtins" / "bytearray.md"
+
+
+@pytest.mark.parametrize("dunder", sorted(audit.audited_dunders(bytearray)))
+def test_the_bytearray_page_covers_each_dunder_only_through_its_own_mention(dunder: str) -> None:
+    assert "builtins.bytearray" in audit.DUNDER_MODULES
+    name = f"builtins.bytearray.{dunder}"
+    text = BYTEARRAY_PAGE.read_text(encoding="utf-8")
+    removed = text.replace(f"`bytearray.{dunder}(", "`removed(")
+
+    assert removed != text, f"bytearray.{dunder}() is not on the bytearray page"
+    assert audit.documents_name(text, "builtins", name, dedicated=True)
+    assert not audit.documents_name(removed, "builtins", name, dedicated=True)
+    # Another class's dunder does not stand in for it, while a bare one does.
+    assert not audit.documents_name(f"`bytes.{dunder}()`", "builtins", name, dedicated=True)
+    assert audit.documents_name(f"`{dunder}()`", "builtins", name, dedicated=True)

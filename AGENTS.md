@@ -251,7 +251,8 @@ each `encodings` module repeats are not in the official API inventory, so they
 land under needs-classification rather than as misses. Class dunder methods are
 audited only for the modules in `DUNDER_MODULES` in
 `scripts/audit_documentation.py`; add a module's name to that set when its page
-documents them (see the `documenting-complexity-modules` skill).
+documents them, or `builtins.<type>` for a builtin type's page (see the
+`documenting-complexity-modules` skill).
 
 Local work and CI both run on Linux, so a module that only exists on another
 platform - `winreg`, `msvcrt`, `asyncio.windows_events` - is reported under
