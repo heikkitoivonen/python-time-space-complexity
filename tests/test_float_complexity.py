@@ -62,6 +62,45 @@ Measurement scope:
   for a string where `float()` parses it. Its absence before 3.14 is asserted.
 * Rounding: `round(2.675, 2)` is 2.67 and `Decimal(2.675)` is below
   `Decimal('2.675')`.
+* arithmetic dunders: each forward and reflected dunder of +, -, *, /, //,
+  %, divmod and ** equals its operator for a float, int and bool `y`, the
+  reflected one with `y` first, and returns NotImplemented for a str,
+  complex, Fraction and Decimal; int's own forward dunder returns
+  NotImplemented for a float, so an int on the left reaches the reflected
+  one. `1.5 + 1j` is a complex and `1.5 + Fraction(1, 2)` is 2.0. 10**400
+  on the left raises OverflowError under every operator, and rejecting 2**k
+  on the left of +, // and ** costs between x20 and x1,000 from
+  k = 100,000 to k = 10,000,000 (measured about x75). A zero divisor (0.0,
+  -0.0 and 0) raises ZeroDivisionError for /, //, % and divmod with a float
+  on the left and through their forward dunders, and 0.0 and -0.0 do with an
+  int on the left and through their reflected dunders;
+  pow() with a modulus of 3 or 5 raises TypeError for (float, int) and
+  (int, float) operands, `float.__pow__` with one for (float, int), and a
+  modulus of None is plain exponentiation for both. `float.__pos__` is `x` for an
+  exact float and a new plain float for a subclass instance.
+* comparison dunders: all six agree with their operators for floats, for
+  `2**53 + 1` against `float(2**53)` and for 10**400, and return
+  NotImplemented for a str, Fraction and Decimal.
+* conversion dunders: `__hash__`, `__repr__` and `__format__` agree with
+  `hash()`, `repr()` and `format()` for 0.1, -2.5, 1e300 and 5e-324, and an
+  empty spec gives `str(x)`; `__int__`, `__trunc__`, `__floor__`, `__ceil__`
+  and `__round__` return the int the matching function returns, up to the
+  largest float, and raise as it does for inf and nan; `round()` and
+  `__round__` with an ndigits of None return an int, and both raise
+  OverflowError for the largest float at ndigits -308. `round(1e300, 2)`
+  costs over 10x `round(1.5, 2)` (measured about x135). `float.__float__`
+  returns an exact float itself and a new plain float for a subclass.
+* `__getformat__('double')` and `('float')` name the running platform's
+  `sys.byteorder`, also on a subclass, the string 'int' raises ValueError
+  and None raises TypeError. `__getnewargs__()` is `(1.5,)` holding a plain float for a
+  subclass instance; pickling a subclass whose `__getnewargs__` counts its
+  calls calls it once at every protocol from 2 up and not at 0 or 1, and
+  1.5, -0.0 (sign included), inf and a subclass instance round-trip at
+  every protocol.
+* every audited dunder of float is on the page as `float.__x__(`, and
+  removing that mention uncovers it, except `__float__`, which the
+  `from_number()` row also names bare, and `__radd__`, which the Mixing
+  Floats and Ints example also names.
 * Every fenced Python block runs in its own subprocess with warnings as
   errors, and a mutated assertion in one of them is asserted to fail.
 
@@ -84,6 +123,22 @@ Not settled here:
   raising ValueError; only ASCII input is measured.
 * The cost of an operand's `__float__()` or `__index__()` under
   `float.from_number()` or `float()` is that method's own.
+* That the cost of `round(x, ndigits)` grows with the integer digits of `x`
+  is timed for 1e300 against 1.5 at ndigits 2 only; `double_round()` in
+  Objects/floatobject.c converts through `_Py_dg_dtoa()` in mode 3, and an
+  ndigits above 323 or below -308, or a non-finite `x`, skips the
+  conversion. That `__getformat__()` is meant mainly for CPython's own
+  tests is its docstring's statement.
+* Not priced: the length of a format spec, of an attribute name and of the
+  string passed to `__getformat__()`. A spec such as "." + "0" * 10**6 +
+  "2f" is parsed in time proportional to its length, a fresh, uninterned
+  attribute name is hashed in full, and a `__getformat__()` argument is
+  scanned for null characters (and a non-ASCII one encoded to UTF-8) before
+  it is compared; ordinary specs, identifiers and the two accepted strings
+  are a few characters.
+* `float.__getattribute__` is in `vars(float)`, and so audited, on 3.11
+  only, which is asserted; later releases inherit it from `object`. Its row
+  is checked by looking up `real` and `imag`, on every version.
 * Not varied: subnormal operands in the timing tests, NaN payloads, and
   locale. Format time is measured for `'f'` only, allocation for `'f'` and
   `'e'`, output length for `'f'`, `'e'`, `'g'` and width padding; other format
@@ -93,7 +148,9 @@ Not settled here:
 from __future__ import annotations
 
 import math
+import operator
 import pathlib
+import pickle
 import random
 import re
 import subprocess
@@ -107,6 +164,8 @@ from fractions import Fraction
 from typing import Any
 
 import pytest
+
+from scripts import audit_documentation as audit
 
 PAGE = pathlib.Path(__file__).parent.parent / "docs" / "builtins" / "float.md"
 EXPECTED_BLOCKS = 4
@@ -522,6 +581,290 @@ class TestRounding:
     def test_a_decimal_halfway_case_stored_below_half_rounds_down(self) -> None:
         assert Decimal(2.675) < Decimal("2.675")
         assert round(2.675, 2) == 2.67
+
+
+FORWARD = [
+    pytest.param(operator.add, "__add__", "__radd__", id="+"),
+    pytest.param(operator.sub, "__sub__", "__rsub__", id="-"),
+    pytest.param(operator.mul, "__mul__", "__rmul__", id="*"),
+    pytest.param(operator.truediv, "__truediv__", "__rtruediv__", id="/"),
+    pytest.param(operator.floordiv, "__floordiv__", "__rfloordiv__", id="//"),
+    pytest.param(operator.mod, "__mod__", "__rmod__", id="%"),
+    pytest.param(divmod, "__divmod__", "__rdivmod__", id="divmod"),
+    pytest.param(operator.pow, "__pow__", "__rpow__", id="**"),
+]
+
+
+class TestArithmeticDunders:
+    """Arithmetic rows and the paragraph above the tables: each operator's
+    dunder gives the operator's result for a float or int `y`, returns
+    NotImplemented for anything else, and the reflected dunders put `y` first
+    and are what Python reaches when an int is on the left."""
+
+    @pytest.mark.parametrize(("op", "forward", "reflected"), FORWARD)
+    def test_both_dunders_give_the_operator_s_result(
+        self, op: Callable[[Any, Any], Any], forward: str, reflected: str
+    ) -> None:
+        x = 7.5
+        for y in (2.0, -3.25, 3, True):
+            assert getattr(float, forward)(x, y) == op(x, y)
+            assert getattr(float, reflected)(x, y) == op(y, x)
+
+    @pytest.mark.parametrize(("op", "forward", "reflected"), FORWARD)
+    def test_any_other_operand_is_not_implemented(
+        self, op: Callable[[Any, Any], Any], forward: str, reflected: str
+    ) -> None:
+        for other in ("2", 2j, Fraction(1, 2), Decimal(2)):
+            assert getattr(float, forward)(1.5, other) is NotImplemented
+            assert getattr(float, reflected)(1.5, other) is NotImplemented
+
+    @pytest.mark.parametrize(("op", "forward", "reflected"), FORWARD)
+    def test_int_s_method_defers_to_the_reflected_dunder(
+        self, op: Callable[[Any, Any], Any], forward: str, reflected: str
+    ) -> None:
+        assert getattr(int, forward)(2_000, 1.5) is NotImplemented
+        assert op(2_000, 1.5) == getattr(float, reflected)(1.5, 2_000)
+
+    def test_the_other_type_computes_a_mixed_operation(self) -> None:
+        assert 1.5 + 1j == complex(1.5, 1)
+        assert type(1.5 + 1j) is complex
+        assert 1.5 + Fraction(1, 2) == 2.0
+        assert type(1.5 + Fraction(1, 2)) is float
+
+    @pytest.mark.parametrize(("op", "forward", "reflected"), FORWARD)
+    def test_an_int_beyond_the_float_range_raises_on_the_left(
+        self, op: Callable[[Any, Any], Any], forward: str, reflected: str
+    ) -> None:
+        with pytest.raises(OverflowError, match="too large to convert to float"):
+            op(10**400, 1.5)
+        with pytest.raises(OverflowError, match="too large to convert to float"):
+            op(1.5, 10**400)
+
+    @pytest.mark.timing
+    @pytest.mark.parametrize(
+        "operation",
+        [lambda x, n: n + x, lambda x, n: n // x, lambda x, n: n**x],
+        ids=["int + x", "int // x", "int ** x"],
+    )
+    def test_converting_a_power_of_two_on_the_left_is_linear(
+        self, operation: Callable[[float, int], Any]
+    ) -> None:
+        def reject(n: int) -> None:
+            try:
+                operation(1.5, n)
+            except OverflowError:
+                return
+            raise AssertionError("an int beyond the float range was converted")
+
+        small, large = 1 << 100_000, 1 << 10_000_000
+        ratio = best_ns(lambda: reject(large)) / best_ns(lambda: reject(small))
+        assert 20 < ratio < 1_000, f"100x the bits cost x{ratio:.1f}; linear predicts x100"
+
+    @pytest.mark.parametrize(("op", "forward", "reflected"), FORWARD[3:7])
+    def test_a_zero_divisor_raises(
+        self, op: Callable[[Any, Any], Any], forward: str, reflected: str
+    ) -> None:
+        for zero in (0.0, -0.0, 0):
+            with pytest.raises(ZeroDivisionError):
+                op(1.5, zero)
+            with pytest.raises(ZeroDivisionError):
+                op(2_000, float(zero))
+            with pytest.raises(ZeroDivisionError):
+                getattr(float, forward)(1.5, zero)
+            # The reflected dunder's receiver is the right operand, here the divisor.
+            with pytest.raises(ZeroDivisionError):
+                getattr(float, reflected)(float(zero), 1.5)
+
+    def test_pow_refuses_a_modulus_other_than_none(self) -> None:
+        three_arguments: Callable[..., Any] = pow
+        pow_dunder: Callable[..., Any] = float.__pow__
+        for args in ((1.5, 2, 3), (2, 1.5, 3), (2.0, 3, 5)):
+            with pytest.raises(TypeError, match="3rd argument not allowed"):
+                three_arguments(*args)
+        with pytest.raises(TypeError, match="3rd argument not allowed"):
+            pow_dunder(1.5, 2, 3)
+        assert three_arguments(1.5, 2, None) == pow_dunder(1.5, 2, None) == 2.25
+        assert three_arguments(2, 1.5, None) == 2**1.5
+
+    def test_unary_dunders(self) -> None:
+        x = 1.5
+        assert float.__pos__(x) is x
+        negated = float.__neg__(x)
+        assert negated == -1.5 and negated is not x
+        assert float.__abs__(-x) == 1.5
+        assert float.__bool__(0.0) is False and float.__bool__(-0.0) is False
+        assert float.__bool__(math.nan) is True
+        sub = Sub(1.5)
+        assert type(float.__pos__(sub)) is float and float.__pos__(sub) is not sub
+
+
+ORDERINGS = [
+    pytest.param(operator.eq, "__eq__", id="=="),
+    pytest.param(operator.ne, "__ne__", id="!="),
+    pytest.param(operator.lt, "__lt__", id="<"),
+    pytest.param(operator.le, "__le__", id="<="),
+    pytest.param(operator.gt, "__gt__", id=">"),
+    pytest.param(operator.ge, "__ge__", id=">="),
+]
+
+
+class TestComparisonDunders:
+    """Comparison rows: each dunder agrees with its operator for a float or
+    an int of any size, and returns NotImplemented for anything else."""
+
+    @pytest.mark.parametrize(("op", "dunder"), ORDERINGS)
+    def test_the_dunder_gives_the_operator_s_result(
+        self, op: Callable[[Any, Any], bool], dunder: str
+    ) -> None:
+        for x, y in ((1.5, 2.0), (2.0, 2.0), (float(2**53), 2**53 + 1), (1.5, 10**400)):
+            assert getattr(float, dunder)(x, y) is op(x, y)
+
+    @pytest.mark.parametrize(("op", "dunder"), ORDERINGS)
+    def test_any_other_operand_is_not_implemented(
+        self, op: Callable[[Any, Any], bool], dunder: str
+    ) -> None:
+        for other in ("1.5", Fraction(3, 2), Decimal("1.5")):
+            assert getattr(float, dunder)(1.5, other) is NotImplemented
+
+
+class TestConversionDunders:
+    """Conversion rows: the dunders return what `hash()`, `repr()`,
+    `format()`, `int()`, `math.trunc/floor/ceil` and `round()` return;
+    `__float__` returns an exact float itself; `round(x, ndigits)` is bounded
+    but costs more for a float with many integer digits."""
+
+    def test_hash_repr_and_format(self) -> None:
+        for x in (0.1, -2.5, 1e300, 5e-324):
+            assert float.__hash__(x) == hash(x)
+            assert float.__repr__(x) == repr(x) == str(x)
+            assert float.__format__(x, ".3e") == format(x, ".3e")
+            assert float.__format__(x, "") == str(x)
+
+    def test_integer_dunders_match_the_functions(self) -> None:
+        pairs: list[tuple[Callable[[float], int], Callable[[float], int]]] = [
+            (float.__int__, int),
+            (float.__trunc__, math.trunc),
+            (float.__floor__, math.floor),
+            (float.__ceil__, math.ceil),
+            (float.__round__, round),
+        ]
+        for dunder, function in pairs:
+            for x in (2.5, -2.5, 3.5, 1e300, sys.float_info.max):
+                result = dunder(x)
+                assert type(result) is int and result == function(x)
+            with pytest.raises(OverflowError):
+                dunder(math.inf)
+            with pytest.raises(ValueError):
+                dunder(math.nan)
+
+    def test_round_with_ndigits(self) -> None:
+        assert float.__round__(2.675, 2) == round(2.675, 2) == 2.67
+        assert type(float.__round__(2.675, 2)) is float
+        assert type(float.__round__(2.5, None)) is int
+        assert type(round(2.5, None)) is int and round(2.5, None) == 2
+
+    def test_round_with_ndigits_overflows_past_the_float_range(self) -> None:
+        for rounding in (round, float.__round__):
+            with pytest.raises(OverflowError, match="too large"):
+                rounding(sys.float_info.max, -308)
+
+    @pytest.mark.timing
+    def test_round_with_ndigits_costs_more_for_many_integer_digits(self) -> None:
+        small, large, places = 1.5, 1e300, 2
+        small_ns = best_ns(lambda: round(small, places), inner=1_000)
+        large_ns = best_ns(lambda: round(large, places), inner=100)
+
+        assert large_ns > 10 * small_ns, (
+            f"round(1.5, 2): {small_ns:.0f} ns, round(1e300, 2): {large_ns:.0f} ns"
+        )
+
+    def test_float_dunder_returns_an_exact_float_itself(self) -> None:
+        x = 1.5
+        assert float.__float__(x) is x
+        sub = Sub(1.5)
+        converted = float.__float__(sub)
+        assert type(converted) is float and converted is not sub and converted == 1.5
+
+
+class CountingNewArgs(float):
+    """A float subclass that counts the calls pickle makes to `__getnewargs__`."""
+
+    calls = 0
+
+    def __getnewargs__(self) -> tuple[float]:
+        CountingNewArgs.calls += 1
+        return float.__getnewargs__(self)  # type: ignore[attr-defined]
+
+
+class TestObjectProtocol:
+    """Rows `float.__getformat__()`, `float.__getnewargs__()` and attribute
+    lookup."""
+
+    def test_getformat_names_the_byte_order(self) -> None:
+        getformat: Callable[[str], str] = float.__getformat__  # type: ignore[attr-defined]
+        sub_getformat: Callable[[str], str] = Sub.__getformat__  # type: ignore[attr-defined]
+        expected = f"IEEE, {sys.byteorder}-endian"
+
+        assert getformat("double") == expected
+        assert getformat("float") == expected
+        assert sub_getformat("double") == expected
+        assert sub_getformat("float") == expected
+        with pytest.raises(ValueError, match="'double' or 'float'"):
+            getformat("int")
+        none_getformat: Callable[[None], str] = float.__getformat__  # type: ignore[attr-defined]
+        with pytest.raises(TypeError):
+            none_getformat(None)
+
+    def test_getnewargs_is_the_value_as_a_plain_float(self) -> None:
+        args = Sub(1.5).__getnewargs__()  # type: ignore[attr-defined]
+        assert args == (1.5,) and type(args[0]) is float
+        assert (2.5).__getnewargs__() == (2.5,)  # type: ignore[attr-defined]
+
+    def test_pickling_a_subclass_calls_getnewargs_from_protocol_2(self) -> None:
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            CountingNewArgs.calls = 0
+            data = pickle.dumps(CountingNewArgs(1.5), protocol)
+            assert CountingNewArgs.calls == (1 if protocol >= 2 else 0), protocol
+            restored = pickle.loads(data)
+            assert type(restored) is CountingNewArgs and restored == 1.5
+
+    def test_every_protocol_round_trips(self) -> None:
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            for value in (1.5, -0.0, math.inf):
+                back = pickle.loads(pickle.dumps(value, protocol))
+                assert type(back) is float and back == value
+                assert math.copysign(1.0, back) == math.copysign(1.0, value)
+            restored = pickle.loads(pickle.dumps(Sub(1.5), protocol))
+            assert type(restored) is Sub and restored == 1.5
+
+    def test_attribute_lookup(self) -> None:
+        assert float.__getattribute__(1.5, "real") == 1.5
+        assert float.__getattribute__(1.5, "imag") == 0.0
+
+    def test_getattribute_is_float_s_own_on_3_11_only(self) -> None:
+        assert ("__getattribute__" in vars(float)) == (sys.version_info < (3, 12))
+
+
+DUNDERS = sorted(audit.audited_dunders(float))
+# The from_number() row names the __float__ protocol bare, which on a dedicated page also
+# counts, and the Mixing Floats and Ints example names float.__radd__ in a comment; every
+# other dunder rests on its own `float.__x__(` mention alone.
+NAMED_ELSEWHERE = {"__float__", "__radd__"}
+
+
+@pytest.mark.parametrize("dunder", DUNDERS)
+def test_the_page_covers_each_dunder_only_through_its_own_mention(dunder: str) -> None:
+    assert "builtins.float" in audit.DUNDER_MODULES
+    name = f"builtins.float.{dunder}"
+    text = PAGE.read_text(encoding="utf-8")
+    removed = text.replace(f"`float.{dunder}(", "`removed(")
+
+    assert removed != text, f"float.{dunder}() is not on the page"
+    assert audit.documents_name(text, "builtins", name, dedicated=True)
+    still = audit.documents_name(removed, "builtins", name, dedicated=True)
+    assert still == (dunder in NAMED_ELSEWHERE)
+    # Another class's dunder does not stand in for it.
+    assert not audit.documents_name(f"`complex.{dunder}()`", "builtins", name, dedicated=True)
 
 
 def _blocks() -> list[tuple[int, str]]:

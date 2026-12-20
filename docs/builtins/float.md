@@ -12,36 +12,42 @@ operand that has to be converted to a float. An operation that produces a float 
 a new fixed-size object, except where a row says it returns `x` itself. That holds for an exact
 float; an instance of a subclass gets a new plain `float` instead.
 
+The arithmetic and comparison dunders accept a float or an `int` as `y`, and return
+`NotImplemented` for anything else, which leaves the operation to the other operand's type:
+`1.5 + 1j` is computed by `complex`, and `1.5 + Fraction(1, 2)` by `Fraction`.
+
 ## Complexity Reference
 
 ### Arithmetic
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `x + y`, `x - y`, `x * y`, `x / y` | O(1); O(d) at worst for an int | O(1) | O(d) at worst with an `int` operand, which is converted to float first; one beyond the float range raises `OverflowError`. A float result that overflows is `inf` |
-| `x // y`, `x % y`, `divmod(x, y)` | O(1); O(d) at worst for an int | O(1) | O(d) at worst with an `int` operand, as for `+` |
-| `x ** y`, `pow(x, y)` | O(1); O(d) at worst for an int | O(1) | O(1) for any float `y`; O(d) at worst for an `int` `y`, as for `+`. A negative `x` with a non-integer `y` returns a `complex`; a result beyond the float range raises `OverflowError` |
-| `-x`, `abs(x)` | O(1) | O(1) | |
-| `+x` | O(1) | O(1) | Returns `x` itself |
-| `bool(x)` | O(1) | O(1) | `False` only for `0.0` and `-0.0` |
+| `x + y`, `x - y`, `x * y`, `x / y`, `float.__add__(y)`, `float.__sub__(y)`, `float.__mul__(y)`, `float.__truediv__(y)` | O(1); O(d) at worst for an int | O(1) | O(d) at worst with an `int` operand, which is converted to float first; one beyond the float range raises `OverflowError`. A float result that overflows is `inf`; `x / y` raises `ZeroDivisionError` for a zero `y` |
+| `x // y`, `x % y`, `divmod(x, y)`, `float.__floordiv__(y)`, `float.__mod__(y)`, `float.__divmod__(y)` | O(1); O(d) at worst for an int | O(1) | O(d) at worst with an `int` operand, as for `+`. A zero `y` raises `ZeroDivisionError` |
+| `x ** y`, `pow(x, y)`, `float.__pow__(y)` | O(1); O(d) at worst for an int | O(1) | O(1) for any float `y`; O(d) at worst for an `int` `y`, as for `+`. A negative `x` with a non-integer `y` returns a `complex`; a result beyond the float range raises `OverflowError`. `pow(x, y, mod)` raises `TypeError` for any `mod` but `None` |
+| `y + x`, `y - x`, `y * x`, `y / x`, `y // x`, `y % x`, `divmod(y, x)`, `y ** x` for an int `y`; `float.__radd__(y)`, `float.__rsub__(y)`, `float.__rmul__(y)`, `float.__rtruediv__(y)`, `float.__rfloordiv__(y)`, `float.__rmod__(y)`, `float.__rdivmod__(y)`, `float.__rpow__(y)` | O(1); O(d) at worst | O(1) | The same operations with `y` on the left. `int`'s own methods return `NotImplemented` for a float operand, so Python calls these; the int is converted as for `+` |
+| `-x`, `abs(x)`, `float.__neg__()`, `float.__abs__()` | O(1) | O(1) | |
+| `+x`, `float.__pos__()` | O(1) | O(1) | Returns `x` itself |
+| `bool(x)`, `float.__bool__()` | O(1) | O(1) | `False` only for `0.0` and `-0.0` |
 
 ### Comparison
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `x == y`, `x != y` | O(1) | O(1) | Exact against an `int` of any size: the int is not rounded to a float, and its size does not change the cost |
-| `x < y`, `x <= y`, `x > y`, `x >= y` | O(1) | O(1) | Exact against an `int` of any size, as for `==` |
+| `x == y`, `x != y`, `float.__eq__(y)`, `float.__ne__(y)` | O(1) | O(1) | Exact against an `int` of any size: the int is not rounded to a float, and its size does not change the cost |
+| `x < y`, `x <= y`, `x > y`, `x >= y`, `float.__lt__(y)`, `float.__le__(y)`, `float.__gt__(y)`, `float.__ge__(y)` | O(1) | O(1) | Exact against an `int` of any size, as for `==` |
 
 ### Conversion and Formatting
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `hash(x)` | O(1) | O(1) | Equals `hash(int(x))` when `x` is integral, so `1.0` and `1` are the same dict key |
-| `str(x)`, `repr(x)`, `f"{x}"` | O(1) | O(1) | The fewest significant digits that read back as `x` |
-| `format(x, spec)`, `f"{x:{spec}}"` | O(p) | O(p) | `'f'` and `'e'` write every digit of the precision; `'f'` also writes every integer digit, up to 309 for the largest floats |
-| `int(x)`, `math.trunc(x)`, `math.floor(x)`, `math.ceil(x)`, `round(x)` | O(1) | O(1) | The int returned is at most 1,024 bits wide. `OverflowError` for an infinity, `ValueError` for a NaN |
-| `round(x, ndigits)` | O(1) | O(1) | Returns a float |
+| `hash(x)`, `float.__hash__()` | O(1) | O(1) | Equals `hash(int(x))` when `x` is integral, so `1.0` and `1` are the same dict key |
+| `str(x)`, `repr(x)`, `f"{x}"`, `float.__repr__()` | O(1) | O(1) | The fewest significant digits that read back as `x` |
+| `format(x, spec)`, `f"{x:{spec}}"`, `float.__format__(spec)` | O(p) | O(p) | `'f'` and `'e'` write every digit of the precision; `'f'` also writes every integer digit, up to 309 for the largest floats |
+| `int(x)`, `math.trunc(x)`, `math.floor(x)`, `math.ceil(x)`, `round(x)`, `float.__int__()`, `float.__trunc__()`, `float.__floor__()`, `float.__ceil__()`, `float.__round__()` | O(1) | O(1) | The int returned is at most 1,024 bits wide. `OverflowError` for an infinity, `ValueError` for a NaN |
+| `round(x, ndigits)`, `float.__round__(ndigits)` | O(1) | O(1) | Returns a float for an int `ndigits`, and raises `OverflowError` when the rounded value is beyond the float range, as `round(sys.float_info.max, -308)` is; `None` is the same as leaving `ndigits` out. Bounded by the float range, but not flat: the decimal conversion costs more for a float with many integer digits, so `round(1e300, 2)` costs over ten times `round(1.5, 2)` |
 | `float(x)` | O(n) for a string; O(d) at worst for an int; O(1) for a float | O(1) | For a string; O(n) space when it contains underscores or non-ASCII characters. O(d) at worst for an `int`; O(1) for a `float`, and returns an exact float `x` itself. See [float()](float_func.md) |
+| `float.__float__()` | O(1) | O(1) | Returns `x` itself |
 
 ### float Methods and Attributes
 
@@ -54,6 +60,9 @@ float; an instance of a subclass gets a new plain `float` instead.
 | `x.conjugate()`, `x.real` | O(1) | O(1) | Return `x` itself |
 | `x.imag` | O(1) | O(1) | Always `0.0` |
 | `float.from_number(x)` | O(1); O(d) at worst for an int | O(1) | Class method, Python 3.14+. Returns an exact float `x` itself; for a non-float, adds the cost of its `__float__()` or `__index__()`, and an int that `__index__()` returns is converted in O(d) at worst. Unlike `float()`, rejects strings |
+| `float.__getformat__(typestr)` | O(1) | O(1) | Class method, meant mainly for CPython's own tests. `'IEEE, little-endian'` or `'IEEE, big-endian'` for `'double'` and `'float'`; any other string raises `ValueError` |
+| `float.__getnewargs__()` | O(1) | O(1) | A 1-tuple holding `x`'s value as a plain float. The default pickling of a float subclass calls it at protocol 2 or later |
+| `x.name`, `float.__getattribute__(name)` | O(1) | O(1) | |
 
 ## Arithmetic
 
@@ -91,12 +100,15 @@ for a 100,000-digit int as for a small one. Arithmetic converts the int to a flo
 rounds it to 53 bits and fails for an int beyond the float range. The conversion reads the int's
 top bits and then scans the lower ones until one is nonzero, so it is O(d) at worst: an int such
 as `2**k`, whose lower bits are all zero, is read in full, even when it is too large and is then
-rejected.
+rejected. With the int on the left, `int`'s method returns `NotImplemented` and `float`'s
+reflected method does the work, at the same cost.
 
 ```python
 big = 10 ** 100_000
 
 assert 1.5 < big                       # O(1) - big is not converted
+assert (2).__add__(1.5) is NotImplemented  # so 2 + 1.5 calls float.__radd__
+assert 2 + 1.5 == float.__radd__(1.5, 2) == 3.5
 assert 2 ** 53 + 1 != float(2 ** 53 + 1)   # exact: the float rounded down
 assert float(2 ** 53 + 1) == 2 ** 53
 
@@ -142,7 +154,8 @@ for bad, error in ((math.inf, OverflowError), (math.nan, ValueError)):
 
 ## Rounding and Truncation
 
-`round(x)` and the `math` functions return ints; `round(x, ndigits)` returns a float.
+`round(x)` and the `math` functions return ints; `round(x, ndigits)` returns a float for an int
+`ndigits`.
 `round()` works on the binary value, so a decimal halfway case stored as slightly less than half
 rounds down.
 
