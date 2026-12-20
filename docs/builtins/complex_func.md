@@ -4,13 +4,17 @@ The `complex()` function creates a complex number from a string, from one number
 a real and an imaginary part. A complex number holds two C doubles, so every result is
 the same size whatever the input.
 
-`n` is the number of characters in a string argument, and `d` the number of digits in an int
-argument. Converting an int to a double reads its top bits and then scans the lower ones until one
-is nonzero, so it is O(1) for most ints and O(d) at worst: an int such as `2**k`, whose lower
-bits are all zero, is read in full, and a power of two too large for a float is read in full
-before it is rejected.
+`n` is the number of characters in a string argument, `d` the number of digits in an int
+argument or operand, and `w` the characters in a `format()` result; `c` is a `complex`.
+Converting an int to a double reads its top bits and then scans the lower ones until one is
+nonzero, so it is O(1) for most ints and O(d) at worst: an int such as `2**k`, whose lower bits
+are all zero, is read in full, and a power of two too large for a float is read in full before
+it is rejected. An int operand of an arithmetic operator is converted the same way, so one too
+large for a float raises `OverflowError` there too.
 
 ## Complexity Analysis
+
+### Construction
 
 | Case | Time | Space | Notes |
 |------|------|-------|-------|
@@ -20,6 +24,32 @@ before it is rejected.
 | From int/float | O(1); O(d) at worst for an int | O(1) | O(d) at worst for an int; one too large for a float raises `OverflowError` |
 | From string | O(n) | O(n) | No copy for an ASCII string without underscores |
 | Object with `__complex__`, `__float__` or `__index__` | method + O(1); + O(d) at worst for `__index__` | method + O(1) | `__complex__` is tried first; an int that `__index__` returns is converted in O(d) at worst |
+
+### Arithmetic
+
+| Operation | Time | Space | Notes |
+|-----------|------|-------|-------|
+| `c + other`, `other + c`, `complex.__add__(other)`, `complex.__radd__(other)` | O(1); O(d) at worst for an int | O(1) | `other` is a complex, float or int |
+| `c - other`, `other - c`, `complex.__sub__(other)`, `complex.__rsub__(other)` | O(1); O(d) at worst for an int | O(1) | |
+| `c * other`, `other * c`, `complex.__mul__(other)`, `complex.__rmul__(other)` | O(1); O(d) at worst for an int | O(1) | |
+| `c / other`, `other / c`, `complex.__truediv__(other)`, `complex.__rtruediv__(other)` | O(1); O(d) at worst for an int | O(1) | |
+| `c ** other`, `other ** c`, `pow(c, other)`, `complex.__pow__(other)`, `complex.__rpow__(other)` | O(1); O(d) at worst for an int | O(1) | `c ** 10**9` is O(1) too; `pow(c, other, mod)` raises `ValueError` |
+| `-c`, `+c`, `complex.__neg__()`, `complex.__pos__()` | O(1) | O(1) | `+c` on an exact `complex` returns `c` itself |
+| `abs(c)`, `complex.__abs__()` | O(1) | O(1) | A `float`; a magnitude too large for one raises `OverflowError` |
+
+### Comparison, hashing and conversion
+
+| Operation | Time | Space | Notes |
+|-----------|------|-------|-------|
+| `c == other`, `c != other`, `complex.__eq__(other)`, `complex.__ne__(other)` | O(1) | O(1) | Also O(1) for an int of any size: `c == 10**400` is `False` rather than an `OverflowError` |
+| `c < other`, `c <= other`, `c > other`, `c >= other`, `complex.__lt__(other)`, `complex.__le__(other)`, `complex.__gt__(other)`, `complex.__ge__(other)` | O(1) | O(1) | The operators raise `TypeError` and the dunders return `NotImplemented`: complex numbers have no order. Sort with a key such as `abs` |
+| `hash(c)`, `complex.__hash__()` | O(1) | O(1) | Equal numbers hash alike, so `3+0j` and `3` are the same dict key |
+| `bool(c)`, `complex.__bool__()` | O(1) | O(1) | |
+| `complex.__complex__()` | O(1) | O(1) | An exact `complex` returns itself |
+| `repr(c)`, `str(c)`, `complex.__repr__()` | O(1) | O(1) | |
+| `format(c, spec)`, `complex.__format__(spec)` | O(w) | O(w + p) | p = the precision in `spec`. w includes the padding and digits `spec` asks for; `g` can allocate for p digits even when it prints fewer |
+| `complex.__getnewargs__()` | O(1) | O(1) | `(c.real, c.imag)` |
+| `c.name`, `complex.__getattribute__(name)` | O(1) | O(1) | |
 
 ## Basic Usage
 
@@ -107,6 +137,26 @@ assert c1**2 == -7 + 24j
 assert abs(c1) == 5.0
 ```
 
+### Comparison and Hashing
+
+```python
+values = [3 + 4j, 1j, -2 + 0j]
+
+# O(1) - ordering raises TypeError
+try:
+    values[0] < values[1]
+except TypeError as e:
+    assert "'<' not supported" in str(e)
+else:
+    raise AssertionError("expected TypeError")
+
+assert sorted(values, key=abs) == [1j, -2 + 0j, 3 + 4j]
+
+# O(1) - equality with an int of any size
+assert ((3 + 0j) == 10**400) is False
+assert {3: "three"}[3 + 0j] == "three"
+```
+
 ## Performance Patterns
 
 ### Literal vs complex()
@@ -186,7 +236,7 @@ assert cmath.isclose(cmath.exp(cmath.log(c)), c)
 assert cmath.isclose(cmath.sin(c) ** 2 + cmath.cos(c) ** 2, 1)
 assert cmath.phase(c) == math.atan2(4, 3)
 
-# The math module does not accept complex numbers
+# math's real-valued functions do not accept complex numbers
 try:
     math.sqrt(c)
 except TypeError:
@@ -241,7 +291,7 @@ if sys.version_info >= (3, 14):
 ❌ **Avoid**:
 
 - Passing complex numbers as the `real` or `imag` argument; it is deprecated from Python 3.14
-- Calling `math` functions on complex numbers: they raise `TypeError`
+- Calling real-valued `math` functions, such as `math.sqrt`, on complex numbers: they raise `TypeError`
 
 ## Version Notes
 
