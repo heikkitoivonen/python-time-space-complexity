@@ -1,5 +1,5 @@
 ---
-source_sha: bc1c0d5a1529618fadecea5515f24b98a32b01bad53b2296163318b2ea145d27
+source_sha: 1e0b99ce6eda7085423dbc5084366ce3dc81cfcc37e9b573c1f96c50b66d6d66
 translated: machine
 ---
 
@@ -41,7 +41,7 @@ translated: machine
 | `s.symmetric_difference(other)`, `s ^ other` | O(n+m) | O(n+m) | 新しい集合を返す |
 | `s.issubset(other)` | O(n)。`other` が集合でなければ O(n+m) | O(1)。`other` が集合でなければ O(m) | `other` がより短い集合なら O(1) |
 | `s.issuperset(other)` | O(m) | O(1) | `s` にない `other` の要素が最初に見つかった時点で止まる |
-| `s.isdisjoint(other)` | O(min(n,m))。`other` が集合でなければ O(m) | O(1) | 最初の共通要素で止まる。集合のサブクラスは一般のイテラブルと同様に反復される |
+| `s.isdisjoint(other)` | O(min(n,m))。`other` が集合でなければ O(m) | O(1) | 最初の共通要素で止まる。set や frozenset のサブクラスは一般のイテラブルと同様に反復される |
 
 ### インプレース更新
 
@@ -52,7 +52,11 @@ translated: machine
 | `s.difference_update(other)`, `s -= other` | 償却 O(min(n,m))。`other` が集合でなければ償却 O(m) | O(n) | `s` からその場で取り除く |
 | `s.symmetric_difference_update(other)`, `s ^= other` | 償却 O(m) | 償却 O(m) | `s` は最大 m 要素増える。集合でない `other` はまず集合にコピーされる |
 
-演算子は集合と frozenset しか受け付けませんが、メソッドは任意のイテラブルも受け付けます。すべての要素が
+`set` の演算子メソッドと比較メソッドは集合と frozenset しか扱いません。それ以外のオペランドには
+`NotImplemented` を返し、演算はそのオペランド自身のメソッドに、そのコストで委ねられます。辞書ビューは
+`s | d.keys()` に新しい集合で応えますが、リストにはそのようなメソッドがないため `s | [1]` は `TypeError`
+になります。インプレース演算子も同じように委ねるため、`s |= d.keys()` は `s` を新しい集合に束縛し、
+元の集合は変更されません。メソッドは任意のイテラブルを受け付けます。すべての要素が
 同じハッシュ値になる最悪の場合、O(1) の操作は O(n) かかり、一方の集合の全要素をもう一方で検索する操作も
 それに応じて遅くなります。
 
@@ -63,7 +67,8 @@ translated: machine
 
 ## 集合演算
 
-演算子は集合と frozenset しか受け付けないため、右辺がリストだと `TypeError` になります。メソッドは任意の
+`set` の演算子は集合と frozenset しか扱わず、リストには委ね先となる独自の演算子もないため、右辺がリストだと
+`TypeError` になります。メソッドは任意の
 イテラブルを受け取り、順に要素へ変換します。
 
 ```python
@@ -81,7 +86,7 @@ try:
 except TypeError as error:
     assert 'unsupported operand' in str(error)
 else:
-    raise AssertionError('an operator takes only sets')
+    raise AssertionError('a set operator accepted a list')
 
 a |= b                           # O(m): grows a in place
 assert a == {1, 2, 3, 4}

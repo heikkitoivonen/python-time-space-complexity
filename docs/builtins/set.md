@@ -37,7 +37,7 @@ O(1).
 | `s.symmetric_difference(other)`, `s ^ other` | O(n+m) | O(n+m) | Returns a new set |
 | `s.issubset(other)` | O(n); O(n+m) if `other` is not a set | O(1); O(m) if `other` is not a set | O(1) when `other` is a shorter set |
 | `s.issuperset(other)` | O(m) | O(1) | Stops at the first element of `other` missing from `s` |
-| `s.isdisjoint(other)` | O(min(n,m)); O(m) if `other` is not a set | O(1) | Stops at the first common element; a set subclass is iterated like any iterable |
+| `s.isdisjoint(other)` | O(min(n,m)); O(m) if `other` is not a set | O(1) | Stops at the first common element; a subclass of set or frozenset is iterated like any iterable |
 
 ### In-Place Updates
 
@@ -48,9 +48,13 @@ O(1).
 | `s.difference_update(other)`, `s -= other` | O(min(n,m)) amortized; O(m) amortized if `other` is not a set | O(n) | Removes from `s` in place |
 | `s.symmetric_difference_update(other)`, `s ^= other` | O(m) amortized | O(m) amortized | `s` grows by up to m elements; a non-set `other` is first copied into a set |
 
-The operators accept only sets and frozensets; the methods also take any iterable. In the worst
-case, when every element hashes to the same value, the O(1) operations take O(n), and operations
-that look up every element of one set in another degrade accordingly.
+The operator and comparison methods of `set` handle only sets and frozensets: for any other
+operand they return `NotImplemented`, which leaves the operation to that operand's own method, at
+its cost. A dict view answers `s | d.keys()` with a new set; a list has no such method, so
+`s | [1]` raises `TypeError`. An in-place operator falls back the same way, so `s |= d.keys()`
+binds `s` to a new set and leaves the original unchanged. The methods take any iterable. In the
+worst case, when every element hashes to the same value, the O(1) operations take O(n), and
+operations that look up every element of one set in another degrade accordingly.
 
 Removing elements with `remove()`, `discard()` or `pop()` does not shrink the table. After most
 elements are removed, operations that walk it - iteration, `copy()`, `clear()`, `|`, `-`, `^`,
@@ -60,8 +64,9 @@ unaffected. `&=` and its method always leave a compact table.
 
 ## Set Operations
 
-The operators take only sets and frozensets, so a list on the right is a `TypeError`; the methods
-take any iterable and turn it into elements as they go.
+`set`'s operators handle only sets and frozensets, and a list has no operator of its own to fall
+back on, so a list on the right is a `TypeError`; the methods take any iterable and turn it into
+elements as they go.
 
 ```python
 a = {1, 2, 3}
@@ -78,7 +83,7 @@ try:
 except TypeError as error:
     assert 'unsupported operand' in str(error)
 else:
-    raise AssertionError('an operator takes only sets')
+    raise AssertionError('a set operator accepted a list')
 
 a |= b                           # O(m): grows a in place
 assert a == {1, 2, 3, 4}

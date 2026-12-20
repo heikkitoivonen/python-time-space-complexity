@@ -1,5 +1,5 @@
 ---
-source_sha: bc1c0d5a1529618fadecea5515f24b98a32b01bad53b2296163318b2ea145d27
+source_sha: 1e0b99ce6eda7085423dbc5084366ce3dc81cfcc37e9b573c1f96c50b66d6d66
 translated: machine
 ---
 
@@ -42,7 +42,7 @@ O(1)-operaatioiksi.
 | `s.symmetric_difference(other)`, `s ^ other` | O(n+m) | O(n+m) | Palauttaa uuden joukon |
 | `s.issubset(other)` | O(n); O(n+m), jos `other` ei ole joukko | O(1); O(m), jos `other` ei ole joukko | O(1), kun `other` on lyhyempi joukko |
 | `s.issuperset(other)` | O(m) | O(1) | Pysähtyy ensimmäiseen `other`-alkioon, joka puuttuu joukosta `s` |
-| `s.isdisjoint(other)` | O(min(n,m)); O(m), jos `other` ei ole joukko | O(1) | Pysähtyy ensimmäiseen yhteiseen alkioon; joukon aliluokka iteroidaan kuten mikä tahansa iteroitava |
+| `s.isdisjoint(other)` | O(min(n,m)); O(m), jos `other` ei ole joukko | O(1) | Pysähtyy ensimmäiseen yhteiseen alkioon; joukon tai frozenset-olion aliluokka iteroidaan kuten mikä tahansa iteroitava |
 
 ### Päivitykset paikallaan
 
@@ -53,7 +53,12 @@ O(1)-operaatioiksi.
 | `s.difference_update(other)`, `s -= other` | O(min(n,m)) tasoitettu; O(m) tasoitettu, jos `other` ei ole joukko | O(n) | Poistaa joukosta `s` paikallaan |
 | `s.symmetric_difference_update(other)`, `s ^= other` | O(m) tasoitettu | O(m) tasoitettu | `s` kasvaa enintään m alkiolla; operandi `other`, joka ei ole joukko, kopioidaan ensin joukoksi |
 
-Operaattorit hyväksyvät vain joukkoja ja frozenset-olioita; metodit hyväksyvät myös minkä tahansa
+Luokan `set` operaattori- ja vertailumetodit käsittelevät vain joukkoja ja frozenset-olioita:
+muulle operandille ne palauttavat `NotImplemented`, jolloin operaation hoitaa kyseisen operandin
+oma metodi omalla kustannuksellaan. Sanakirjanäkymä vastaa lausekkeeseen `s | d.keys()` uudella
+joukolla; listalla tällaista metodia ei ole, joten `s | [1]` aiheuttaa `TypeError`-poikkeuksen.
+Paikallaan toimiva operaattori siirtää operaation eteenpäin samalla tavalla, joten `s |= d.keys()`
+sitoo nimen `s` uuteen joukkoon ja jättää alkuperäisen ennalleen. Metodit hyväksyvät minkä tahansa
 iteroitavan. Pahimmassa tapauksessa, kun jokaisella alkiolla on sama tiiviste, O(1)-operaatiot
 vievät O(n), ja operaatiot, jotka hakevat yhden joukon jokaisen alkion toisesta, hidastuvat
 vastaavasti.
@@ -66,7 +71,8 @@ kunnes myöhemmät lisäykset käynnistävät kokomuutoksen, ja niin voi viedä 
 
 ## Joukko-operaatiot
 
-Operaattorit hyväksyvät vain joukkoja ja frozenset-olioita, joten lista oikealla puolella aiheuttaa
+Luokan `set` operaattorit käsittelevät vain joukkoja ja frozenset-olioita, eikä listalla ole omaa
+operaattoria, jolle operaatio siirtyisi, joten lista oikealla puolella aiheuttaa
 `TypeError`-poikkeuksen; metodit hyväksyvät minkä tahansa iteroitavan ja muuttavat sen alkioiksi
 edetessään.
 
@@ -85,7 +91,7 @@ try:
 except TypeError as error:
     assert 'unsupported operand' in str(error)
 else:
-    raise AssertionError('an operator takes only sets')
+    raise AssertionError('a set operator accepted a list')
 
 a |= b                           # O(m): grows a in place
 assert a == {1, 2, 3, 4}

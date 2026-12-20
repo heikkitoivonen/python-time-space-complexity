@@ -1,5 +1,5 @@
 ---
-source_sha: bc1c0d5a1529618fadecea5515f24b98a32b01bad53b2296163318b2ea145d27
+source_sha: 1e0b99ce6eda7085423dbc5084366ce3dc81cfcc37e9b573c1f96c50b66d6d66
 translated: machine
 ---
 
@@ -39,7 +39,7 @@ translated: machine
 | `s.symmetric_difference(other)`, `s ^ other` | O(n+m) | O(n+m) | 返回新集合 |
 | `s.issubset(other)` | O(n)；若 `other` 不是集合则为 O(n+m) | O(1)；若 `other` 不是集合则为 O(m) | 当 `other` 是更短的集合时为 O(1) |
 | `s.issuperset(other)` | O(m) | O(1) | 遇到第一个不在 `s` 中的 `other` 元素即停止 |
-| `s.isdisjoint(other)` | O(min(n,m))；若 `other` 不是集合则为 O(m) | O(1) | 遇到第一个公共元素即停止；集合的子类会像普通可迭代对象一样被迭代 |
+| `s.isdisjoint(other)` | O(min(n,m))；若 `other` 不是集合则为 O(m) | O(1) | 遇到第一个公共元素即停止；set 或 frozenset 的子类会像普通可迭代对象一样被迭代 |
 
 ### 原地更新
 
@@ -50,7 +50,10 @@ translated: machine
 | `s.difference_update(other)`, `s -= other` | 均摊 O(min(n,m))；若 `other` 不是集合则为均摊 O(m) | O(n) | 原地从 `s` 中删除 |
 | `s.symmetric_difference_update(other)`, `s ^= other` | 均摊 O(m) | 均摊 O(m) | `s` 最多增加 m 个元素；非集合的 `other` 会先被复制成集合 |
 
-运算符只接受 set 和 frozenset；方法还接受任意可迭代对象。在最坏情况下，即所有元素的哈希值都相同时，
+`set` 的运算符方法和比较方法只处理 set 和 frozenset：对其他操作数它们返回 `NotImplemented`，
+把运算交给该操作数自己的方法，代价也由该方法决定。字典视图会以一个新集合响应 `s | d.keys()`；
+列表没有这样的方法，因此 `s | [1]` 会引发 `TypeError`。原地运算符也以同样方式交出运算，因此
+`s |= d.keys()` 会把 `s` 绑定到一个新集合，原集合保持不变。方法接受任意可迭代对象。在最坏情况下，即所有元素的哈希值都相同时，
 O(1) 操作会变为 O(n)，而在另一个集合中查找某个集合全部元素的操作也会相应变慢。
 
 用 `remove()`、`discard()` 或 `pop()` 删除元素不会缩小哈希表。删除大部分元素后，遍历哈希表的操作
@@ -60,7 +63,7 @@ O(1) 操作会变为 O(n)，而在另一个集合中查找某个集合全部元�
 
 ## 集合运算
 
-运算符只接受 set 和 frozenset，因此右侧是列表会引发 `TypeError`；方法接受任意可迭代对象，并在处理过程中
+`set` 的运算符只处理 set 和 frozenset，而列表也没有可以接手的运算符，因此右侧是列表会引发 `TypeError`；方法接受任意可迭代对象，并在处理过程中
 将其逐个转换为元素。
 
 ```python
@@ -78,7 +81,7 @@ try:
 except TypeError as error:
     assert 'unsupported operand' in str(error)
 else:
-    raise AssertionError('an operator takes only sets')
+    raise AssertionError('a set operator accepted a list')
 
 a |= b                           # O(m): grows a in place
 assert a == {1, 2, 3, 4}

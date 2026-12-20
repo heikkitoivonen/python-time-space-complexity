@@ -61,7 +61,11 @@ Measurement scope:
   `issubset()` and `isdisjoint()` take all 1,000 of its items when none of
   them is in `s`. `difference()` is
   asserted to return a new set with `s` unchanged.
-* The operators are asserted to raise `TypeError` for a list operand.
+* The operators are asserted to raise `TypeError` for a list operand. The
+  eight operator and six comparison methods return `NotImplemented` for a
+  list and a `keys()` view, and the view answers `|`, `&`, `-`, `^` and
+  `<=` itself. `s |= d.keys()` binds a new set and leaves the original
+  unchanged.
 * The worst case is a counting `__eq__` on elements that share one hash:
   `a & b` over two disjoint sets of k such elements makes at least k squared
   comparisons for k = 40 and 80, and doubling k more than triples them.
@@ -81,7 +85,8 @@ Measurement scope:
 * set.md, a counting iterator: `issuperset()` takes 1 item when the first is
   missing from `s`, and `isdisjoint()` 1 when the first is in `s`. A set
   subclass counting its `__iter__` is iterated in full (1,000 elements) by
-  `isdisjoint()` and not at all by `&` or `intersection()`.
+  `isdisjoint()` and not at all by `&` or `intersection()`; so is a
+  frozenset subclass by `isdisjoint()`.
 * set.md, space of in-place updates: `update()` with 100,000 ints must leave
   a set over 50x the size of one updated with 1,000. With every element of
   `other` already in `s`, `symmetric_difference_update()` with a list of
@@ -462,14 +467,55 @@ class TestNonSetOperands:
             lambda s: s ^ [1],
         ],
     )
-    def test_operators_take_only_sets(self, operation: Callable[[set[int]], Any]) -> None:
+    def test_operators_reject_a_list(self, operation: Callable[[set[int]], Any]) -> None:
         with pytest.raises(TypeError):
             operation({1, 2})
 
     @pytest.mark.parametrize("symbol", ["|=", "&=", "-=", "^="])
-    def test_in_place_operators_take_only_sets(self, symbol: str) -> None:
+    def test_in_place_operators_reject_a_list(self, symbol: str) -> None:
         with pytest.raises(TypeError):
             exec(f"s {symbol} [1]", {"s": {1, 2}})
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "__or__",
+            "__and__",
+            "__sub__",
+            "__xor__",
+            "__ior__",
+            "__iand__",
+            "__isub__",
+            "__ixor__",
+            "__eq__",
+            "__ne__",
+            "__lt__",
+            "__le__",
+            "__gt__",
+            "__ge__",
+        ],
+    )
+    @pytest.mark.parametrize("other", [[1], {1: "a"}.keys()], ids=["list", "keys view"])
+    def test_other_operands_get_not_implemented(self, name: str, other: object) -> None:
+        s = {1, 2}
+        assert getattr(s, name)(other) is NotImplemented
+        assert s == {1, 2}
+
+    def test_a_dict_view_answers_the_operators(self) -> None:
+        s = {1, 3}
+        keys = {1: "a", 2: "b"}.keys()
+        union = s | keys
+        assert type(union) is set and union == {1, 2, 3} and union is not s
+        assert s & keys == {1} and s - keys == {3} and s ^ keys == {2, 3}
+        assert {1} <= keys and not s <= keys
+        assert s == {1, 3}
+
+    def test_in_place_union_with_a_dict_view_binds_a_new_set(self) -> None:
+        original = {1, 3}
+        s = original
+        s |= {1: "a", 2: "b"}.keys()
+        assert s == {1, 2, 3} and type(s) is set
+        assert s is not original and original == {1, 3}
 
 
 class Colliding:
@@ -635,12 +681,29 @@ class IterationCounted(set[int]):
             yield item
 
 
+class FrozenIterationCounted(frozenset[int]):
+    """A frozenset subclass that counts the elements its `__iter__` yields."""
+
+    yielded = 0
+
+    def __iter__(self) -> Iterator[int]:
+        for item in frozenset.__iter__(self):
+            type(self).yielded += 1
+            yield item
+
+
 class TestASetSubclassOperand:
     def test_isdisjoint_iterates_a_subclass(self) -> None:
         other = IterationCounted(range(1_000))
         IterationCounted.yielded = 0
         assert {-1}.isdisjoint(other)
         assert IterationCounted.yielded == 1_000
+
+    def test_isdisjoint_iterates_a_frozenset_subclass(self) -> None:
+        other = FrozenIterationCounted(range(1_000))
+        FrozenIterationCounted.yielded = 0
+        assert {-1}.isdisjoint(other)
+        assert FrozenIterationCounted.yielded == 1_000
 
     def test_intersection_reads_a_subclass_table(self) -> None:
         other = IterationCounted(range(1_000))
