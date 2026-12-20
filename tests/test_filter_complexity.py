@@ -6,7 +6,7 @@ iterable once, and take no item. filter_next loops taking one item from that
 iterator, testing it with PyObject_IsTrue when the function is None or bool
 and otherwise calling the function once and testing its result, and returns
 the first item that passes. The supported releases (v3.11.14, v3.12.12,
-v3.13.11, v3.14.2) differ there only in the docstring and in how the dealloc,
+v3.13.11, v3.14.2, v3.15.3) differ there only in the docstring and in how the dealloc,
 traverse, next and reduce slots are declared, not in the work done per call.
 
 Construction, per-step work and laziness are settled by counting calls on the
@@ -37,7 +37,27 @@ Measurement scope:
   `sum(filter(...))` over range(200,000) with a Python predicate peaks under
   20 KB after a warm-up call.
 * the filter object is its own iterator, a second pass is empty, and `len()`
-  raises.
+  raises. `filter.__iter__()` returns the object itself and takes no item;
+  `filter.__next__()` takes the same items as `next()`, 2,001 for the third
+  match every 1,000. `filter.__getattribute__()` returns a bound method and
+  raises AttributeError for a missing name.
+* `filter.__reduce__()` returns `(filter, (function, iterator))` holding the
+  function and the underlying iterator by identity, takes no item from a
+  counting iterable and calls no predicate. `copy.copy()` gives a distinct
+  filter holding the same predicate, whose items alternate with the
+  original's over one shared iterator;
+  `copy.deepcopy()` and a pickle round trip give one that does not advance
+  the original. A filter over a list iterator pickles the whole list: after
+  all but one item of 1,000 and of 100,000 are taken, the restored iterator
+  holds a list equal to the original at the same position, and the larger
+  pickle is over 50x the smaller. A lambda created at module scope raises
+  PicklingError; a local one raises AttributeError on 3.11 to 3.13 and
+  PicklingError from 3.14. A filter over a generator raises TypeError.
+* Each dunder the audit gates for `filter` on the running interpreter is
+  named on the page as `filter.__x__(`, and removing those mentions leaves it
+  undocumented; a `map.__x__()` mention does not stand in for it.
+  `__getattribute__` is gated on 3.11 to 3.13 only, where `vars(filter)`
+  holds it.
 * every fenced block runs in a subprocess; the blocks pin the stated results,
   including that filter(None, ...) drops 0 where `x is not None` keeps it and
   that a list comprehension, a loop and filter() keep the same items.
@@ -53,6 +73,15 @@ Not settled here:
   same items and that the generator yields its first match.
 * Getting the iterator is priced at O(1) by the page's cost model; the test
   counts one `__iter__` call, not its cost.
+* O(1) for `filter.__reduce__()` is read from filter_reduce, one
+  Py_BuildValue of the type and the two stored references; the test checks
+  identity and that nothing is taken, not its cost. O(1) for
+  `filter.__getattribute__()` is generic attribute lookup of a name of fixed
+  length, whatever the filter holds, and is not timed.
+  O(1) for `copy.copy()` follows from that: copy reconstructs the object as
+  `filter(function, iterator)`, which calls `iter()` on an iterator once.
+  What pickling or deep-copying the function and the iterator costs belongs to
+  their own types; only the list iterator's case is measured.
 * Not varied: underlying iterators that do more than O(1) work per item, items
   whose truth test is not O(1) (the page prices both at O(1) and adds anything
   more to every step), predicates whose own cost grows with the item (the page
@@ -61,7 +90,9 @@ Not settled here:
 
 from __future__ import annotations
 
+import copy
 import pathlib
+import pickle
 import re
 import subprocess
 import sys
@@ -74,8 +105,10 @@ from typing import Any
 
 import pytest
 
+from scripts import audit_documentation as audit
+
 PAGE = pathlib.Path(__file__).parent.parent / "docs" / "builtins" / "filter.md"
-EXPECTED_BLOCKS = 11
+EXPECTED_BLOCKS = 12
 
 
 def best_time(func: Callable[[], Any], repeats: int = 5) -> float:
@@ -292,6 +325,145 @@ class TestSinglePass:
     def test_len_raises(self) -> None:
         with pytest.raises(TypeError, match="has no len"):
             len(filter(None, [1, 2]))  # type: ignore[arg-type]
+
+
+class TestDunderMethods:
+    """Rows: `filter.__iter__()` returns the object itself, `filter.__next__()`
+    is `next()`, and `filter.__getattribute__(name)` is attribute lookup."""
+
+    def test_iter_returns_the_object_and_takes_nothing(self) -> None:
+        source = CountingIterable(1_000)
+        kept = filter(None, source)
+
+        assert filter.__iter__(kept) is kept
+        assert source.items_taken == 0
+
+    def test_next_takes_the_same_items_as_next(self) -> None:
+        source = CountingIterable(1_000_000)
+        predicate = CountingPredicate(lambda x: x % 1000 == 0)
+        matches = filter(predicate, source)
+
+        first = [filter.__next__(matches) for _ in range(3)]
+
+        assert first == [0, 1000, 2000]
+        assert source.items_taken == 2001
+        assert predicate.calls == 2001
+
+    def test_getattribute_finds_the_bound_method(self) -> None:
+        kept = filter(None, [1, 2])
+
+        reduce = filter.__getattribute__(kept, "__reduce__")
+        assert reduce == kept.__reduce__
+        with pytest.raises(AttributeError):
+            filter.__getattribute__(kept, "missing")
+
+
+class TestCopyingAndPickling:
+    """Row: `filter.__reduce__()` - O(1); returns `(filter, (function, iterator))`
+    holding both themselves, not copies; and the Copying and Pickling section."""
+
+    def test_reduce_holds_the_function_and_iterator_themselves(self) -> None:
+        source = CountingIterable(1_000)
+        predicate = CountingPredicate(lambda x: True)
+        underlying = iter(source)
+        kept = filter(predicate, underlying)
+
+        cls, (function, iterator) = kept.__reduce__()
+
+        assert cls is filter
+        assert function is predicate
+        assert iterator is underlying
+        assert source.items_taken == 0
+        assert predicate.calls == 0
+
+    def test_copy_shares_the_iterator(self) -> None:
+        predicate = CountingPredicate(lambda x: True)
+        kept = filter(predicate, range(1, 7))
+
+        shallow = copy.copy(kept)
+
+        assert shallow is not kept
+        assert [next(kept), next(shallow), next(kept), next(shallow)] == [1, 2, 3, 4]
+        function, iterator = shallow.__reduce__()[1]
+        assert function is predicate and predicate.calls == 4
+        assert iterator is kept.__reduce__()[1][1]
+
+    @pytest.mark.parametrize(
+        "duplicate",
+        [copy.deepcopy, lambda f: pickle.loads(pickle.dumps(f))],
+        ids=["deepcopy", "pickle"],
+    )
+    def test_deepcopy_and_pickle_do_not_advance_the_original(
+        self, duplicate: Callable[[Any], Any]
+    ) -> None:
+        kept = filter(None, iter([0, 1, 2, 3, 4, 5]))
+        assert next(kept) == 1
+
+        twin = duplicate(kept)
+
+        assert twin.__reduce__()[1][1] is not kept.__reduce__()[1][1]
+        assert list(twin) == [2, 3, 4, 5]
+        assert list(kept) == [2, 3, 4, 5]
+
+    def test_a_list_iterator_pickles_its_whole_list(self) -> None:
+        def pickled_after_taking_all_but_one(size: int) -> int:
+            items = list(range(2_000, 2_000 + size))
+            kept = filter(None, iter(items))
+            for _ in range(size - 1):
+                next(kept)
+            data = pickle.dumps(kept)
+            restored_iterator = pickle.loads(data).__reduce__()[1][1]
+            _, (restored_list,), position = restored_iterator.__reduce__()
+            assert restored_list == items and position == size - 1
+            return len(data)
+
+        small = pickled_after_taking_all_but_one(1_000)
+        large = pickled_after_taking_all_but_one(100_000)
+
+        assert large > small * 50, f"{small} vs {large} bytes for 100x the list"
+
+    def test_a_module_level_lambda_cannot_be_pickled(self) -> None:
+        with pytest.raises(pickle.PicklingError, match="lambda"):
+            pickle.dumps(filter(MODULE_LEVEL_LAMBDA, [1, 2]))
+
+    def test_a_filter_over_a_generator_cannot_be_pickled(self) -> None:
+        with pytest.raises(TypeError, match="generator"):
+            pickle.dumps(filter(None, (x for x in [1, 2])))
+
+    def test_a_local_lambda_cannot_be_pickled(self) -> None:
+        # _pickle.c raises AttributeError for a local object to 3.13, PicklingError from 3.14.0.
+        expected = pickle.PicklingError if sys.version_info >= (3, 14) else AttributeError
+        with pytest.raises(expected, match="lambda"):
+            pickle.dumps(filter(lambda x: x > 0, [1, 2]))
+
+
+# The page's block pickles a lambda created at module scope, as this one is.
+MODULE_LEVEL_LAMBDA = lambda x: x > 0  # noqa: E731
+
+
+class TestEveryDunderHasItsOwnMention:
+    """Each dunder the audit gates for `filter` is covered by the page only
+    through its own `filter.__x__(` mention, not by another class's."""
+
+    def test_filter_is_gated_for_every_dunder_it_defines(self) -> None:
+        expected = {"__iter__", "__next__", "__reduce__"}
+        if sys.version_info < (3, 14):
+            expected.add("__getattribute__")
+
+        assert "builtins.filter" in audit.DUNDER_MODULES
+        assert audit.audited_dunders(filter) == expected
+
+    @pytest.mark.parametrize("dunder", sorted(audit.audited_dunders(filter)))
+    def test_the_page_covers_it_only_through_its_own_mention(self, dunder: str) -> None:
+        name = f"builtins.filter.{dunder}"
+        text = PAGE.read_text(encoding="utf-8")
+        removed = text.replace(f"`filter.{dunder}(", "`removed(")
+
+        assert removed != text, f"filter.{dunder}() is not on the filter page"
+        assert audit.documents_name(text, "builtins", name, dedicated=True)
+        assert not audit.documents_name(removed, "builtins", name, dedicated=True)
+        # Another class's dunder does not stand in for it.
+        assert not audit.documents_name(f"`map.{dunder}()`", "builtins", name, dedicated=True)
 
 
 def _blocks() -> list[tuple[int, str]]:
