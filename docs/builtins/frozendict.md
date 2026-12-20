@@ -6,10 +6,13 @@ nothing can be added, changed or removed once it is built. It is not a subclass 
 hashable when every value is, and it computes that hash once and caches it.
 
 `n` is the number of items in the frozendict, and `m` is the number of items in the other operand:
-the mapping or iterable it is built from, or the right-hand side of `|`. Key hashing and comparison
-are treated as O(1), and so are hashing and comparing a value: a value that is itself a large
-container adds its own cost to `hash(fd)` and `==`. As with `dict`, the O(1) lookups are average
-cases: if every key hashes to the same value, each one instead takes O(n).
+the mapping or iterable it is built from, or the other side of `|`. A `dict` that had most of its
+items deleted counts toward `m` at its former size (see [dict](dict.md)). Key hashing and
+comparison are treated as O(1), and so are hashing and comparing a value: a value that is itself a
+large container adds its own cost to `hash(fd)` and `==`. Where the other operand's own method
+answers an operator instead - another type's, or a subclass's override - the cost and the result
+are that method's. As with `dict`, the bounds are average cases: if every key hashes to the same
+value, each lookup instead takes O(n).
 
 ## Complexity Reference
 
@@ -18,21 +21,33 @@ cases: if every key hashes to the same value, each one instead takes O(n).
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `frozendict()` | O(1) | O(1) | Empty |
-| `frozendict(mapping)`, `frozendict(iterable)`, `frozendict(**kwargs)` | O(m) | O(m) | One insertion per pair; a repeated key keeps the last value. A `dict` that had most of its items deleted costs its former size (see [dict](dict.md)) |
+| `frozendict(mapping)`, `frozendict(iterable)`, `frozendict(**kwargs)` | O(m) | O(m) | One insertion per pair; a repeated key keeps the last value |
 | `frozendict(fd)` | O(1) | O(1) | Returns `fd` itself when both are exact `frozendict`s |
 | `frozendict.fromkeys(iterable, value=None)` | O(m) | O(m) | Every key maps to the same `value` object |
-| `fd[key]`, `fd.get(key, default=None)` | O(1) avg, O(n) worst | O(1) | `fd[key]` raises `KeyError` for a missing key |
-| `key in fd` | O(1) avg, O(n) worst | O(1) | |
-| `len(fd)` | O(1) | O(1) | The count is stored |
-| Iterating `fd`, `reversed(fd)` | O(n) | O(1) | Insertion order, or its reverse |
+| `fd[key]`, `fd.get(key, default=None)`, `frozendict.__getitem__(key)` | O(1) avg, O(n) worst | O(1) | `fd[key]` raises `KeyError` for a missing key |
+| `key in fd`, `frozendict.__contains__(key)` | O(1) avg, O(n) worst | O(1) | |
+| `len(fd)`, `frozendict.__len__()` | O(1) | O(1) | The count is stored |
+| `iter(fd)`, `reversed(fd)`, `frozendict.__iter__()`, `frozendict.__reversed__()` | O(1) | O(1) | |
+| Iterating `fd` or `reversed(fd)` | O(n) | O(1) | Insertion order, or its reverse |
 | `fd.keys()`, `fd.values()`, `fd.items()` | O(1) | O(1) | Views; iterating one is O(n) |
 | `fd.copy()` | O(1) | O(1) | Returns `fd` itself; an instance of a subclass is copied in O(n) |
-| `hash(fd)` | O(n) first call, O(1) after | O(1) | Hashes every value once and caches the result; raises `TypeError` if a value is unhashable |
-| `fd == other`, `fd != other` | O(n) | O(1) | Equal to a `dict` with the same items; order is ignored. O(1) when the lengths differ |
-| `fd \| other` | O(n + m) | O(n + m) | `other` must be a `dict` or `frozendict`; the result is a `frozendict`, while `dict \| fd` is a `dict` |
+| `hash(fd)`, `frozendict.__hash__()` | O(n) first call, O(1) after | O(1) | Hashes every value once and caches the result; raises `TypeError` if a value is unhashable |
+| `fd == other`, `fd != other`, `frozendict.__eq__(other)`, `frozendict.__ne__(other)` | O(n) | O(1) | Equal to a `dict` with the same items; order is ignored. O(1) when the lengths differ |
+| `fd < other`, `fd <= other`, `fd > other`, `fd >= other`, `frozendict.__lt__(other)`, `frozendict.__le__(other)`, `frozendict.__gt__(other)`, `frozendict.__ge__(other)` | O(1) | O(1) | The methods return `NotImplemented`, so `<` between two frozendicts raises `TypeError` |
+| `fd \| other`, `frozendict.__or__(other)` | O(n + m) | O(n + m) | A `dict` or `frozendict` `other` gives a `frozendict`, while `dict \| fd` is a `dict`; `frozendict` handles no other `other` and leaves it to `other.__ror__` |
+| `frozendict.__ror__(other)` | O(1), O(n + m) when `other` is a `dict` or `frozendict` | O(1), O(n + m) when `other` is a `dict` or `frozendict` | Returns `NotImplemented` for any other `other`, so `[] \| fd` raises `TypeError`; otherwise returns `other \| fd` |
 | `fd \|= other` | O(n + m) | O(n + m) | Not in place: rebinds the name to `fd \| other`, and the original object never changes |
 | `dict(fd)` | O(n) | O(n) | A mutable copy |
 | `fd[key] = value`, `del fd[key]` | O(1) | O(1) | Raise `TypeError`; there is no `update()`, `pop()`, `setdefault()` or `clear()` |
+
+### Object protocol
+
+| Operation | Time | Space | Notes |
+|-----------|------|-------|-------|
+| `repr(fd)`, `str(fd)`, `frozendict.__repr__()` | O(w) | O(w) | w = length of the result; plus the `repr()` of every key and value |
+| `sys.getsizeof(fd)`, `frozendict.__sizeof__()` | O(1) | O(1) | Counts the table, not the keys and values it refers to |
+| `frozendict.__getnewargs__()` | O(n) | O(n) | Returns `(dict(fd),)`, the argument the default `pickle` protocol rebuilds the frozendict from |
+| `frozendict[str, int]`, `frozendict.__class_getitem__(item)` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
 
 ## Building a frozendict
 
@@ -84,10 +99,10 @@ else:
 
 ## Merging With |
 
-`|` copies the left operand and then inserts every item of the right, so it is O(n + m) whichever
-side is larger. The result has the left operand's type. A frozendict has no in-place update, so
-`|=` falls back to `|`: it builds a new frozendict and rebinds the name, and any other reference
-still sees the original.
+`|` is O(n + m) whichever side is larger. With a `dict` or `frozendict` on each side, the result
+is a `frozendict` when the left operand is one, and a `dict` when the left operand is a `dict`. A
+frozendict has no in-place update, so `|=` falls back to `|` and rebinds the name to the result;
+any other reference still sees the original.
 
 ```python
 defaults = frozendict(color='red', size=10)
