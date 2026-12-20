@@ -1,5 +1,5 @@
 ---
-source_sha: 405eebdf89ef17d014d564de89a6c76d122db46249754d00557d9a234255368c
+source_sha: 922a54226b0084eb02b5d286aaef5389211960a35c2504c23a94e20003341e57
 translated: machine
 ---
 
@@ -18,15 +18,25 @@ translated: machine
 | 操作 | 时间 | 空间 | 备注 |
 |-----------|------|-------|-------|
 | `memoryview(obj)` | O(1) | O(1) | 视图对象的大小取决于 `ndim`，与缓冲区长度无关；视图的视图共享同一缓冲区 |
-| `mv[i]` | O(1) | O(1) | 将一个元素解包为 Python 对象；多维视图需要完整的索引元组 `mv[i, j]` |
-| `mv[i] = v` | O(1) | O(1) | 仅限可写的一维视图，或使用完整的索引元组；只读视图抛出 `TypeError` |
-| `mv[a:b]` | O(1) | O(1) | 同一内存上的另一个视图，与 `k` 无关；带步长的切片同样是视图 |
-| `mv[a:b] = data` | O(k) | 连续时 O(1)，带步长时 O(k) | 仅限一维视图。复制 `k` 个元素进来；`data` 必须恰好有 `k` 个相同格式的元素，否则抛出 `ValueError` |
-| `len(mv)` | O(1) | O(1) | 第一维的长度 |
+| `mv[i]`, `memoryview.__getitem__(i)` | O(1) | O(1) | 将一个元素解包为 Python 对象；多维视图需要完整的索引元组 `mv[i, j]` |
+| `mv[i] = v`, `memoryview.__setitem__(i, v)` | O(1) | O(1) | 仅限可写的一维视图，或使用完整的索引元组；只读视图抛出 `TypeError` |
+| `mv[a:b]`, `memoryview.__getitem__(slice)` | O(1) | O(1) | 同一内存上的另一个视图，与 `k` 无关；带步长的切片同样是视图 |
+| `mv[a:b] = data`, `memoryview.__setitem__(slice, data)` | O(k) | 连续时 O(1)，带步长时 O(k) | 仅限一维视图。复制 `k` 个元素进来；`data` 必须恰好有 `k` 个相同格式的元素，否则抛出 `ValueError` |
+| `del mv[i]`, `del mv[a:b]`, `memoryview.__delitem__(key)` | O(1) | O(1) | 抛出 `TypeError`；视图的长度是固定的 |
+| `len(mv)`, `memoryview.__len__()` | O(1) | O(1) | 第一维的长度 |
 | `bytes(mv)`, `mv.tobytes()` | O(n) | O(n) | 复制每个字节；非连续视图逐元素收集 |
-| `mv == other` | O(n) | O(1) | 逐元素按值比较：`'i'` 格式的 `1` 等于 `'h'` 格式的 `1`，而 NaN 不等于任何值。形状不同时 O(1) 返回 `False`；大小比较抛出 `TypeError` |
-| `hash(mv)` | O(n + e) | C 连续时 O(1)，否则 O(n) | 仅限格式为 `B`、`b` 或 `c` 的只读视图；导出者也会被哈希，因此未哈希过的 `bytes` 上的一小段切片仍要为整个 `bytes` 付出代价。结果被缓存，之后的调用为 O(1) |
+| `mv == other`, `mv != other`, `memoryview.__eq__(other)`, `memoryview.__ne__(other)` | O(n) | O(1) | 逐元素按值比较：`'i'` 格式的 `1` 等于 `'h'` 格式的 `1`，而 NaN 不等于任何值。形状不同时 O(1) 判定为不相等，除非两个视图都为空。`other` 没有缓冲区时，`__eq__()` 和 `__ne__()` 返回 `NotImplemented` |
+| `mv < other`, `mv <= other`, `mv > other`, `mv >= other`, `memoryview.__lt__(other)`, `memoryview.__le__(other)`, `memoryview.__gt__(other)`, `memoryview.__ge__(other)` | O(1) | O(1) | 返回 `NotImplemented`，因此除非 `other` 的反射方法给出结果，比较会抛出 `TypeError` |
+| `hash(mv)`, `memoryview.__hash__()` | O(n + e) | C 连续时 O(1)，否则 O(n) | 仅限格式为 `B`、`b` 或 `c` 的只读视图；导出者也会被哈希，因此未哈希过的 `bytes` 上的一小段切片仍要为整个 `bytes` 付出代价。结果被缓存，之后的调用为 O(1) |
+| `iter(mv)`, `memoryview.__iter__()` | O(1) | O(1) | 仅限一维视图；每一步解包一个元素 |
 | `for x in mv`, `x in mv` | O(n) | O(1) | 仅限一维视图；`in` 是线性扫描 |
+| `with mv:`, `memoryview.__enter__()`, `memoryview.__exit__(*exc_info)` | O(1) | O(1) | `__enter__()` 返回视图本身；`__exit__()` 调用 `release()` |
+| `memoryview.__buffer__(flags)` | O(1) | O(1) | 3.12+。把视图导出为同一内存上的一个新 memoryview；在它被释放之前，`mv.release()` 抛出 `BufferError` |
+| `memoryview.__release_buffer__(view)` | O(1) | O(1) | 3.12+。释放 `__buffer__()` 返回的视图 |
+| `repr(mv)`, `str(mv)`, `memoryview.__repr__()` | O(1) | O(1) | `<memory at 0x...>`：视图的地址，而不是其内容 |
+| `mv.name`, `memoryview.__getattribute__(name)` | O(1) | O(1) | |
+| `memoryview[T]`, `memoryview.__class_getitem__(T)` | O(1) | O(1) | 3.14+。一个 `types.GenericAlias` |
+| `pickle.dumps(mv)`, `copy.copy(mv)` | O(1) | O(1) | 抛出 `TypeError`：视图不能被 pickle 或复制。`bytes(mv)` 是 O(n) 的副本 |
 
 ## 方法
 
@@ -37,7 +47,7 @@ translated: machine
 | `hex(sep, bytes_per_sep)` | O(n) | O(n) | 每字节两个字符；非连续视图先复制自身 |
 | `cast(format, shape)` | O(1) | O(1) | 重新解释同一块内存。仅限 C 连续视图，一侧必须是字节格式，总字节数不变，且源和新 `shape` 至少有一个是一维 |
 | `toreadonly()` | O(1) | O(1) | 同一缓冲区上新的只读视图 |
-| `release()` | O(1) | O(1) | 之后通过视图读写会抛出 `ValueError`；释放前 `bytearray` 导出者不能改变大小 |
+| `release()` | O(1) | O(1) | 之后通过视图读写会抛出 `ValueError`。在它的每个视图（包括切片和 cast 得到的视图）都被释放之前，`bytearray` 导出者不能改变大小。从视图导出的缓冲区仍被持有时抛出 `BufferError` |
 | `count(value)` | O(n) | O(1) | 3.14+。比较每个元素；仅限一维视图。每个元素都先解包成 Python 对象再比较，因此远慢于在同一块内存上调用 `bytes.count()` |
 | `index(value, start, stop)` | O(n) | O(1) | 3.14+。在第一个匹配处停止；不存在时抛出 `ValueError`。仅限一维视图。给出 `start` 和 `stop` 时，n 是两者之间的元素数，原地读取。与 `count()` 一样逐个解包元素 |
 

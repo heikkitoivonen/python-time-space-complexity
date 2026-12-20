@@ -18,15 +18,25 @@ O(1) as they are for numbers; a Python `__buffer__()` or a value with its own
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `memoryview(obj)` | O(1) | O(1) | A view object whose size depends on `ndim`, not on the buffer's length; a view of a view shares the same buffer |
-| `mv[i]` | O(1) | O(1) | Unpacks one element into a Python object; a multi-dimensional view takes a full index tuple, `mv[i, j]` |
-| `mv[i] = v` | O(1) | O(1) | Writable 1-D views, or a full index tuple; a read-only view raises `TypeError` |
-| `mv[a:b]` | O(1) | O(1) | Another view over the same memory, whatever `k` is; a step keeps it a view too |
-| `mv[a:b] = data` | O(k) | O(1) contiguous, O(k) strided | 1-D views only. Copies `k` elements in; `ValueError` unless `data` holds exactly `k` elements of the same format |
-| `len(mv)` | O(1) | O(1) | The first dimension |
+| `mv[i]`, `memoryview.__getitem__(i)` | O(1) | O(1) | Unpacks one element into a Python object; a multi-dimensional view takes a full index tuple, `mv[i, j]` |
+| `mv[i] = v`, `memoryview.__setitem__(i, v)` | O(1) | O(1) | Writable 1-D views, or a full index tuple; a read-only view raises `TypeError` |
+| `mv[a:b]`, `memoryview.__getitem__(slice)` | O(1) | O(1) | Another view over the same memory, whatever `k` is; a step keeps it a view too |
+| `mv[a:b] = data`, `memoryview.__setitem__(slice, data)` | O(k) | O(1) contiguous, O(k) strided | 1-D views only. Copies `k` elements in; `ValueError` unless `data` holds exactly `k` elements of the same format |
+| `del mv[i]`, `del mv[a:b]`, `memoryview.__delitem__(key)` | O(1) | O(1) | Raises `TypeError`; a view's length is fixed |
+| `len(mv)`, `memoryview.__len__()` | O(1) | O(1) | The first dimension |
 | `bytes(mv)`, `mv.tobytes()` | O(n) | O(n) | Copies every byte; a non-contiguous view is gathered element by element |
-| `mv == other` | O(n) | O(1) | Element by element, by value: `1` as `'i'` equals `1` as `'h'`, and NaN equals nothing. O(1) `False` when the shapes differ; ordering comparisons raise `TypeError` |
-| `hash(mv)` | O(n + e) | O(1) C-contiguous, O(n) otherwise | Read-only views with format `B`, `b` or `c`; the exporter is hashed too, so a short slice of an unhashed `bytes` still pays for the whole `bytes`. Cached, so later calls are O(1) |
+| `mv == other`, `mv != other`, `memoryview.__eq__(other)`, `memoryview.__ne__(other)` | O(n) | O(1) | Element by element, by value: `1` as `'i'` equals `1` as `'h'`, and NaN equals nothing. Unequal at O(1) when the shapes differ, unless both views are empty. `__eq__()` and `__ne__()` return `NotImplemented` when `other` has no buffer |
+| `mv < other`, `mv <= other`, `mv > other`, `mv >= other`, `memoryview.__lt__(other)`, `memoryview.__le__(other)`, `memoryview.__gt__(other)`, `memoryview.__ge__(other)` | O(1) | O(1) | Return `NotImplemented`, so the comparison raises `TypeError` unless `other` answers the reflected one |
+| `hash(mv)`, `memoryview.__hash__()` | O(n + e) | O(1) C-contiguous, O(n) otherwise | Read-only views with format `B`, `b` or `c`; the exporter is hashed too, so a short slice of an unhashed `bytes` still pays for the whole `bytes`. Cached, so later calls are O(1) |
+| `iter(mv)`, `memoryview.__iter__()` | O(1) | O(1) | 1-D views only; each step unpacks one element |
 | `for x in mv`, `x in mv` | O(n) | O(1) | 1-D views only; `in` is a linear scan |
+| `with mv:`, `memoryview.__enter__()`, `memoryview.__exit__(*exc_info)` | O(1) | O(1) | `__enter__()` returns the view itself; `__exit__()` calls `release()` |
+| `memoryview.__buffer__(flags)` | O(1) | O(1) | 3.12+. Exports the view as a new memoryview over the same memory; `mv.release()` raises `BufferError` until that one is released |
+| `memoryview.__release_buffer__(view)` | O(1) | O(1) | 3.12+. Releases a view that `__buffer__()` returned |
+| `repr(mv)`, `str(mv)`, `memoryview.__repr__()` | O(1) | O(1) | `<memory at 0x...>`: the view's address, not its contents |
+| `mv.name`, `memoryview.__getattribute__(name)` | O(1) | O(1) | |
+| `memoryview[T]`, `memoryview.__class_getitem__(T)` | O(1) | O(1) | 3.14+. A `types.GenericAlias` |
+| `pickle.dumps(mv)`, `copy.copy(mv)` | O(1) | O(1) | Raise `TypeError`: a view cannot be pickled or copied. `bytes(mv)` is the O(n) copy |
 
 ## Methods
 
@@ -37,7 +47,7 @@ O(1) as they are for numbers; a Python `__buffer__()` or a value with its own
 | `hex(sep, bytes_per_sep)` | O(n) | O(n) | Two characters per byte; a non-contiguous view copies itself first |
 | `cast(format, shape)` | O(1) | O(1) | Reinterprets the same memory. C-contiguous views only, one side a byte format, the total byte size unchanged, and either the source or the new `shape` 1-D |
 | `toreadonly()` | O(1) | O(1) | A new read-only view of the same buffer |
-| `release()` | O(1) | O(1) | Reading or writing through the view afterwards raises `ValueError`; until then a `bytearray` exporter cannot be resized |
+| `release()` | O(1) | O(1) | Reading or writing through the view afterwards raises `ValueError`. A `bytearray` exporter cannot be resized until every view of it is released, slices and casts included. `BufferError` while a buffer exported from the view is still held |
 | `count(value)` | O(n) | O(1) | 3.14+. Compares every element; 1-D views only. Each element is unpacked into a Python object to be compared, so this is far slower than `bytes.count()` over the same memory |
 | `index(value, start, stop)` | O(n) | O(1) | 3.14+. Stops at the first match; `ValueError` when absent. 1-D views only. With `start` and `stop`, n is the elements between them, read in place. Unpacks elements as `count()` does |
 
