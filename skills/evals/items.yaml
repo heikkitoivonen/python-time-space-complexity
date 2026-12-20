@@ -24,7 +24,7 @@
   case: worst
   time: {key: "O(n)"}
   space: {key: "O(1)"}
-  source: {page: docs/builtins/list.md, row: "| `x in l` (membership) | O(n) | O(1) |"}
+  source: {page: docs/builtins/list.md, row: "| `x in l` (membership), `list.__contains__(x)` | O(n) | O(1) |"}
 
 - id: isinstance-plain-class
   stratum: common
@@ -59,7 +59,7 @@
   case: worst
   time: {key: "O(j - i)"}
   space: {key: "O(j - i)"}
-  source: {page: docs/builtins/list.md, row: "| `l[i:j]` (slicing) | O(j-i) | O(j-i) |"}
+  source: {page: docs/builtins/list.md, row: "| `l[i:j]` (slicing), `list.__getitem__(slice)` | O(j-i) | O(j-i) |"}
 
 - id: len-list
   stratum: common
@@ -70,7 +70,7 @@
   case: worst
   time: {key: "O(1)"}
   space: {key: "O(1)"}
-  source: {page: docs/builtins/list.md, row: "| `len(l)` | O(1) | O(1) |"}
+  source: {page: docs/builtins/list.md, row: "| `len(l)`, `list.__len__()` | O(1) | O(1) |"}
 
 - id: dict-get
   stratum: common
@@ -260,7 +260,7 @@
   case: worst
   time: {key: "O(1)"}
   space: {key: "O(1)"}
-  source: {page: docs/builtins/list.md, row: "| `l[k]` | O(1) | O(1) |"}
+  source: {page: docs/builtins/list.md, row: "| `l[k]`, `list.__getitem__(k)` | O(1) | O(1) |"}
 
 - id: str-contains
   stratum: common
@@ -856,7 +856,7 @@
   case: worst
   time: {key: "O(n - i)"}
   space: {key: "O(j - i)"}
-  source: {page: docs/builtins/list.md, row: "| `del l[i:j]` | O(n-i) | O(j-i) |"}
+  source: {page: docs/builtins/list.md, row: "| `del l[i:j]`, `list.__delitem__(slice)` | O(n-i) | O(j-i) |"}
 
 - id: list-slice-assign
   stratum: tail
@@ -870,8 +870,8 @@
   source:
     page: docs/builtins/list.md
     row: >-
-      | `l[i:j] = t` | O(j-i) if len(t) == j-i, otherwise O(n-i+len(t)) amortized |
-      O(j-i+len(t)) |
+      | `l[i:j] = t`, `list.__setitem__(slice, t)` | O(j-i) if len(t) == j-i, otherwise
+      O(n-i+len(t)) amortized | O(j-i+len(t)) |
 
 - id: list-eq-different-lengths
   stratum: tail
@@ -880,7 +880,7 @@
   case: worst
   time: {key: "O(1)"}
   space: {key: "O(1)"}
-  source: {page: docs/builtins/list.md, row: "| `l1 == l2` | O(n) | O(1) | O(1) when the lengths differ"}
+  source: {page: docs/builtins/list.md, row: "| `l1 == l2`, `l1 != l2`, `list.__eq__(l2)`, `list.__ne__(l2)` | O(n) | O(1) | O(1) when the lengths differ"}
 
 - id: heapq-nlargest
   stratum: tail

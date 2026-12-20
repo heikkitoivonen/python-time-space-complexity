@@ -14,8 +14,9 @@ adaptive sort without a stopwatch; traced allocation settles the slice and
 The rows for `len()`, `l[k]`, `append()`, `pop()`, `pop(0)`, `insert(0, x)`,
 `in`, `index()`, `count()`, `copy()`, `reverse()`, `clear()`, `extend()`,
 slicing and the random-input sort are covered by `TestListComplexity` in
-tests/test_builtin_complexity.py; this file covers the rest of the table and
-the page's examples.
+tests/test_builtin_complexity.py; this file covers the rest of the table, the
+dunder methods - the comparisons refusing a non-list, `iter()`, `repr()`,
+`__sizeof__()` and `list[...]` - and the page's examples.
 
 Measurement scope:
 
@@ -74,14 +75,37 @@ Measurement scope:
   (the first 1,000 steps, under 3x apart).
 * `sort()` makes under 2n comparisons on 10,000 sorted and 10,000 strictly
   descending elements (n - 1 on 3.11 to 3.15), against over 8n on a random
-  permutation of the same size. Sorting 1,000 random ints calls `key` exactly
-  1,000 times and a `functools.cmp_to_key()` comparison over 5,000 times.
+  permutation of the same size. Sorting 1,000 distinct random ints calls `key`
+  exactly once on each and a `functools.cmp_to_key()` comparison over 5,000 times.
   1,000 pairs sorted on one of ten keys keep their input order within a key.
 * `append()` resizes a list under 200 times over 1,000,000 appends. Going
   from 100,000 to 1,000,000 appends adds fewer than twice the resizes that
   going from 10,000 to 100,000 does (and that is more than 5), so each tenfold
   adds about the same number: a fixed growth step would add about ten times
   as many. Resizes are counted as changes in `sys.getsizeof()`.
+* Each dunder named beside an operator in the list table is called directly
+  and asserted to give the operator's result, `__imul__(0)` included. Each
+  dunder the audit gates on the list page is asserted to be covered by its
+  own `list.__x__(` mention and by nothing else.
+* The six comparison dunders return `NotImplemented` for a tuple of 1,000
+  counted elements equal to the list's but distinct from them, and compare
+  none of them; `==` with that tuple is `False` and `<` raises `TypeError`,
+  also without comparing an element.
+* `iter(l)` and `reversed(l)` cost under x5 for 1,000x the length (1,000 and
+  1,000,000 elements), and a hundred live iterators trace under 16 KB on
+  either length; an element replaced after `iter()` shows up when it is
+  walked.
+* `repr()` of 1,000 elements, each with a distinct five-character repr, calls
+  each one's `__repr__` exactly once, and `str()` and `list.__repr__()` give
+  the same text. A list whose one element has a 10,000,000-character repr
+  traces between one and three times the whole result's length in bytes.
+* `__sizeof__()` and `sys.getsizeof()` give the same size for ten
+  one-character strings as for ten 1,000,000-character ones, and a larger
+  size for nine appended elements than for `[0] * 9`, which allocates exactly
+  nine slots. `sys.getsizeof()`, `__sizeof__()` and looking up `l.append` cost
+  under x5 for 1,000x the length. `list.__getattribute__()` returns the bound
+  method and raises `AttributeError` for a missing name, and `list[int]` is a
+  `types.GenericAlias` equal to `list.__class_getitem__(int)`.
 * Every fenced Python block runs in its own subprocess, and a mutated
   assertion in one of them is asserted to fail.
 
@@ -100,6 +124,14 @@ Not settled here:
   keys is not tested: at 10,000 and 100,000 elements it takes about 5
   comparisons per element on 3.11 and 1.5 on 3.13 and 3.15, so it stays
   linear in both, by a different constant.
+* The `repr()` row's O(w) time follows from the released
+  Objects/listobject.c (`list_repr()` appends each element's text once to
+  one Unicode writer); the tests count the reprs called and trace the peak
+  of one long result, but do not time it. Nested lists were not measured:
+  each nested list's `Py_ReprEnter()` scans the containers already being
+  printed, a nesting-depth term inside that element's own repr().
+* `list.__getattribute__` is the list's own slot wrapper on 3.11 to 3.13 and
+  `object`'s from 3.14; the tests call it on whichever the interpreter has.
 """
 
 from __future__ import annotations
@@ -113,11 +145,14 @@ import sys
 import textwrap
 import time
 import tracemalloc
+import types
 from collections.abc import Callable
 from itertools import islice, pairwise
 from typing import Any
 
 import pytest
+
+from scripts import audit_documentation as audit
 
 PAGE = pathlib.Path(__file__).parent.parent / "docs" / "builtins" / "list.md"
 EXPECTED_BLOCKS = 5
@@ -761,12 +796,11 @@ class TestSortKeyIsCalledOncePerElement:
 
     def test_key_and_comparison_call_counts(self) -> None:
         values = random.Random(3).sample(range(10 * self.SIZE), self.SIZE)
-        key_calls = 0
+        key_calls: dict[int, int] = {}
         compare_calls = 0
 
         def key(value: int) -> int:
-            nonlocal key_calls
-            key_calls += 1
+            key_calls[value] = key_calls.get(value, 0) + 1
             return value
 
         def compare(left: int, right: int) -> int:
@@ -779,8 +813,212 @@ class TestSortKeyIsCalledOncePerElement:
         by_compare.sort(key=functools.cmp_to_key(compare))
 
         assert by_key == by_compare == sorted(values)
-        assert key_calls == self.SIZE
+        assert key_calls == dict.fromkeys(values, 1)
         assert compare_calls > 5 * self.SIZE, f"only {compare_calls:,} comparisons"
+
+
+class TestTheOperatorDundersAreTheOperators:
+    """Each dunder named beside an operator in the list table does what the operator does."""
+
+    def test_item_access_length_and_membership(self) -> None:
+        data = [0, 1, 2, 3, 4, 5]
+
+        assert list.__len__(data) == len(data) == 6
+        assert list.__getitem__(data, 2) == data[2] == 2
+        assert list.__getitem__(data, slice(1, 4)) == data[1:4] == [1, 2, 3]
+        assert list.__contains__(data, 5) and not list.__contains__(data, 6)
+        list.__setitem__(data, 0, -1)
+        assert data == [-1, 1, 2, 3, 4, 5]
+        list.__setitem__(data, slice(1, 3), ["a"])
+        assert data == [-1, "a", 3, 4, 5]
+        list.__delitem__(data, 0)
+        assert data == ["a", 3, 4, 5]
+        list.__delitem__(data, slice(0, 2))
+        assert data == [4, 5]
+
+    def test_concatenation_and_repetition(self) -> None:
+        data = [1, 2]
+        same = data
+
+        joined = list.__add__(data, [3])
+        assert joined == data + [3] == [1, 2, 3] and joined is not data
+        assert list.__mul__(data, 3) == data * 3 == list.__rmul__(data, 3) == 3 * data
+        assert list.__iadd__(data, iter([3])) is same and data == [1, 2, 3]
+        assert list.__imul__(data, 2) is same and data == [1, 2, 3, 1, 2, 3]
+        assert list.__imul__(data, 0) is same and data == []
+
+    def test_iteration_and_comparison(self) -> None:
+        data = [1, 2, 3]
+
+        assert list(list.__iter__(data)) == [1, 2, 3]
+        assert list(list.__reversed__(data)) == list(reversed(data)) == [3, 2, 1]
+        assert list.__eq__(data, [1, 2, 3]) is True and list.__ne__(data, [1, 2]) is True
+        assert list.__lt__(data, [1, 3]) is True and list.__le__(data, [1, 2, 3]) is True
+        assert list.__gt__(data, [1, 2]) is True and list.__ge__(data, [2]) is False
+
+
+COMPARISONS = ("__eq__", "__ne__", "__lt__", "__le__", "__gt__", "__ge__")
+
+
+class TestComparingWithANonListIsRefused:
+    """All six comparison dunders return `NotImplemented` in O(1) for an
+    operand that is not a list. A 1,000-element list is compared with a tuple
+    of equal but distinct counted elements, so the identity shortcut cannot
+    hide a comparison: every dunder returns `NotImplemented` and no element is
+    compared, `==` is `False`, and `<` raises `TypeError`."""
+
+    @pytest.mark.parametrize("name", COMPARISONS)
+    def test_each_comparison_returns_not_implemented(self, name: str) -> None:
+        data = [Counted(value) for value in range(1_000)]
+        other = tuple(Counted(value) for value in range(1_000))
+        Counted.comparisons = 0
+
+        assert getattr(list, name)(data, other) is NotImplemented
+        assert Counted.comparisons == 0
+
+    def test_the_operators_compare_no_element(self) -> None:
+        data = [Counted(value) for value in range(1_000)]
+        other = tuple(Counted(value) for value in range(1_000))
+        Counted.comparisons = 0
+
+        assert (data == other) is False
+        with pytest.raises(TypeError, match="'<' not supported"):
+            _ = data < other  # type: ignore[operator]
+        assert Counted.comparisons == 0
+
+
+class TestMakingAnIteratorIsConstant:
+    """`iter(l)`, `reversed(l)` | O(1) | O(1): neither walks nor copies the list.
+    1,000x the length is held under x5 in time, a hundred live iterators trace
+    under 16 KB on either length, and an element replaced after `iter()` shows
+    up when it is walked."""
+
+    @pytest.mark.timing
+    @pytest.mark.parametrize("make", [iter, reversed], ids=["iter", "reversed"])
+    def test_the_cost_does_not_scale_with_the_list(self, make: Callable[[Any], Any]) -> None:
+        small = list(range(SMALL))
+        large = list(range(LARGE))
+
+        small_ns = best_ns(lambda: make(small), inner=10_000)
+        large_ns = best_ns(lambda: make(large), inner=10_000)
+
+        assert large_ns < small_ns * 5, f"{small_ns:.0f}ns vs {large_ns:.0f}ns on 1,000x"
+
+    @pytest.mark.parametrize("make", [iter, reversed], ids=["iter", "reversed"])
+    def test_the_list_is_not_copied(self, make: Callable[[Any], Any]) -> None:
+        # A hundred live iterators, so a freelist cannot hide the allocation.
+        small = list(range(SMALL))
+        large = list(range(LARGE))
+
+        small_peak = peak_bytes(lambda: [make(small) for _ in range(100)])
+        large_peak = peak_bytes(lambda: [make(large) for _ in range(100)])
+
+        assert small_peak < 16_384 and large_peak < 16_384, f"{small_peak} vs {large_peak} bytes"
+
+    def test_walking_it_reads_the_list_as_it_goes(self) -> None:
+        data = list(range(SMALL))
+        walker = iter(data)
+        data[-1] = -1
+        assert list(walker) == [*range(SMALL - 1), -1]
+
+
+class CountedRepr:
+    """An object whose repr() calls are counted per instance."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.calls = 0
+
+    def __repr__(self) -> str:
+        self.calls += 1
+        return self.text
+
+
+class TestObjectProtocol:
+    """`l.name` | O(1); `repr(l)`, `str(l)` | O(w) | O(w), w = length of the
+    result, plus each element's repr(); `sys.getsizeof(l)`, `__sizeof__()` |
+    O(1), counting the allocated slots including room reserved for growth, not
+    the elements; `list[int]` | a `types.GenericAlias`."""
+
+    def test_repr_formats_every_element_once(self) -> None:
+        items = [CountedRepr(f"E{i:04d}") for i in range(1_000)]
+
+        text = repr(items)
+
+        assert all(item.calls == 1 for item in items)
+        assert text == "[" + ", ".join(item.text for item in items) + "]"
+        assert list.__repr__(items) == str(items) == text
+
+    def test_repr_allocates_the_length_of_its_result(self) -> None:
+        data = [CountedRepr("x" * 10_000_000)]
+        width = len(repr(data))
+
+        peak = peak_bytes(lambda: repr(data))
+
+        assert width < peak < 3 * width, f"a {width}-character repr peaked at {peak} bytes"
+
+    def test_the_size_counts_the_slots_not_the_elements(self) -> None:
+        short = [f"{i}" for i in range(10)]
+        long = [f"{i}" + "x" * 999_999 for i in range(10)]
+
+        assert short.__sizeof__() == long.__sizeof__()
+        assert sys.getsizeof(short) == sys.getsizeof(long)
+
+    def test_the_size_counts_room_reserved_for_growth(self) -> None:
+        grown: list[int] = []
+        for value in range(9):
+            grown.append(value)
+        exact = [0] * 9
+
+        assert len(grown) == len(exact)
+        assert grown.__sizeof__() > exact.__sizeof__()
+        assert sys.getsizeof(grown) > sys.getsizeof(exact)
+
+    @pytest.mark.timing
+    @pytest.mark.parametrize("name", ["sys.getsizeof", "__sizeof__", "l.append"])
+    def test_size_and_attribute_lookup_do_not_scale_with_the_list(self, name: str) -> None:
+        operations: dict[str, Callable[[list[int]], Any]] = {
+            "sys.getsizeof": sys.getsizeof,
+            "__sizeof__": lambda data: data.__sizeof__(),
+            "l.append": lambda data: data.append,
+        }
+        op = operations[name]
+        small = list(range(SMALL))
+        large = list(range(LARGE))
+
+        small_ns = best_ns(lambda: op(small), inner=10_000)
+        large_ns = best_ns(lambda: op(large), inner=10_000)
+
+        assert large_ns < small_ns * 5, f"{name}: {small_ns:.0f}ns vs {large_ns:.0f}ns on 1,000x"
+
+    def test_getattribute_finds_the_bound_method(self) -> None:
+        data = [1]
+
+        append = list.__getattribute__(data, "append")
+        assert append == data.append
+        append(2)
+        assert data == [1, 2]
+        with pytest.raises(AttributeError):
+            list.__getattribute__(data, "missing")
+
+    def test_subscripting_the_class_gives_a_generic_alias(self) -> None:
+        alias = list[int]
+
+        assert isinstance(alias, types.GenericAlias)
+        assert alias.__origin__ is list and alias.__args__ == (int,)
+        assert list.__class_getitem__(int) == alias
+
+
+@pytest.mark.parametrize("dunder", sorted(audit.audited_dunders(list)))
+def test_the_list_page_covers_each_dunder_only_through_its_own_mention(dunder: str) -> None:
+    assert "builtins.list" in audit.DUNDER_MODULES
+    name = f"builtins.list.{dunder}"
+    text = PAGE.read_text(encoding="utf-8")
+    removed = text.replace(f"`list.{dunder}(", "`removed(")
+
+    assert removed != text, f"list.{dunder}() is not on the list page"
+    assert audit.documents_name(text, "builtins", name, dedicated=True)
+    assert not audit.documents_name(removed, "builtins", name, dedicated=True)
 
 
 def _blocks() -> list[tuple[int, str]]:

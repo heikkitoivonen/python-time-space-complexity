@@ -1,5 +1,5 @@
 ---
-source_sha: e5d540424cf900e9f6a380860ebd4036e31f6ee63640234552e2d102a7e0b262
+source_sha: 680014ead4465d617d5b793ec63e73930657dfc9e67092960ddb1c7e7851b912
 translated: machine
 ---
 
@@ -23,10 +23,10 @@ jakautuu sitä edeltäneille kutsuille.
 
 | Operaatio | Aika | Tila | Huomiot |
 |-----------|------|-------|-------|
-| `len(l)` | O(1) | O(1) | Pituus on tallennettu listaan, sitä ei lasketa |
-| `l[k]` | O(1) | O(1) | Suora indeksointi |
-| `l[k] = x` | O(1) | O(1) | Korvaa yhden paikan |
-| `del l[k]` | O(n-k) | O(1) | Siirtää k:n jälkeisiä alkioita yhden paikan vasemmalle |
+| `len(l)`, `list.__len__()` | O(1) | O(1) | Pituus on tallennettu listaan, sitä ei lasketa |
+| `l[k]`, `list.__getitem__(k)` | O(1) | O(1) | Suora indeksointi |
+| `l[k] = x`, `list.__setitem__(k, x)` | O(1) | O(1) | Korvaa yhden paikan |
+| `del l[k]`, `list.__delitem__(k)` | O(n-k) | O(1) | Siirtää k:n jälkeisiä alkioita yhden paikan vasemmalle |
 | `l.append(x)` | O(1) tasoitettu | O(1) tasoitettu | |
 | `l.insert(0, x)` | O(n) | O(1) tasoitettu | Jokainen alkio siirtyy yhden paikan oikealle |
 | `l.insert(k, x)` | O(n-k) tasoitettu | O(1) tasoitettu | Siirtää alkioita indeksistä k alkaen yhden paikan oikealle |
@@ -41,21 +41,30 @@ jakautuu sitä edeltäneille kutsuille.
 | `l.reverse()` | O(n) | O(1) | Paikallaan |
 | `l.copy()` | O(n) | O(n) | Pinnallinen kopio |
 | `l.extend(t)` | O(len(t)) tasoitettu | O(len(t)) | Lisäksi t:n iteroinnin kustannus |
-| `l += t` | O(len(t)) tasoitettu | O(len(t)) | Sama kuin `l.extend(t)`; lista pysyy samana oliona |
-| `l[i:j]` (viipalointi) | O(j-i) | O(j-i) | Askeleen kanssa O(m) |
-| `l[i:j] = t` | O(j-i), jos len(t) == j-i, muuten O(n-i+len(t)) tasoitettu | O(j-i+len(t)) | Yhtä pitkät korvataan paikallaan; muuten kaikki j:n jälkeen siirtyy |
+| `l += t`, `list.__iadd__(t)` | O(len(t)) tasoitettu | O(len(t)) | Sama kuin `l.extend(t)`; lista pysyy samana oliona |
+| `l[i:j]` (viipalointi), `list.__getitem__(slice)` | O(j-i) | O(j-i) | Askeleen kanssa O(m) |
+| `l[i:j] = t`, `list.__setitem__(slice, t)` | O(j-i), jos len(t) == j-i, muuten O(n-i+len(t)) tasoitettu | O(j-i+len(t)) | Yhtä pitkät korvataan paikallaan; muuten kaikki j:n jälkeen siirtyy |
 | `l[i:j:s] = t` (s ≠ 1) | O(m) | O(m) | t:ssä on oltava täsmälleen m alkiota, joten mitään ei siirretä |
-| `del l[i:j]` | O(n-i) | O(j-i) | Kaikki j:n jälkeen siirtyy vasemmalle |
+| `del l[i:j]`, `list.__delitem__(slice)` | O(n-i) | O(j-i) | Kaikki j:n jälkeen siirtyy vasemmalle |
 | `del l[i:j:s]` | O(n-i) | O(m) | Kaikki i:n jälkeen tiivistyy |
-| `l1 + l2` (yhdistäminen) | O(len(l1)+len(l2)) | O(len(l1)+len(l2)) | Uusi lista |
-| `l * k` (toisto) | O(nk) | O(nk) | Uusi lista, jossa n·k viittausta; k ≤ 0 antaa tyhjän listan |
-| `l *= k` | O(nk) | O(nk) | Paikallaan; k ≤ 0 tyhjentää listan ajassa O(n) |
-| `l1 == l2` | O(n) | O(1) | O(1), kun pituudet eroavat; muuten pysähtyy ensimmäiseen erisuureen pariin |
-| `l1 < l2`, `<=`, `>`, `>=` | O(min(len(l1), len(l2))) | O(1) | Pysähtyy ensimmäiseen erisuureen pariin |
+| `l1 + l2` (yhdistäminen), `list.__add__(l2)` | O(len(l1)+len(l2)) | O(len(l1)+len(l2)) | Uusi lista |
+| `l * k`, `k * l` (toisto), `list.__mul__(k)`, `list.__rmul__(k)` | O(nk) | O(nk) | Uusi lista, jossa n·k viittausta; k ≤ 0 antaa tyhjän listan |
+| `l *= k`, `list.__imul__(k)` | O(nk) | O(nk) | Paikallaan; k ≤ 0 tyhjentää listan ajassa O(n) |
+| `l1 == l2`, `l1 != l2`, `list.__eq__(l2)`, `list.__ne__(l2)` | O(n) | O(1) | O(1), kun pituudet eroavat; muuten pysähtyy ensimmäiseen erisuureen pariin |
+| `l1 < l2`, `<=`, `>`, `>=`, `list.__lt__(l2)`, `list.__le__(l2)`, `list.__gt__(l2)`, `list.__ge__(l2)` | O(min(len(l1), len(l2))) | O(1) | Pysähtyy ensimmäiseen erisuureen pariin. Kaikki kuusi vertailun erikoismetodia palauttavat `NotImplemented` ajassa O(1), kun toinen operandi ei ole lista |
 | `for x in l` (iterointi) | O(n) | O(1) | O(1) askelta kohden |
-| `reversed(l)` | O(1) | O(1) | Laiska iteraattori; sen läpikäynti on O(n) |
-| `x in l` (jäsenyys) | O(n) | O(1) | Lineaarinen haku |
+| `iter(l)`, `reversed(l)`, `list.__iter__()`, `list.__reversed__()` | O(1) | O(1) | Laiska iteraattori; sen läpikäynti on O(n) |
+| `x in l` (jäsenyys), `list.__contains__(x)` | O(n) | O(1) | Lineaarinen haku |
 | `min(l)`, `max(l)` | O(n) | O(1) | n-1 vertailua |
+
+### Olioprotokolla
+
+| Operaatio | Aika | Tila | Huomiot |
+|-----------|------|-------|-------|
+| `l.name`, `list.__getattribute__(name)` | O(1) | O(1) | |
+| `repr(l)`, `str(l)`, `list.__repr__()` | O(w) | O(w) | w = tuloksen pituus; lisäksi jokaisen alkion `repr()` |
+| `sys.getsizeof(l)`, `list.__sizeof__()` | O(1) | O(1) | Laskee varatut paikat, myös kasvua varten varatun tilan, ei alkioita |
+| `list[int]`, `list.__class_getitem__(item)` | O(1) | O(1) | `types.GenericAlias` tyyppiannotaatioita varten |
 
 ## Kasvattaminen lopusta
 

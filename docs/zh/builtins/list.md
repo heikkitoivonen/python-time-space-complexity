@@ -1,5 +1,5 @@
 ---
-source_sha: e5d540424cf900e9f6a380860ebd4036e31f6ee63640234552e2d102a7e0b262
+source_sha: 680014ead4465d617d5b793ec63e73930657dfc9e67092960ddb1c7e7851b912
 translated: machine
 ---
 
@@ -15,10 +15,10 @@ translated: machine
 
 | 操作 | 时间 | 空间 | 备注 |
 |-----------|------|-------|-------|
-| `len(l)` | O(1) | O(1) | 长度保存在列表中，无需计数 |
-| `l[k]` | O(1) | O(1) | 直接索引 |
-| `l[k] = x` | O(1) | O(1) | 替换一个槽位 |
-| `del l[k]` | O(n-k) | O(1) | 将 k 之后的元素左移一位 |
+| `len(l)`, `list.__len__()` | O(1) | O(1) | 长度保存在列表中，无需计数 |
+| `l[k]`, `list.__getitem__(k)` | O(1) | O(1) | 直接索引 |
+| `l[k] = x`, `list.__setitem__(k, x)` | O(1) | O(1) | 替换一个槽位 |
+| `del l[k]`, `list.__delitem__(k)` | O(n-k) | O(1) | 将 k 之后的元素左移一位 |
 | `l.append(x)` | 均摊 O(1) | 均摊 O(1) | |
 | `l.insert(0, x)` | O(n) | 均摊 O(1) | 每个元素都右移一位 |
 | `l.insert(k, x)` | 均摊 O(n-k) | 均摊 O(1) | 将从 k 开始的元素右移一位 |
@@ -33,21 +33,30 @@ translated: machine
 | `l.reverse()` | O(n) | O(1) | 原地进行 |
 | `l.copy()` | O(n) | O(n) | 浅拷贝 |
 | `l.extend(t)` | 均摊 O(len(t)) | O(len(t)) | 另加迭代 t 的开销 |
-| `l += t` | 均摊 O(len(t)) | O(len(t)) | 与 `l.extend(t)` 相同；列表仍是同一个对象 |
-| `l[i:j]`（切片） | O(j-i) | O(j-i) | 带步长时为 O(m) |
-| `l[i:j] = t` | 若 len(t) == j-i 为 O(j-i)，否则均摊 O(n-i+len(t)) | O(j-i+len(t)) | 长度相等时原地覆盖；否则 j 之后的所有元素都要移动 |
+| `l += t`, `list.__iadd__(t)` | 均摊 O(len(t)) | O(len(t)) | 与 `l.extend(t)` 相同；列表仍是同一个对象 |
+| `l[i:j]`（切片）, `list.__getitem__(slice)` | O(j-i) | O(j-i) | 带步长时为 O(m) |
+| `l[i:j] = t`, `list.__setitem__(slice, t)` | 若 len(t) == j-i 为 O(j-i)，否则均摊 O(n-i+len(t)) | O(j-i+len(t)) | 长度相等时原地覆盖；否则 j 之后的所有元素都要移动 |
 | `l[i:j:s] = t`（s ≠ 1） | O(m) | O(m) | t 必须恰好有 m 个元素，因此不移动任何元素 |
-| `del l[i:j]` | O(n-i) | O(j-i) | j 之后的所有元素左移 |
+| `del l[i:j]`, `list.__delitem__(slice)` | O(n-i) | O(j-i) | j 之后的所有元素左移 |
 | `del l[i:j:s]` | O(n-i) | O(m) | i 之后的所有元素向前收拢 |
-| `l1 + l2`（拼接） | O(len(l1)+len(l2)) | O(len(l1)+len(l2)) | 新列表 |
-| `l * k`（重复） | O(nk) | O(nk) | 含 n·k 个引用的新列表；k ≤ 0 时得到空列表 |
-| `l *= k` | O(nk) | O(nk) | 原地进行；k ≤ 0 时以 O(n) 清空列表 |
-| `l1 == l2` | O(n) | O(1) | 长度不同时为 O(1)；否则在第一对不相等的元素处停止 |
-| `l1 < l2`, `<=`, `>`, `>=` | O(min(len(l1), len(l2))) | O(1) | 在第一对不相等的元素处停止 |
+| `l1 + l2`（拼接）, `list.__add__(l2)` | O(len(l1)+len(l2)) | O(len(l1)+len(l2)) | 新列表 |
+| `l * k`, `k * l`（重复）, `list.__mul__(k)`, `list.__rmul__(k)` | O(nk) | O(nk) | 含 n·k 个引用的新列表；k ≤ 0 时得到空列表 |
+| `l *= k`, `list.__imul__(k)` | O(nk) | O(nk) | 原地进行；k ≤ 0 时以 O(n) 清空列表 |
+| `l1 == l2`, `l1 != l2`, `list.__eq__(l2)`, `list.__ne__(l2)` | O(n) | O(1) | 长度不同时为 O(1)；否则在第一对不相等的元素处停止 |
+| `l1 < l2`, `<=`, `>`, `>=`, `list.__lt__(l2)`, `list.__le__(l2)`, `list.__gt__(l2)`, `list.__ge__(l2)` | O(min(len(l1), len(l2))) | O(1) | 在第一对不相等的元素处停止。另一个操作数不是列表时，全部六个比较特殊方法都以 O(1) 返回 `NotImplemented` |
 | `for x in l`（迭代） | O(n) | O(1) | 每步 O(1) |
-| `reversed(l)` | O(1) | O(1) | 惰性迭代器；遍历它为 O(n) |
-| `x in l`（成员检测） | O(n) | O(1) | 线性查找 |
+| `iter(l)`, `reversed(l)`, `list.__iter__()`, `list.__reversed__()` | O(1) | O(1) | 惰性迭代器；遍历它为 O(n) |
+| `x in l`（成员检测）, `list.__contains__(x)` | O(n) | O(1) | 线性查找 |
 | `min(l)`, `max(l)` | O(n) | O(1) | n-1 次比较 |
+
+### 对象协议
+
+| 操作 | 时间 | 空间 | 备注 |
+|-----------|------|-------|-------|
+| `l.name`, `list.__getattribute__(name)` | O(1) | O(1) | |
+| `repr(l)`, `str(l)`, `list.__repr__()` | O(w) | O(w) | w = 结果的长度；另加每个元素的 `repr()` |
+| `sys.getsizeof(l)`, `list.__sizeof__()` | O(1) | O(1) | 计算已分配的槽位，包括为增长预留的空间，不计元素 |
+| `list[int]`, `list.__class_getitem__(item)` | O(1) | O(1) | 用于类型注解的 `types.GenericAlias` |
 
 ## 在末尾增长
 

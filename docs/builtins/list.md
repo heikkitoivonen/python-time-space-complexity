@@ -17,10 +17,10 @@ individual call may occasionally pay an O(n) resize, spread over the calls that 
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `len(l)` | O(1) | O(1) | The length is stored in the list, not counted |
-| `l[k]` | O(1) | O(1) | Direct indexing |
-| `l[k] = x` | O(1) | O(1) | Replaces one slot |
-| `del l[k]` | O(n-k) | O(1) | Shifts the elements after k one slot left |
+| `len(l)`, `list.__len__()` | O(1) | O(1) | The length is stored in the list, not counted |
+| `l[k]`, `list.__getitem__(k)` | O(1) | O(1) | Direct indexing |
+| `l[k] = x`, `list.__setitem__(k, x)` | O(1) | O(1) | Replaces one slot |
+| `del l[k]`, `list.__delitem__(k)` | O(n-k) | O(1) | Shifts the elements after k one slot left |
 | `l.append(x)` | O(1) amortized | O(1) amortized | |
 | `l.insert(0, x)` | O(n) | O(1) amortized | Every element moves one slot right |
 | `l.insert(k, x)` | O(n-k) amortized | O(1) amortized | Shifts the elements from k onwards one slot right |
@@ -35,21 +35,30 @@ individual call may occasionally pay an O(n) resize, spread over the calls that 
 | `l.reverse()` | O(n) | O(1) | In place |
 | `l.copy()` | O(n) | O(n) | Shallow copy |
 | `l.extend(t)` | O(len(t)) amortized | O(len(t)) | Plus the cost of iterating t |
-| `l += t` | O(len(t)) amortized | O(len(t)) | Same as `l.extend(t)`; the list stays the same object |
-| `l[i:j]` (slicing) | O(j-i) | O(j-i) | With a step, O(m) |
-| `l[i:j] = t` | O(j-i) if len(t) == j-i, otherwise O(n-i+len(t)) amortized | O(j-i+len(t)) | Equal lengths overwrite in place; otherwise everything after j moves |
+| `l += t`, `list.__iadd__(t)` | O(len(t)) amortized | O(len(t)) | Same as `l.extend(t)`; the list stays the same object |
+| `l[i:j]` (slicing), `list.__getitem__(slice)` | O(j-i) | O(j-i) | With a step, O(m) |
+| `l[i:j] = t`, `list.__setitem__(slice, t)` | O(j-i) if len(t) == j-i, otherwise O(n-i+len(t)) amortized | O(j-i+len(t)) | Equal lengths overwrite in place; otherwise everything after j moves |
 | `l[i:j:s] = t` (s ≠ 1) | O(m) | O(m) | t must have exactly m elements, so nothing moves |
-| `del l[i:j]` | O(n-i) | O(j-i) | Everything after j moves left |
+| `del l[i:j]`, `list.__delitem__(slice)` | O(n-i) | O(j-i) | Everything after j moves left |
 | `del l[i:j:s]` | O(n-i) | O(m) | Everything after i closes up |
-| `l1 + l2` (concatenation) | O(len(l1)+len(l2)) | O(len(l1)+len(l2)) | A new list |
-| `l * k` (repetition) | O(nk) | O(nk) | A new list of n·k references; k ≤ 0 gives an empty list |
-| `l *= k` | O(nk) | O(nk) | In place; k ≤ 0 clears the list in O(n) |
-| `l1 == l2` | O(n) | O(1) | O(1) when the lengths differ; otherwise stops at the first unequal pair |
-| `l1 < l2`, `<=`, `>`, `>=` | O(min(len(l1), len(l2))) | O(1) | Stops at the first unequal pair |
+| `l1 + l2` (concatenation), `list.__add__(l2)` | O(len(l1)+len(l2)) | O(len(l1)+len(l2)) | A new list |
+| `l * k`, `k * l` (repetition), `list.__mul__(k)`, `list.__rmul__(k)` | O(nk) | O(nk) | A new list of n·k references; k ≤ 0 gives an empty list |
+| `l *= k`, `list.__imul__(k)` | O(nk) | O(nk) | In place; k ≤ 0 clears the list in O(n) |
+| `l1 == l2`, `l1 != l2`, `list.__eq__(l2)`, `list.__ne__(l2)` | O(n) | O(1) | O(1) when the lengths differ; otherwise stops at the first unequal pair |
+| `l1 < l2`, `<=`, `>`, `>=`, `list.__lt__(l2)`, `list.__le__(l2)`, `list.__gt__(l2)`, `list.__ge__(l2)` | O(min(len(l1), len(l2))) | O(1) | Stops at the first unequal pair. All six comparison dunders return `NotImplemented` in O(1) for an operand that is not a list |
 | `for x in l` (iteration) | O(n) | O(1) | O(1) per step |
-| `reversed(l)` | O(1) | O(1) | A lazy iterator; walking it is O(n) |
-| `x in l` (membership) | O(n) | O(1) | Linear search |
+| `iter(l)`, `reversed(l)`, `list.__iter__()`, `list.__reversed__()` | O(1) | O(1) | A lazy iterator; walking it is O(n) |
+| `x in l` (membership), `list.__contains__(x)` | O(n) | O(1) | Linear search |
 | `min(l)`, `max(l)` | O(n) | O(1) | n-1 comparisons |
+
+### Object protocol
+
+| Operation | Time | Space | Notes |
+|-----------|------|-------|-------|
+| `l.name`, `list.__getattribute__(name)` | O(1) | O(1) | |
+| `repr(l)`, `str(l)`, `list.__repr__()` | O(w) | O(w) | w = length of the result; plus the `repr()` of every element |
+| `sys.getsizeof(l)`, `list.__sizeof__()` | O(1) | O(1) | Counts the allocated slots, including room reserved for growth, not the elements |
+| `list[int]`, `list.__class_getitem__(item)` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
 
 ## Growing at the End
 
