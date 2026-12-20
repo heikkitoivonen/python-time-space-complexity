@@ -2,21 +2,23 @@
 
 The `int` type represents arbitrary precision integers. Python 3 has a single integer type that can represent numbers of any size.
 
-CPython stores an int as a sequence of 30-bit digits, so costs below are given in the operands' bit lengths: n is the bit length of `x` and m the bit length of `y`. A value whose magnitude is below 2^30 is a single digit, and every operation on two such values is O(1). Space bounds cover the result and temporaries, not the operands. An operation that "returns `x` itself" does so for an exact int; an instance of a subclass that inherits the operation gets a copy, O(n).
+CPython stores an int as a sequence of 30-bit digits, so costs below are given in the operands' bit lengths: n is the bit length of `x` and m the bit length of `y`. A value whose magnitude is below 2^30 is a single digit, and every operation on two such values is O(1). Space bounds cover the result and temporaries, not the operands. An operation that "returns `x` itself" does so for an exact int; an instance of a subclass that inherits the operation gets a copy, O(n). A format spec and an attribute name are taken to be a few characters.
+
+Each binary arithmetic and bitwise dunder has a reflected form, priced by the same row with the operands' roles swapped: `x.__radd__(y)` computes `y + x`, and `x.__rfloordiv__(y)` divides by x. The binary dunders accept an int, `bool` included, as `y`, and return `NotImplemented` for anything else, which leaves the operation to the other operand's type: `2 + 1.5` is computed by `float.__radd__`, and `2 + Fraction(1, 2)` by `Fraction`.
 
 ## Arithmetic Operations
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `x + y` | O(max(n, m)) | O(max(n, m)) | One pass with carry |
-| `x - y` | O(max(n, m)) | O(max(n, m)) | Same as addition |
-| `x * y` | O(n * m) | O(n + m) | Schoolbook. Karatsuba once both operands exceed 70 digits (2,100 bits), or 140 for `x * x`: O(n^1.58) for equal widths, and O(n * m^0.58) for n > m, where the wider operand is multiplied in m-bit slices |
-| `x // y`, `x % y`, `divmod(x, y)` | O(q * m) | O(n + m) | Schoolbook, q = max(n - m, 0) + 1 quotient bits: O(n) for a one-digit divisor, O(m) for equal widths, O(1) when 0 <= x < y and x has fewer digits or a smaller top digit, O(m) when the top digits match (a negative x below y still allocates an m-bit remainder). 3.12+: O(n^1.58) divide-and-conquer once the divisor exceeds 300 digits and the quotient 150 |
-| `x / y` | O(n + m) | O(n) | True division rounds to a float, so only the leading 55 bits of the quotient are computed; O(1) when both operands fit in a float exactly |
-| `x ** y` | O(r²) | Θ(r) | For abs(x) >= 2 and y > 0, with r = result bits, about n * y. Bases 0, 1 and -1 cost O(m), a negative y converts both operands to floats and returns a float, O(1) for most ints and O(n + m) at worst; see [pow()](pow.md) for the three-argument form |
-| `abs(x)` | O(n) | O(n) | Copies a negative operand with the sign flipped; returns `x` itself when it is non-negative |
-| `-x` | O(n) | O(n) | Copies the digits with the sign flipped; O(1) for a one-digit value |
-| `+x` | O(1) | O(1) | Returns `x` itself |
+| `x + y`, `int.__add__(y)`, `int.__radd__(y)` | O(max(n, m)) | O(max(n, m)) | One pass with carry |
+| `x - y`, `int.__sub__(y)`, `int.__rsub__(y)` | O(max(n, m)) | O(max(n, m)) | Same as addition |
+| `x * y`, `int.__mul__(y)`, `int.__rmul__(y)` | O(n * m) | O(n + m) | Schoolbook. Karatsuba once both operands exceed 70 digits (2,100 bits), or 140 for `x * x`: O(n^1.58) for equal widths, and O(n * m^0.58) for n > m, where the wider operand is multiplied in m-bit slices |
+| `x // y`, `x % y`, `divmod(x, y)`, `int.__floordiv__(y)`, `int.__mod__(y)`, `int.__divmod__(y)`, `int.__rfloordiv__(y)`, `int.__rmod__(y)`, `int.__rdivmod__(y)` | O(q * m) | O(n + m) | Schoolbook, q = max(n - m, 0) + 1 quotient bits: O(n) for a one-digit divisor, O(m) for equal widths, O(1) when 0 <= x < y and x has fewer digits or a smaller top digit, O(m) when the top digits match (a negative x below y still allocates an m-bit remainder). 3.12+: O(n^1.58) divide-and-conquer once the divisor exceeds 300 digits and the quotient 150. A zero `y` raises `ZeroDivisionError` |
+| `x / y`, `int.__truediv__(y)`, `int.__rtruediv__(y)` | O(n + m) | O(n) | True division rounds to a float, so only the leading 55 bits of the quotient are computed; O(1) when both operands fit in a float exactly. A zero `y` raises `ZeroDivisionError`, and a quotient that rounds beyond the float range `OverflowError` |
+| `x ** y`, `int.__pow__(y)`, `int.__rpow__(y)` | O(r²) | Θ(r) | For abs(x) >= 2 and y > 0, with r = result bits, about n * y. Bases 0, 1 and -1 cost O(m), a negative y converts both operands to floats and returns a float, O(1) for most ints and O(n + m) at worst; see [pow()](pow.md) for the three-argument form, `pow(x, y, mod)` or `x.__pow__(y, mod)` |
+| `abs(x)`, `int.__abs__()` | O(n) | O(n) | Copies a negative operand with the sign flipped; returns `x` itself when it is non-negative |
+| `-x`, `int.__neg__()` | O(n) | O(n) | Copies the digits with the sign flipped; O(1) for a one-digit value |
+| `+x`, `int.__pos__()` | O(1) | O(1) | Returns `x` itself |
 
 ## Bit Operations
 
@@ -24,29 +26,35 @@ s is the shift count.
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `x & y` | O(min(n, m)) | O(min(n, m)) | For non-negative operands; a negative operand is complemented first, O(max(n, m)) |
-| `x \| y` | O(max(n, m)) | O(max(n, m)) | |
-| `x ^ y` | O(max(n, m)) | O(max(n, m)) | |
-| `~x` | O(n) | O(n) | Computes `-(x + 1)` |
-| `x << s` | O(n + s) | O(n + s) | The result is n + s bits wide |
-| `x >> s` | O(n - s) | O(n - s) | For a non-negative x the result is n - s bits wide, O(1) once s >= n; a negative x costs O(n) |
+| `x & y`, `int.__and__(y)`, `int.__rand__(y)` | O(min(n, m)) | O(min(n, m)) | For non-negative operands; a negative operand is complemented first, O(max(n, m)) |
+| `x \| y`, `int.__or__(y)`, `int.__ror__(y)` | O(max(n, m)) | O(max(n, m)) | |
+| `x ^ y`, `int.__xor__(y)`, `int.__rxor__(y)` | O(max(n, m)) | O(max(n, m)) | |
+| `~x`, `int.__invert__()` | O(n) | O(n) | Computes `-(x + 1)` |
+| `x << s`, `int.__lshift__(s)`, `int.__rlshift__(y)` | O(n + s) | O(n + s) | The result is n + s bits wide. A negative s raises `ValueError` |
+| `x >> s`, `int.__rshift__(s)`, `int.__rrshift__(y)` | O(n - s) | O(n - s) | For a non-negative x the result is n - s bits wide, O(1) once s >= n; a negative x costs O(n). A negative s raises `ValueError` |
 | `bin(x)`, `hex(x)`, `oct(x)` | O(n) | O(n) | A power-of-two base maps bits straight to characters; `format(x, 'x')` and `f"{x:b}"` take the same path |
 
 ## Comparison Operations
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `x == y`, `x != y` | O(n) | O(1) | O(1) when the bit lengths differ; otherwise digit by digit from the top |
-| `x < y`, `x <= y`, `x > y`, `x >= y` | O(n) | O(1) | The digit count decides first, then the digits |
+| `x == y`, `x != y`, `int.__eq__(y)`, `int.__ne__(y)` | O(n) | O(1) | O(1) when the bit lengths differ; otherwise digit by digit from the top |
+| `x < y`, `x <= y`, `x > y`, `x >= y`, `int.__lt__(y)`, `int.__le__(y)`, `int.__gt__(y)`, `int.__ge__(y)` | O(n) | O(1) | The digit count decides first, then the digits |
 
 ## Special Methods
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `hash(x)` | O(n) | O(1) | O(1) for a one-digit value |
-| `str(x)`, `repr(x)`, `f"{x}"` | O(n²) | O(n) | Each 30-bit digit is folded into a growing base-10⁹ array. 3.12+: O(n^1.58) divide-and-conquer above 1,000 digits (30,000 bits). Raises `ValueError` beyond `sys.get_int_max_str_digits()`, 4,300 decimal digits by default |
-| `int(x)` | O(1) | O(1) | Returns `x` itself |
-| `bool(x)` | O(1) | O(1) | |
+| `hash(x)`, `int.__hash__()` | O(n) | O(1) | O(1) for a one-digit value |
+| `str(x)`, `repr(x)`, `f"{x}"`, `int.__repr__()` | O(n²) | O(n) | Each 30-bit digit is folded into a growing base-10⁹ array. 3.12+: O(n^1.58) divide-and-conquer above 1,000 digits (30,000 bits). Raises `ValueError` beyond `sys.get_int_max_str_digits()`, 4,300 decimal digits by default |
+| `format(x, spec)`, `f"{x:{spec}}"`, `int.__format__(spec)` | O(n² + w) for a decimal type; O(n + w) otherwise | O(w + p) | w = characters in the result, padding included, and p = the precision in `spec`; `g` and `G` can allocate for p digits even when they print fewer. `d`, `n` and no type convert as `str(x)` does, at its cost and under its digit cap; `b`, `o`, `x` and `X` are linear and uncapped. `e`, `E`, `f`, `F`, `g`, `G` and `%` convert x to a float first, as `float(x)` does |
+| `int(x)`, `operator.index(x)`, `math.trunc(x)`, `math.floor(x)`, `math.ceil(x)`, `round(x)`, `int.__int__()`, `int.__index__()`, `int.__trunc__()`, `int.__floor__()`, `int.__ceil__()`, `int.__round__()` | O(1) | O(1) | Return `x` itself |
+| `round(x, ndigits)`, `int.__round__(ndigits)` | O(1) for `ndigits >= 0`; O(b² + q * b) for a negative one | O(1); O(n + b) | Returns `x` itself for `ndigits >= 0` or `None`; the dunder called directly takes `None` from 3.14 and raises `TypeError` before. A negative one rounds to the nearest multiple of `10 ** -ndigits`, ties to even, and builds that power first: b is its bit length, about 3.32 * -ndigits, and q = max(n - b, 0) + 1. A large `-ndigits` costs O(b²) even for a small x |
+| `float(x)`, `int.__float__()` | O(1); O(n) at worst | O(1) | Rounds to the nearest float, ties to even, and raises `OverflowError` when the rounded value is beyond the float range. Reads the top bits and scans the lower ones until one is nonzero, so an int such as `2**k` is read in full, even when it is then rejected |
+| `bool(x)`, `int.__bool__()` | O(1) | O(1) | |
+| `sys.getsizeof(x)`, `int.__sizeof__()` | O(1) | O(1) | The reported size grows linearly with n |
+| `int.__getnewargs__()` | O(n) | O(n) | `(x,)` with x copied unless it is a cached small int, so O(n) even for an exact int. The default pickling of an int subclass calls it at protocol 2 or later |
+| `x.name`, `int.__getattribute__(name)` | O(1) | O(1) | |
 
 ## Instance Methods
 
@@ -155,6 +163,32 @@ try:
     assert len(str(x)) == 5001
 finally:
     sys.set_int_max_str_digits(limit)
+```
+
+### Rounding and Conversion
+
+```python
+import math
+
+x = 10**30 + 7
+
+# O(1) - an exact int is its own int(), floor, ceil and round
+assert int(x) is x and math.floor(x) is x and math.ceil(x) is x
+assert round(x) is x and round(x, 2) is x
+
+# A negative ndigits builds 10 ** -ndigits, then divides by it; ties go to even
+assert round(1_500, -3) == 2_000
+assert round(2_500, -3) == 2_000
+assert round(x, -30) == 10**30
+
+# float() and the float format types round to the nearest float
+assert float(2**53 + 1) == 2**53
+assert format(2**53 + 1, ".0f") == "9007199254740992"
+assert format(2**53 + 1, "d") == "9007199254740993"
+
+# int's methods return NotImplemented for a float, so float's reflected one runs
+assert (2).__add__(1.5) is NotImplemented
+assert 2 + 1.5 == float.__radd__(1.5, 2) == 3.5
 ```
 
 ## Performance Characteristics

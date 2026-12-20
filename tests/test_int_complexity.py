@@ -69,6 +69,58 @@ Measured on one aarch64 machine under CPython 3.14.7:
   1,000 then 4,000: x15.7; base 10 for 20,000 then 80,000: x9.0 on 3.14.7
   and x16.7 on 3.11.17.
 
+The dunder rows, measured under CPython 3.15.2 on the same machine and run
+on 3.11.18:
+
+* every binary dunder of +, -, *, /, //, %, divmod, **, &, |, ^, << and >>
+  equals its operator for an int and a bool `y`, the reflected one with `y`
+  on the left, and `int.__rrshift__(3, 40)` is 5; both return
+  NotImplemented for a float, complex, Fraction, Decimal and str, and the
+  six comparison dunders agree with their operators and return
+  NotImplemented for the same types. `2 + 1.5` equals
+  `float.__radd__(1.5, 2)` and `2 + Fraction(1, 2)` is a Fraction. A zero
+  divisor (0 and False) raises ZeroDivisionError through the operators and
+  both dunders, with the reflected dunder's receiver as the divisor, and a
+  negative shift raises ValueError. `(10**400) / 1` and
+  `(2**1024 - 2**970) / 1` raise OverflowError, and one less than the
+  latter rounds to `sys.float_info.max`. `int.__pow__` with a modulus equals
+  three-argument pow();
+* the integer conversions - int(), operator.index, math.trunc/floor/ceil,
+  round() and their dunders - return a small, a 101-bit and a negative
+  101-bit int itself, and every one of them returns a plain-int copy of a
+  subclass instance, as `+x` does; round() with an ndigits of None, 0, 2
+  and 10**6 and `__round__` with 0, 2 and 10**6 return x itself;
+  `__round__(None)` does from 3.14 and raises TypeError on 3.11. A negative
+  ndigits rounds ties to even, and `round(2_000, -16_000)` costs x123-x129
+  over `round(2_000, -1_000)`, against a floor of x40 between linear's x16
+  and Karatsuba squaring's x80;
+* `float(x)` and `int.__float__` round 2**53 + 1 down and 2**53 + 3 up, ties
+  to even, raise OverflowError for 2**1024 - 2**970 and return
+  `sys.float_info.max` for one less. Rejecting 2**k beyond the float range
+  costs x77-x81 from k = 100,000 to 10,000,000, asserted between x20 and
+  x1,000; rejecting random bits from 1M to 64M bits costs x1.0-x1.5,
+  asserted under x5;
+* `format()` with "", "d" and "n" equals `str(x)` in the C locale, and
+  those, ",", "_" and ">10d" raise ValueError past the default cap; "b",
+  "o", "x", "X", "_x" and "#x" are uncapped; "d" and "n" are timed with
+  `str` above, x171-x247, and "x" and "_b" with `bin` above, x4.0-x4.4;
+  every float type gives what formatting `float(x)` gives for 2**53 + 1 and
+  raises OverflowError for 10**400. ".1000000g" and ".1000000G" format 1 as
+  "1" with traced peaks above 500,000 bytes, against under 10,000 for ".10g"
+  and ".10G". Padding is checked by output length only, not timed;
+* `int.__sizeof__` equals `sys.getsizeof`, grows x4.0 for 4x the bits, and
+  both are timed constant with the other O(1) calls above. Allocation of
+  `__getnewargs__()` grows x4.00 for 4x the bits, and the tuple's sole
+  element is not x for a 1M-bit x and is x itself for a cached small int; pickling a
+  counting int subclass calls it once at every protocol from 2 up and not at
+  0 or 1.
+
+`int.__getattribute__` is in `vars(int)`, and so audited, on 3.11 only,
+which is asserted; its row is checked by looking up `real` and
+`denominator`. The q * b division term of `round(x, ndigits)` follows from
+the `//` row and is not timed: the timing holds x at 2,000. The length of a
+format spec and of an attribute name is not priced, as the page states.
+
 The thresholds themselves - 70 digits for Karatsuba and 140 for squaring, 300 and 150 digits for
 divide-and-conquer division, 1,000 digits for `str`, 6,000 characters for
 `int(str)` - are read from Objects/longobject.c on the released 3.14 branch
@@ -81,14 +133,20 @@ a cap asserted in tests/test_complexity_caveats.py.
 Not settled by running code: the PyPy sentences, which no interpreter here can
 run.
 
-Not varied: the digit pattern. The type page's tests use random bits, so a
-value with long runs of zero digits, which some operations skip, is not
-covered; and no test runs on a 15-bit-digit build, which no supported CI
-platform uses.
+Not varied: the digit pattern. Most of the type page's growth tests use
+random bits; the equal-top-digit division test uses sparse operands, and the
+float-rejection tests time powers of two and random bits separately, so where
+the low-bit scan of `float(x)` stops between those two extremes is not
+measured. Mixed-type operations are checked by their results, not by
+recording which operand's method ran. No test runs on a 15-bit-digit build,
+which no supported CI platform uses.
 """
 
+import locale
+import math
 import operator
 import pathlib
+import pickle
 import re
 import subprocess
 import sys
@@ -97,11 +155,15 @@ import time
 import tracemalloc
 import warnings
 from collections.abc import Callable
+from decimal import Decimal
+from fractions import Fraction
 from functools import partial
 from random import Random
 from typing import Any
 
 import pytest
+
+from scripts import audit_documentation as audit
 
 PAGE_DIR = pathlib.Path(__file__).parent.parent / "docs" / "builtins"
 TYPE_PAGE = PAGE_DIR / "int.md"
@@ -452,6 +514,8 @@ class TestBitwise:
             pytest.param(bin, id="bin", marks=FRESH_PAGES_ON_WINDOWS),
             pytest.param(hex, id="hex", marks=FRESH_PAGES_ON_WINDOWS),
             pytest.param(oct, id="oct", marks=FRESH_PAGES_ON_WINDOWS),
+            pytest.param(lambda x: format(x, "x"), id="format-x", marks=FRESH_PAGES_ON_WINDOWS),
+            pytest.param(lambda x: format(x, "_b"), id="format-_b", marks=FRESH_PAGES_ON_WINDOWS),
         ],
     )
     def test_linear_in_the_bit_length(self, operation: Callable[[int], Any]) -> None:
@@ -555,6 +619,8 @@ class TestConstantTime:
             pytest.param(int, id="int"),
             pytest.param(bool, id="bool"),
             pytest.param(abs, id="abs-of-non-negative"),
+            pytest.param(sys.getsizeof, id="getsizeof"),
+            pytest.param(int.__sizeof__, id="__sizeof__"),
         ],
     )
     def test_independent_of_the_bit_length(self, operation: Callable[[int], Any]) -> None:
@@ -573,6 +639,8 @@ class TestDecimalConversion:
             pytest.param(str, id="str"),
             pytest.param(repr, id="repr"),
             pytest.param(lambda value: f"{value}", id="format"),
+            pytest.param(lambda value: format(value, "d"), id="format-d"),
+            pytest.param(lambda value: format(value, "n"), id="format-n"),
         ],
     )
     def test_quadratic_under_the_fast_path_threshold(self, convert: Callable[[int], str]) -> None:
@@ -866,6 +934,369 @@ class TestIntFunction:
                 assert int(Rounded()) == 8
 
 
+BINARY = [
+    pytest.param(operator.add, "__add__", "__radd__", id="+"),
+    pytest.param(operator.sub, "__sub__", "__rsub__", id="-"),
+    pytest.param(operator.mul, "__mul__", "__rmul__", id="*"),
+    pytest.param(operator.truediv, "__truediv__", "__rtruediv__", id="/"),
+    pytest.param(operator.floordiv, "__floordiv__", "__rfloordiv__", id="//"),
+    pytest.param(operator.mod, "__mod__", "__rmod__", id="%"),
+    pytest.param(divmod, "__divmod__", "__rdivmod__", id="divmod"),
+    pytest.param(operator.pow, "__pow__", "__rpow__", id="**"),
+    pytest.param(operator.and_, "__and__", "__rand__", id="&"),
+    pytest.param(operator.or_, "__or__", "__ror__", id="|"),
+    pytest.param(operator.xor, "__xor__", "__rxor__", id="^"),
+    pytest.param(operator.lshift, "__lshift__", "__rlshift__", id="<<"),
+    pytest.param(operator.rshift, "__rshift__", "__rrshift__", id=">>"),
+]
+DIVISIONS = [param for param in BINARY if param.id in {"/", "//", "%", "divmod"}]
+SHIFTS = [param for param in BINARY if param.id in {"<<", ">>"}]
+
+
+class TestOperatorDunders:
+    """The paragraph above the tables and the rows that name a binary dunder:
+    each forward dunder gives its operator's result for an int or bool `y`,
+    the reflected one gives it with `y` on the left, and both return
+    NotImplemented for any other type, which lets the other operand's type
+    try the operation."""
+
+    def test_the_groups_hold_the_intended_operators(self) -> None:
+        divisions = [param.values[0] for param in DIVISIONS]
+        shifts = [param.values[0] for param in SHIFTS]
+        assert divisions == [operator.truediv, operator.floordiv, operator.mod, divmod]
+        assert shifts == [operator.lshift, operator.rshift]
+
+    @pytest.mark.parametrize(("op", "forward", "reflected"), BINARY)
+    def test_both_dunders_give_the_operator_s_result(
+        self, op: Callable[[Any, Any], Any], forward: str, reflected: str
+    ) -> None:
+        x = 2_000
+        for y in (3, True, 7_000):
+            assert getattr(int, forward)(x, y) == op(x, y)
+            assert getattr(int, reflected)(x, y) == op(y, x)
+
+    def test_a_reflected_shift_uses_the_receiver_as_the_count(self) -> None:
+        assert int.__rrshift__(3, 40) == 40 >> 3 == 5
+        assert int.__rlshift__(3, 5) == 5 << 3 == 40
+
+    @pytest.mark.parametrize(("op", "forward", "reflected"), BINARY)
+    def test_any_other_operand_is_not_implemented(
+        self, op: Callable[[Any, Any], Any], forward: str, reflected: str
+    ) -> None:
+        for other in (1.5, 2j, Fraction(1, 2), Decimal(2), "2"):
+            assert getattr(int, forward)(2_000, other) is NotImplemented
+            assert getattr(int, reflected)(2_000, other) is NotImplemented
+
+    @pytest.mark.parametrize(
+        ("op", "dunder"),
+        [
+            (operator.eq, "__eq__"),
+            (operator.ne, "__ne__"),
+            (operator.lt, "__lt__"),
+            (operator.le, "__le__"),
+            (operator.gt, "__gt__"),
+            (operator.ge, "__ge__"),
+        ],
+    )
+    def test_comparison_dunders(self, op: Callable[[Any, Any], bool], dunder: str) -> None:
+        wide = random_bits(1_000)
+        for x, y in ((2_000, 3_000), (3_000, 3_000), (wide, wide + 0), (wide, 2_000), (1, True)):
+            assert getattr(int, dunder)(x, y) is op(x, y)
+        for other in (2_000.0, 2_000j, Fraction(2_000), Decimal(2_000), "2000"):
+            assert getattr(int, dunder)(2_000, other) is NotImplemented
+
+    def test_the_other_type_computes_a_mixed_operation(self) -> None:
+        assert 2 + 1.5 == float.__radd__(1.5, 2) == 3.5
+        assert type(2 + Fraction(1, 2)) is Fraction
+        assert 2 + Fraction(1, 2) == Fraction(5, 2)
+
+    @pytest.mark.parametrize(("op", "forward", "reflected"), DIVISIONS)
+    def test_a_zero_divisor_raises(
+        self, op: Callable[[Any, Any], Any], forward: str, reflected: str
+    ) -> None:
+        for zero in (0, False):
+            with pytest.raises(ZeroDivisionError):
+                op(2_000, zero)
+            with pytest.raises(ZeroDivisionError):
+                getattr(int, forward)(2_000, zero)
+            # The reflected dunder's receiver is the right operand, here the divisor.
+            with pytest.raises(ZeroDivisionError):
+                getattr(int, reflected)(zero, 2_000)
+
+    def test_a_true_quotient_beyond_the_float_range_overflows(self) -> None:
+        with pytest.raises(OverflowError, match="too large for a float"):
+            _ = (10**400) / 1
+        with pytest.raises(OverflowError, match="too large for a float"):
+            int.__truediv__(10**400, 1)
+        assert (10**400) / (10**399) == 10.0
+
+    def test_the_true_quotient_overflows_only_once_it_rounds_past_the_float_range(
+        self,
+    ) -> None:
+        threshold = 2**1024 - 2**970
+        assert (threshold - 1) / 1 == sys.float_info.max
+        with pytest.raises(OverflowError, match="too large for a float"):
+            _ = threshold / 1
+
+    @pytest.mark.parametrize(("op", "forward", "reflected"), SHIFTS)
+    def test_a_negative_shift_raises(
+        self, op: Callable[[Any, Any], Any], forward: str, reflected: str
+    ) -> None:
+        with pytest.raises(ValueError, match="negative shift count"):
+            op(2_000, -1)
+        with pytest.raises(ValueError, match="negative shift count"):
+            getattr(int, forward)(2_000, -1)
+        with pytest.raises(ValueError, match="negative shift count"):
+            getattr(int, reflected)(-1, 2_000)
+
+    def test_pow_dunder_takes_the_modulus(self) -> None:
+        pow_dunder: Callable[..., int] = int.__pow__
+        assert pow_dunder(2_000, 3_001, 9_999) == pow(2_000, 3_001, 9_999)
+        assert pow_dunder(2_000, 3, None) == 2_000**3
+
+    def test_unary_dunders(self) -> None:
+        x = random_bits(1_000)
+        assert int.__pos__(x) is x
+        assert int.__neg__(x) == -x
+        assert int.__abs__(-x) == x
+        assert int.__invert__(x) == ~x == -(x + 1)
+        assert int.__bool__(0) is False and int.__bool__(-x) is True
+
+
+class Tagged(int):
+    """An int subclass that inherits every int method."""
+
+
+class TestConversionDunders:
+    """Rows `hash(x)`, `str(x)`, `format(x, spec)`, `int(x)` and the integer
+    conversions, `round(x, ndigits)` and `float(x)`."""
+
+    def test_hash_and_repr(self, default_cap: None) -> None:
+        for x in (2_000, -2_000, random_bits(1_000), -1):
+            assert int.__hash__(x) == hash(x)
+            assert int.__repr__(x) == repr(x) == str(x)
+
+    INTEGER_CONVERSIONS: tuple[Callable[[int], int], ...] = (
+        int,
+        operator.index,
+        math.trunc,
+        math.floor,
+        math.ceil,
+        round,
+        int.__int__,
+        int.__index__,
+        int.__trunc__,
+        int.__floor__,
+        int.__ceil__,
+        int.__round__,
+    )
+
+    @pytest.mark.parametrize("value", [2_000, 1 << 100, -(1 << 100)], ids=["small", "wide", "neg"])
+    def test_integer_conversions_return_the_int_itself(self, value: int) -> None:
+        for convert in self.INTEGER_CONVERSIONS:
+            assert convert(value) is value, convert
+
+    def test_a_subclass_instance_gets_a_plain_int_copy(self) -> None:
+        tagged = Tagged(1 << 100)
+        for convert in (*self.INTEGER_CONVERSIONS, int.__pos__, operator.pos):
+            converted = convert(tagged)
+            assert type(converted) is int and converted is not tagged and converted == tagged
+
+    def test_round_with_a_non_negative_or_none_ndigits_returns_the_int_itself(self) -> None:
+        x = random_bits(1_000)
+        round_dunder: Callable[..., int] = int.__round__
+        for ndigits in (None, 0, 2, 10**6):
+            assert round(x, ndigits) is x
+        for ndigits in (0, 2, 10**6):
+            assert round_dunder(x, ndigits) is x
+
+    def test_the_round_dunder_accepts_none_from_3_14(self) -> None:
+        x = random_bits(1_000)
+        round_dunder: Callable[..., int] = int.__round__
+        if sys.version_info >= (3, 14):
+            assert round_dunder(x, None) is x
+        else:
+            with pytest.raises(TypeError, match="cannot be interpreted as an integer"):
+                round_dunder(x, None)
+
+    def test_a_negative_ndigits_rounds_to_a_power_of_ten_ties_to_even(self) -> None:
+        assert round(1_234_567, -3) == int.__round__(1_234_567, -3) == 1_235_000
+        assert round(1_500, -3) == 2_000
+        assert round(2_500, -3) == 2_000
+        assert round(-1_500, -3) == -2_000
+        assert round(3_500, -3) == 4_000
+        assert round(2_000, -16_000) == 0
+        assert type(round(True, -1)) is int
+
+    @pytest.mark.timing
+    def test_a_negative_ndigits_costs_the_power_even_for_a_small_int(self) -> None:
+        """16x `-ndigits`: linear in b predicts x16, and building
+        10 ** -ndigits by squaring x80 under Karatsuba to x256 schoolbook."""
+        small = batched(lambda: round(2_000, -1_000), 20)
+        large = batched(lambda: round(2_000, -16_000), 20)
+        small()
+        large()
+
+        growth = ratio(small, large, repeats=7)
+
+        assert growth > 40, f"x{growth:.1f} for 16x -ndigits; linear would be 16"
+
+    def test_float_rounds_ties_to_even_and_overflows(self) -> None:
+        assert int.__float__(2**53 + 1) == float(2**53 + 1) == 2.0**53
+        assert int.__float__(2**53 + 3) == float(2**53 + 3) == 2.0**53 + 4
+        assert int.__float__(2_000) == 2_000.0
+        threshold = 2**1024 - 2**970
+        for convert in (float, int.__float__):
+            assert convert(threshold - 1) == sys.float_info.max
+            for value in (threshold, 10**400):
+                with pytest.raises(OverflowError, match="too large to convert to float"):
+                    convert(value)
+
+    @staticmethod
+    def _reject(value: int) -> None:
+        try:
+            float(value)
+        except OverflowError:
+            return
+        raise AssertionError("an int beyond the float range was converted")
+
+    @pytest.mark.timing
+    def test_rejecting_a_power_of_two_reads_it_in_full(self) -> None:
+        small, large = 1 << 100_000, 1 << 10_000_000
+
+        growth = ratio(lambda: self._reject(small), lambda: self._reject(large), repeats=7)
+
+        assert 20 < growth < 1_000, f"x{growth:.1f} for 100x the bits; linear predicts 100"
+
+    @pytest.mark.timing
+    def test_rejecting_random_bits_stops_at_the_top(self) -> None:
+        small, large = random_bits(1_000_000), random_bits(64_000_000)
+
+        growth = ratio(
+            batched(lambda: self._reject(small)), batched(lambda: self._reject(large)), 10
+        )
+
+        assert growth < 5, f"x{growth:.1f} for 64x the bits; linear would be 64"
+
+
+class TestFormatDunder:
+    """Row `format(x, spec)`: decimal types convert as `str(x)` does, under its
+    cap; power-of-two bases are uncapped; the float types go through
+    `float(x)`. The growth of `d` and `n` is timed in TestDecimalConversion,
+    of `x` and `_b` in TestBitwise."""
+
+    def test_decimal_types_match_str(self, default_cap: None) -> None:
+        x = random_bits(10_000)
+        assert locale.setlocale(locale.LC_NUMERIC) == "C"
+        for spec in ("", "d", "n"):
+            assert int.__format__(x, spec) == format(x, spec) == str(x)
+        assert format(12_345_678, ",") == "12,345,678"
+
+    def test_decimal_types_are_capped(self, default_cap: None) -> None:
+        wide = int("9" * 4_000) * 10**1_000
+        for spec in ("", "d", "n", ",", "_", ">10d"):
+            with pytest.raises(ValueError, match="Exceeds the limit"):
+                format(wide, spec)
+
+    def test_power_of_two_bases_are_uncapped(self, default_cap: None) -> None:
+        wide = int("9" * 4_000) * 10**1_000
+        for spec in ("b", "o", "x", "X", "_x", "#x"):
+            assert int.__format__(wide, spec) == format(wide, spec)
+        assert len(format(wide, "x")) == len(hex(wide)) - 2
+
+    @pytest.mark.parametrize("spec", ["e", "E", "f", "F", "g", "G", "%", ".0f"])
+    def test_float_types_convert_to_a_float_first(self, spec: str) -> None:
+        tie = 2**53 + 1
+        assert int.__format__(tie, spec) == format(float(tie), spec)
+        with pytest.raises(OverflowError, match="too large to convert to float"):
+            format(10**400, spec)
+
+    @pytest.mark.parametrize("presentation", ["g", "G"])
+    def test_g_allocates_for_the_precision_even_when_it_prints_less(
+        self, presentation: str
+    ) -> None:
+        wide, narrow = f".1000000{presentation}", f".10{presentation}"
+        assert format(1, wide) == format(1, narrow) == "1"
+        assert peak_bytes(lambda: format(1, wide)) > 500_000
+        assert peak_bytes(lambda: format(1, narrow)) < 10_000
+
+    def test_padding_counts_in_the_result(self) -> None:
+        assert len(format(2_000, ">100000")) == 100_000
+        assert len(format(2_000, "0100000x")) == 100_000
+
+
+class CountingNewArgs(int):
+    """An int subclass that counts the calls pickle makes to `__getnewargs__`."""
+
+    calls = 0
+
+    def __getnewargs__(self) -> tuple[int]:
+        CountingNewArgs.calls += 1
+        return int.__getnewargs__(self)
+
+
+class TestObjectProtocol:
+    """Rows `sys.getsizeof(x)`, `int.__getnewargs__()` and attribute lookup.
+    The constant cost of `__sizeof__` is timed in TestConstantTime."""
+
+    def test_sizeof_grows_linearly_with_the_bits(self) -> None:
+        small, large = random_bits(1_000_000), random_bits(4_000_000)
+
+        assert int.__sizeof__(small) == sys.getsizeof(small)
+        assert 3.9 < sys.getsizeof(large) / sys.getsizeof(small) < 4.1
+
+    def test_getnewargs_copies_even_an_exact_int(self) -> None:
+        x = random_bits(1_000_000)
+        (copy,) = x.__getnewargs__()
+        assert copy == x and copy is not x and type(copy) is int
+        (tagged,) = Tagged(x).__getnewargs__()
+        assert type(tagged) is int and tagged == x
+
+    def test_getnewargs_shares_a_cached_small_int(self) -> None:
+        small = int("5")
+        assert small.__getnewargs__()[0] is small
+
+    def test_getnewargs_allocates_the_copy(self) -> None:
+        small, large = random_bits(1_000_000), random_bits(4_000_000)
+
+        growth = peak_bytes(large.__getnewargs__) / peak_bytes(small.__getnewargs__)
+
+        assert 3 < growth < 5, f"x{growth:.1f} bytes at peak for 4x the bits"
+
+    def test_pickling_a_subclass_calls_getnewargs_from_protocol_2(self) -> None:
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            CountingNewArgs.calls = 0
+            data = pickle.dumps(CountingNewArgs(1 << 100), protocol)
+            assert CountingNewArgs.calls == (1 if protocol >= 2 else 0), protocol
+            restored = pickle.loads(data)
+            assert type(restored) is CountingNewArgs and restored == 1 << 100
+
+    def test_attribute_lookup(self) -> None:
+        x = random_bits(1_000)
+        assert int.__getattribute__(x, "real") is x
+        assert int.__getattribute__(x, "denominator") == 1
+
+    def test_getattribute_is_int_s_own_on_3_11_only(self) -> None:
+        assert ("__getattribute__" in vars(int)) == (sys.version_info < (3, 12))
+
+
+DUNDERS = sorted(audit.audited_dunders(int))
+
+
+@pytest.mark.parametrize("dunder", DUNDERS)
+def test_the_page_covers_each_dunder_only_through_its_own_mention(dunder: str) -> None:
+    assert "builtins.int" in audit.DUNDER_MODULES
+    name = f"builtins.int.{dunder}"
+    text = TYPE_PAGE.read_text(encoding="utf-8")
+    removed = text.replace(f"`int.{dunder}(", "`removed(")
+
+    assert removed != text, f"int.{dunder}() is not on the page"
+    assert audit.documents_name(text, "builtins", name, dedicated=True)
+    assert not audit.documents_name(removed, "builtins", name, dedicated=True)
+    # Another class's dunder does not stand in for it.
+    assert not audit.documents_name(f"`float.{dunder}()`", "builtins", name, dedicated=True)
+
+
 def _blocks(page: pathlib.Path) -> list[tuple[int, str]]:
     """Every fenced python block on the page, with its 1-based line number."""
     lines = page.read_text(encoding="utf-8").splitlines()
@@ -901,7 +1332,7 @@ class TestDocumentedExamples:
     """Every python block on both pages runs, under the interpreter running
     the tests, in its own process with stdin closed."""
 
-    EXPECTED = {TYPE_PAGE: 7, FUNCTION_PAGE: 22}
+    EXPECTED = {TYPE_PAGE: 8, FUNCTION_PAGE: 22}
 
     @pytest.mark.parametrize("page", [TYPE_PAGE, FUNCTION_PAGE], ids=["int", "int_func"])
     def test_the_page_has_the_expected_blocks(self, page: pathlib.Path) -> None:
