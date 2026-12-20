@@ -83,7 +83,7 @@
   space: {key: "O(1)"}
   source:
     page: docs/builtins/dict.md
-    row: "| `d[key]`, `d.get(key, default=None)` | O(1) avg, O(n) worst | O(1) |"
+    row: "| `d[key]`, `d.get(key, default=None)`, `dict.__getitem__(key)` | O(1) avg, O(n) worst | O(1) |"
 
 - id: str-join
   stratum: common
@@ -384,7 +384,7 @@
   case: amortized
   time: {key: "O(m)"}
   space: {key: "O(m)"}
-  source: {page: docs/builtins/dict.md, row: '| `d.update(other)`, `d \|= other` | O(m) amortized | O(m) |'}
+  source: {page: docs/builtins/dict.md, row: '| `d.update(other)`, `d \|= other`, `dict.__ior__(other)` | O(m) amortized | O(m) |'}
 
 - id: str-lower
   stratum: common
@@ -1051,7 +1051,7 @@
   case: average
   time: {key: "O(n + m)", accept: ["O(m + n)"]}
   space: {key: "O(n + m)", accept: ["O(m + n)"]}
-  source: {page: docs/builtins/dict.md, row: '| `d \| other` | O(n + m) | O(n + m) |'}
+  source: {page: docs/builtins/dict.md, row: '| `d \| other`, `dict.__or__(other)` | O(n + m) | O(n + m) |'}
 
 - id: chainmap-getitem
   stratum: tail

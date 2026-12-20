@@ -1,5 +1,5 @@
 ---
-source_sha: a15a59a2e896d04888dafc57e64dd677615bec4310ef7fc6de1e8eb9c35a355e
+source_sha: 33313e4092bdbafc7955e397773601b1ae86f234aaef155c4997d8ff606348bf
 translated: machine
 ---
 
@@ -19,20 +19,23 @@ O(1) とみなし、2 つの値の比較も同様です。O(1) の検索は平�
 
 | 操作 | 時間 | 空間 | 備考 |
 |-----------|------|-------|-------|
-| `len(d)` | O(1) | O(1) | 要素数は保存されている |
-| `d[key]`, `d.get(key, default=None)` | 平均 O(1)、最悪 O(n) | O(1) | `d[key]` はキーがなければ `KeyError` を送出する |
-| `key in d` | 平均 O(1)、最悪 O(n) | O(1) | |
-| `d[key] = value` | 償却 O(1) | O(1) | テーブルを拡張する呼び出しは O(n) で作り直す |
-| `del d[key]`, `d.pop(key[, default])` | 平均 O(1)、最悪 O(n) | O(1) | `pop()` に既定値を渡さない限り、キーがなければ `KeyError` を送出する。テーブルは縮小しない |
+| `len(d)`, `dict.__len__()` | O(1) | O(1) | 要素数は保存されている |
+| `d[key]`, `d.get(key, default=None)`, `dict.__getitem__(key)` | 平均 O(1)、最悪 O(n) | O(1) | `d[key]` はキーがなければ `KeyError` を送出する |
+| `key in d`, `dict.__contains__(key)` | 平均 O(1)、最悪 O(n) | O(1) | |
+| `d[key] = value`, `dict.__setitem__(key, value)` | 償却 O(1) | O(1) | テーブルを拡張する呼び出しは O(n) で作り直す |
+| `del d[key]`, `d.pop(key[, default])`, `dict.__delitem__(key)` | 平均 O(1)、最悪 O(n) | O(1) | `pop()` に既定値を渡さない限り、キーがなければ `KeyError` を送出する。テーブルは縮小しない |
 | `d.setdefault(key, default=None)` | 償却 O(1) | O(1) | 1 回の検索と、キーがないときの挿入 |
 | `d.popitem()` | 償却 O(1) | O(1) | 最後に挿入したペアを取り除く。辞書が空なら `KeyError` を送出する |
 | `d.clear()` | O(n) | O(1) | すべてのキーと値を解放する |
 | `d.copy()` | O(n) | O(n) | 浅いコピー。キーと値は共有され、複製されない |
 | `dict.fromkeys(iterable, value=None)` | O(m) | O(m) | すべてのキーが同じ `value` オブジェクトを指す |
-| `d.update(other)`, `d \|= other` | 償却 O(m) | O(m) | その場で更新。加えて `other`（マッピングまたはペアのイテラブル）を反復するコスト |
-| `d \| other` | O(n + m) | O(n + m) | 新しい辞書。`d` のコピーを `other` で更新したもの。`dict` が扱うのは `dict` か `frozendict` の `other` だけで、それ以外は `other.__ror__` に任される |
-| `d` の反復、`reversed(d)` | O(n) | O(1) | 挿入順、またはその逆順 |
-| `d == other`, `d != other` | O(n) | O(1) | 順序は無視される。長さが異なれば O(1) |
+| `d.update(other)`, `d \|= other`, `dict.__ior__(other)` | 償却 O(m) | O(m) | その場で更新。加えて `other`（マッピングまたはペアのイテラブル）を反復するコスト |
+| `d \| other`, `dict.__or__(other)` | O(n + m) | O(n + m) | 新しい辞書。`d` のコピーを `other` で更新したもの。`dict` が扱うのは `dict` か `frozendict` の `other` だけで、それ以外は `other.__ror__` に任される |
+| `dict.__ror__(other)` | O(1)、`other` が `dict` か `frozendict` なら O(n + m) | O(1)、`other` が `dict` か `frozendict` なら O(n + m) | それ以外の `other` には `NotImplemented` を返すので、`[] \| d` は `TypeError` を送出する。`other` が辞書ならそのコピーを `d` で更新する |
+| `iter(d)`, `reversed(d)`, `dict.__iter__()`, `dict.__reversed__()` | O(1) | O(1) | |
+| `d` または `reversed(d)` の反復 | O(n) | O(1) | 挿入順、またはその逆順 |
+| `d == other`, `d != other`, `dict.__eq__(other)`, `dict.__ne__(other)` | O(n) | O(1) | 順序は無視される。長さが異なれば O(1) |
+| `d < other`, `d <= other`, `d > other`, `d >= other`, `dict.__lt__(other)`, `dict.__le__(other)`, `dict.__gt__(other)`, `dict.__ge__(other)` | O(1) | O(1) | `NotImplemented` を返すので、2 つの辞書の間の `<` は `TypeError` を送出する |
 
 ### ビュー
 
@@ -54,6 +57,15 @@ O(1) とみなし、2 つの値の比較も同様です。O(1) の検索は平�
 （`d` やビューの反復、`copy()`、`d | other`、`other.update(d)`、`d == other`、`dict(d)`）は、
 後の挿入でリサイズが起きるまで、辞書の以前の大きさに比例する時間がかかります。`len()` と検索には
 影響しません。
+
+### オブジェクトプロトコル
+
+| 操作 | 時間 | 空間 | 備考 |
+|-----------|------|-------|-------|
+| `d.name`, `dict.__getattribute__(name)` | O(1) | O(1) | |
+| `repr(d)`, `str(d)`, `dict.__repr__()` | O(w) | O(w) | w = 結果の長さ。加えて各キーと各値の `repr()` |
+| `sys.getsizeof(d)`, `dict.__sizeof__()` | O(1) | O(1) | 数えるのはテーブルで、それが参照するキーと値は含まない |
+| `dict[str, int]`, `dict.__class_getitem__(item)` | O(1) | O(1) | 型アノテーション用の `types.GenericAlias` |
 
 ## 検索と衝突
 
