@@ -1031,7 +1031,7 @@
   case: worst
   time: {key: "O(1)"}
   space: {key: "O(1)"}
-  source: {page: docs/builtins/range.md, row: "| `x in r` | O(1) | O(1) |"}
+  source: {page: docs/builtins/range.md, row: "| `x in r`, `range.__contains__(x)` | O(1) | O(1) |"}
 
 - id: range-contains-float
   stratum: tail

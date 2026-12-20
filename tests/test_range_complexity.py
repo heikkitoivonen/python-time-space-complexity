@@ -22,13 +22,14 @@ Measurement scope:
 * Operations on `range(10**20)`, which no test could walk: `r[-1]`, a step-2
   slice, `10**19 in r`, `index()` and `count()` of an int, `==` with an
   equal range built from other arguments, `hash()`, `bool()`, and the first
-  item of `reversed()` all answer (an empty range is false); `len()` raises `OverflowError` because the
-  length exceeds `sys.maxsize`.
-* `len()` of a five-item range over bounds of 1,000 and 100,000 decimal
+  item of `reversed()` all answer (an empty range is false), as do the first
+  item of `iter()`, `repr()` and `__reduce__()`; `len()` raises
+  `OverflowError` because the length exceeds `sys.maxsize`.
+* `len()` of a five-item range over bounds of 1,001 and 100,001 decimal
   digits costs the same (under 3x), while building those two ranges costs
   more than 10x: the length is stored at construction. Indexing and an int
-  membership test on the 100,000-digit bounds each cost more than 10x what
-  they do on the 1,000-digit bounds, which is the page's note that wide
+  membership test on the 100,001-digit bounds each cost more than 10x what
+  they do on the 1,001-digit bounds, which is the page's note that wide
   bounds make the arithmetic rows cost more.
 * The search fallback, counted with a probe whose `__eq__` counts its calls
   over `range(1_000)`: `in` and `index()` make 6 calls to find 5 and stop;
@@ -55,6 +56,32 @@ Measurement scope:
   than 1 KiB above a 10,000-item range, after one warm-up walk. `list()` of 1,000,000 items traces over 50x the peak of
   10,000. `min()` and `max()` over 1,000,000 items cost between 10x and
   1,000x what they do over 10,000.
+* Each dunder called directly matches its operator row: `__len__()` raises
+  `OverflowError` on `range(10**20)` while `__bool__()` answers;
+  `__getitem__()` takes an int, a `bool`, an `__index__` object, a negative
+  index and a slice, raises `IndexError` past the end and `TypeError` for a
+  float, a str and `None`, and a slice step of 0 raises `ValueError`;
+  `__contains__()` answers an int on `range(10**20)` and makes the probe's 6
+  calls. `__eq__()` and `__ne__()` compare ranges and return `NotImplemented`
+  for a list, a tuple and an int. `__lt__()`, `__le__()`, `__gt__()` and
+  `__ge__()` return `NotImplemented` for ranges, an int and a list; `<`
+  raises `TypeError` against an int and returns what a reflected `__gt__`
+  that accepts ranges returns. `hash()` of an empty, a one-item and a
+  four-item range equals `hash()` of `(0, None, None)`, `(1, start, None)` and
+  `(4, start, step)`.
+* `iter()` and `reversed()` of `range(10)` are `range_iterator`s, and of
+  ranges with bounds of 2**64, wider than a C `long` on every platform,
+  `longrange_iterator`s that give the same items. `repr()` is
+  `range(start, stop)` for a step of 1 and shows all three bounds otherwise,
+  and under a digit limit of 4,300 a 5,001-digit bound raises `ValueError`.
+  `__reduce__()` is `(range, (start, stop, step))`, a range of over 10**14
+  items pickles in under 100 bytes and round-trips, and `copy.copy()` and
+  `copy.deepcopy()` return the range itself. `range.__getattribute__()`
+  reads an attribute and raises `AttributeError` for a missing one.
+* The dunders the audit gates for `range` on the running interpreter are
+  asserted to be the fifteen that `TestEveryDunderHasItsOwnMention` lists,
+  plus `__getattribute__` before 3.14, and each is covered on the page only by its own `range.__x__(`
+  mention.
 * Every fenced Python block on the page runs in its own subprocess, and a
   mutated assertion in one of them is asserted to fail.
 
@@ -63,17 +90,27 @@ Not settled here:
 * How fast the cost of wide bounds grows is not asserted, only that it grows:
   the membership test divides by `step`, and the width of `step` against the
   bounds was not varied. Iterating a range whose items do not fit in a
-  machine word, and `index()` or `count()` on one, were not timed.
-* The source behind every bound, `Objects/rangeobject.c`, gives the same
-  growth class on every release from 3.11.14 to 3.15.0, so the page has no
-  version notes; the `ValueError` message of `index()` changes in 3.14, and
-  the tests match only "not in".
+  machine word, and `index()` or `count()` on one, were not timed, nor was
+  `repr()` over wide bounds; the per-item cost of a `longrange_iterator`
+  against a `range_iterator` is not compared. Which iterator a range just
+  inside a C `long` gets depends on the platform's `long` width, so only
+  bounds clear of it on every platform are tested.
+* `range.__getattribute__` is the range's own slot wrapper on 3.11 to 3.13
+  and `object`'s from 3.14; the tests call it on whichever the interpreter
+  has.
+* The source behind the range's own bounds, `Objects/rangeobject.c`, gives
+  the same growth class on every release from 3.11.14 to 3.15.0, and
+  `Lib/copy.py` returns a range unchanged from both `copy` functions on all of
+  them, so the page has no version notes; the `ValueError` message of
+  `index()` changes in 3.14, and the tests match only "not in".
 """
 
 from __future__ import annotations
 
+import copy
 import operator
 import pathlib
+import pickle
 import sys
 import time
 import tracemalloc
@@ -84,6 +121,7 @@ from typing import Any
 
 import pytest
 
+from scripts import audit_documentation as audit
 from tests.page_examples import DOCS, failing_blocks, python_blocks, run_block
 
 PAGE = DOCS / "builtins" / "range.md"
@@ -239,6 +277,12 @@ class TestNothingWalksTheRange:
     def test_reversed_starts_at_the_end(self) -> None:
         assert next(reversed(range(HUGE))) == HUGE - 1
 
+    def test_iterating_repr_and_reduce_start_at_once(self) -> None:
+        r = range(HUGE)
+        assert next(iter(r)) == 0
+        assert repr(r) == f"range(0, {HUGE})"
+        assert r.__reduce__() == (range, (0, HUGE, 1))
+
     def test_len_raises_beyond_maxsize(self) -> None:
         assert HUGE > sys.maxsize
         with pytest.raises(OverflowError):
@@ -248,7 +292,7 @@ class TestNothingWalksTheRange:
 class TestTheLengthIsStored:
     """`len()` | O(1): computed once when the range is built, then read.
 
-    Bounds of 1,000 and 100,000 decimal digits make computing the length
+    Bounds of 1,001 and 100,001 decimal digits make computing the length
     cost something - comparing and subtracting the bounds reads every digit -
     so building such a range scales with the digits, while `len()` of a
     five-item range over them costs the same at both widths. The bounds are
@@ -578,6 +622,158 @@ class TestMinAndMaxIterate:
             assert large_time < small_time * 1_000, (
                 f"{name}() over 100x the range cost x{large_time / small_time:.1f}"
             )
+
+
+class _Reflects:
+    """On the right of `<`, accepts a range on the left through its reflected
+    `__gt__`."""
+
+    def __gt__(self, other: object) -> str:
+        return "reflected" if isinstance(other, range) else NotImplemented
+
+
+class TestTheDunderMethods:
+    """Each `range` dunder called directly does what its operator row says,
+    including what it refuses."""
+
+    def test_len_and_bool(self) -> None:
+        assert range(0, 10, 3).__len__() == len(range(0, 10, 3)) == 4
+        with pytest.raises(OverflowError):
+            range(HUGE).__len__()
+        huge: Any = range(HUGE)  # typeshed's range does not declare __bool__
+        empty: Any = range(5, 5)
+        assert huge.__bool__() is True
+        assert empty.__bool__() is False
+
+    def test_getitem_takes_an_index_or_a_slice(self) -> None:
+        r = range(10, 100, 5)
+        assert r.__getitem__(_Indexable()) == r[5] == 35  # type: ignore[call-overload]
+        assert r.__getitem__(True) == 15
+        assert r.__getitem__(-1) == 95
+        assert r.__getitem__(slice(1, 4)) == range(15, 30, 5)
+        with pytest.raises(IndexError):
+            r.__getitem__(len(r))
+        for wrong in (1.0, "1", None):
+            with pytest.raises(TypeError, match="integers or slices"):
+                r.__getitem__(wrong)  # type: ignore[call-overload]
+
+    def test_a_zero_slice_step_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match="cannot be zero"):
+            range(10)[::0]
+        with pytest.raises(ValueError, match="cannot be zero"):
+            range(10).__getitem__(slice(None, None, 0))
+
+    def test_contains_splits_like_in(self) -> None:
+        assert range(HUGE).__contains__(10**19)
+        assert not range(2, HUGE).__contains__(True)
+        _Probe.calls = 0
+        assert range(1_000).__contains__(_Probe(5))
+        assert _Probe.calls == 6
+
+    def test_eq_and_ne_compare_only_ranges(self) -> None:
+        assert range(0, 10, 3).__eq__(range(0, 11, 3)) is True
+        assert range(0, 10, 3).__ne__(range(0, 11, 3)) is False
+        assert range(3, 4).__eq__(range(3, 10, 7)) is True
+        assert range(0, 10, 3).__eq__(range(0, 13, 3)) is False
+        assert range(0, 10, 3).__ne__(range(0, 13, 3)) is True
+        for other in ([0, 1, 2], (0, 1, 2), 3):
+            assert range(3).__eq__(other) is NotImplemented
+            assert range(3).__ne__(other) is NotImplemented
+
+    def test_ordering_dunders_refuse_every_argument(self) -> None:
+        for name in ("__lt__", "__le__", "__gt__", "__ge__"):
+            for other in (range(4), range(3), 3, [0]):
+                assert getattr(range(3), name)(other) is NotImplemented, (name, other)
+        left: Any = range(3)
+        assert (left < _Reflects()) == "reflected"
+        with pytest.raises(TypeError):
+            _ = left < 3
+
+    def test_hash_reads_only_what_decides_the_items(self) -> None:
+        assert hash(range(2, 12, 3)) == range(2, 12, 3).__hash__() == hash((4, 2, 3))
+        assert hash(range(2, 12, 3)) == hash(range(2, 14, 3))
+        assert hash(range(3, 4)) == hash(range(3, 10, 7)) == hash((1, 3, None))
+        assert hash(range(5, 5)) == hash(range(9, 0)) == hash((0, None, None))
+
+    def test_iter_picks_the_iterator_by_the_bounds(self) -> None:
+        """2**64 exceeds a C `long` on every platform, so the wide ranges here
+        take the int-arithmetic iterator whatever `long`'s width is."""
+        wide = 2**64
+        assert type(range(10).__iter__()).__name__ == "range_iterator"
+        assert type(iter(range(wide, wide + 3))).__name__ == "longrange_iterator"
+        assert type(iter(range(-wide, wide, wide))).__name__ == "longrange_iterator"
+        assert list(range(wide, wide + 3)) == [wide, wide + 1, wide + 2]
+        assert type(range(10).__reversed__()).__name__ == "range_iterator"
+        assert type(reversed(range(wide, wide + 3))).__name__ == "longrange_iterator"
+        assert list(reversed(range(wide, wide + 3))) == [wide + 2, wide + 1, wide]
+
+    def test_repr_formats_the_bounds(self) -> None:
+        assert range(5).__repr__() == str(range(5)) == "range(0, 5)"
+        assert repr(range(0, 10, 3)) == "range(0, 10, 3)"
+        assert repr(range(HUGE, -HUGE, -HUGE)) == f"range({HUGE!r}, {-HUGE!r}, {-HUGE!r})"
+
+    def test_repr_is_under_the_int_digit_limit(self) -> None:
+        limit = sys.get_int_max_str_digits()
+        sys.set_int_max_str_digits(4_300)
+        try:
+            wide = 10**5_000
+            with pytest.raises(ValueError, match="integer string conversion"):
+                repr(range(wide))
+        finally:
+            sys.set_int_max_str_digits(limit)
+
+    def test_getattribute_reads_an_attribute(self) -> None:
+        r = range(0, 10, 3)
+        assert range.__getattribute__(r, "stop") == 10
+        assert range.__getattribute__(r, "index") == r.index
+        with pytest.raises(AttributeError):
+            range.__getattribute__(r, "missing")
+
+    def test_reduce_holds_the_bounds_not_the_items(self) -> None:
+        r = range(10, 10**15, 7)
+        assert r.__reduce__() == (range, (10, 10**15, 7))
+        assert pickle.loads(pickle.dumps(r)) == r
+        assert len(pickle.dumps(r)) < 100
+        assert copy.copy(r) is r and copy.deepcopy(r) is r
+
+
+class TestEveryDunderHasItsOwnMention:
+    """Each dunder the audit gates for `range` is covered by the page only
+    through its own `range.__x__(` mention."""
+
+    def test_range_is_gated_for_every_dunder_it_defines(self) -> None:
+        expected = {
+            "__bool__",
+            "__contains__",
+            "__eq__",
+            "__ge__",
+            "__getitem__",
+            "__gt__",
+            "__hash__",
+            "__iter__",
+            "__le__",
+            "__len__",
+            "__lt__",
+            "__ne__",
+            "__reduce__",
+            "__repr__",
+            "__reversed__",
+        }
+        if sys.version_info < (3, 14):
+            expected.add("__getattribute__")
+
+        assert "builtins.range" in audit.DUNDER_MODULES
+        assert audit.audited_dunders(range) == expected
+
+    @pytest.mark.parametrize("dunder", sorted(audit.audited_dunders(range)))
+    def test_the_page_covers_it_only_through_its_own_mention(self, dunder: str) -> None:
+        name = f"builtins.range.{dunder}"
+        text = PAGE.read_text(encoding="utf-8")
+        removed = text.replace(f"`range.{dunder}(", "`removed(")
+
+        assert removed != text, f"range.{dunder}() is not on the range page"
+        assert audit.documents_name(text, "builtins", name, dedicated=True)
+        assert not audit.documents_name(removed, "builtins", name, dedicated=True)
 
 
 class TestDocumentedExamples:
