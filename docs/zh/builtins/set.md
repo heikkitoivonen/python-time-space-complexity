@@ -1,5 +1,5 @@
 ---
-source_sha: 1e0b99ce6eda7085423dbc5084366ce3dc81cfcc37e9b573c1f96c50b66d6d66
+source_sha: f4bcd413068f3af7dcb266a156f0674b0ee36af8f10ed2c1206557569a612511
 translated: machine
 ---
 
@@ -17,26 +17,31 @@ translated: machine
 
 | 操作 | 时间 | 空间 | 说明 |
 |-----------|------|-------|-------|
-| `len(s)` | O(1) | O(1) | 元素数量已存储 |
-| `x in s` | 平均 O(1)，最坏 O(n) | O(1) | 哈希查找；最坏情况出现在哈希冲突时。集合类型的 `x` 会按 frozenset 计算哈希：对其 k 个元素为 O(k)，3.14 之前空间也为 O(k) |
+| `len(s)`, `set.__len__()` | O(1) | O(1) | 元素数量已存储 |
+| `x in s`, `set.__contains__(x)` | 平均 O(1)，最坏 O(n) | O(1) | 哈希查找；最坏情况出现在哈希冲突时。集合类型的 `x` 会按 frozenset 计算哈希：对其 k 个元素为 O(k)，3.14 之前空间也为 O(k) |
+| `iter(s)`, `set.__iter__()` | O(1) | O(1) | |
 | 迭代 `set` | O(n) | O(1) | 顺序任意 |
 | `s.add(x)` | 均摊 O(1) | 均摊 O(1) | 偶尔调整哈希表大小时以 O(n) 重建哈希表 |
 | `s.remove(x)`, `s.discard(x)` | 平均 O(1)，最坏 O(n) | O(1) | `x` 不存在时 `remove()` 抛出 `KeyError`；集合类型的 `x` 的哈希计算与 `x in s` 相同 |
 | `s.pop()` | 连续弹出直至清空时均摊 O(1) | O(1) | 从上一次 `pop()` 停下的位置开始，移除任意一个元素；集合为空时抛出 `KeyError`。经过其他方式的删除后，单次调用的代价可能达到哈希表先前的大小 |
 | `s.clear()` | O(n) | O(1) | 释放所有元素 |
 | `s.copy()` | O(n) | O(n) | 浅拷贝；副本的大小与其所含元素相称 |
-| `s == other`, `s != other` | O(n) | O(1) | 长度不同时为 O(1) |
-| `s <= other`, `s < other` | O(n) | O(1) | 等同于对集合调用 `issubset()` |
-| `s >= other`, `s > other` | O(m) | O(1) | 等同于对集合调用 `issuperset()` |
+| `s == other`, `s != other`, `set.__eq__(other)`, `set.__ne__(other)` | O(n) | O(1) | 长度不同时为 O(1) |
+| `s <= other`, `s < other`, `set.__le__(other)`, `set.__lt__(other)` | O(n) | O(1) | 等同于对集合调用 `issubset()` |
+| `s >= other`, `s > other`, `set.__ge__(other)`, `set.__gt__(other)` | O(m) | O(1) | 等同于对集合调用 `issuperset()` |
 
 ### 集合运算
 
 | 操作 | 时间 | 空间 | 说明 |
 |-----------|------|-------|-------|
-| `s.union(other)`, `s \| other` | O(n+m) | O(n+m) | 返回新集合 |
-| `s.intersection(other)`, `s & other` | O(min(n,m))；若 `other` 不是集合则为 O(m) | O(min(n,m)) | 在较大的集合中查找较小集合的元素 |
-| `s.difference(other)`, `s - other` | O(n)；若 `other` 不是集合则为 O(n+m) | O(n) | 返回新集合 |
-| `s.symmetric_difference(other)`, `s ^ other` | O(n+m) | O(n+m) | 返回新集合 |
+| `s.union(other)`, `s \| other`, `set.__or__(other)` | O(n+m) | O(n+m) | 返回新集合 |
+| `s.intersection(other)`, `s & other`, `set.__and__(other)` | O(min(n,m))；若 `other` 不是集合则为 O(m) | O(min(n,m)) | 在较大的集合中查找较小集合的元素 |
+| `s.difference(other)`, `s - other`, `set.__sub__(other)` | O(n)；若 `other` 不是集合则为 O(n+m) | O(n) | 返回新集合 |
+| `s.symmetric_difference(other)`, `s ^ other`, `set.__xor__(other)` | O(n+m) | O(n+m) | 返回新集合 |
+| `set.__ror__(other)` | O(1)；`other` 是 set 或 frozenset 时为 O(n+m) | O(1)；`other` 是 set 或 frozenset 时为 O(n+m) | 对其他任何 `other` 返回 `NotImplemented`，因此 `[1] \| s` 抛出 `TypeError`；否则返回 `other \| s` |
+| `set.__rand__(other)` | O(1)；`other` 是 set 或 frozenset 时为 O(min(n,m)) | O(1)；`other` 是 set 或 frozenset 时为 O(min(n,m)) | 对其他任何 `other` 返回 `NotImplemented`；否则返回 `other & s` |
+| `set.__rsub__(other)` | O(1)；`other` 是 set 或 frozenset 时为 O(m) | O(1)；`other` 是 set 或 frozenset 时为 O(m) | 对其他任何 `other` 返回 `NotImplemented`；否则返回 `other - s` |
+| `set.__rxor__(other)` | O(1)；`other` 是 set 或 frozenset 时为 O(n+m) | O(1)；`other` 是 set 或 frozenset 时为 O(n+m) | 对其他任何 `other` 返回 `NotImplemented`；否则返回 `other ^ s` |
 | `s.issubset(other)` | O(n)；若 `other` 不是集合则为 O(n+m) | O(1)；若 `other` 不是集合则为 O(m) | 当 `other` 是更短的集合时为 O(1) |
 | `s.issuperset(other)` | O(m) | O(1) | 遇到第一个不在 `s` 中的 `other` 元素即停止 |
 | `s.isdisjoint(other)` | O(min(n,m))；若 `other` 不是集合则为 O(m) | O(1) | 遇到第一个公共元素即停止；set 或 frozenset 的子类会像普通可迭代对象一样被迭代 |
@@ -45,21 +50,32 @@ translated: machine
 
 | 操作 | 时间 | 空间 | 说明 |
 |-----------|------|-------|-------|
-| `s.update(other)`, `s \|= other` | 均摊 O(m) | 均摊 O(m) | `s` 最多增加 m 个元素 |
-| `s.intersection_update(other)`, `s &= other` | 均摊 O(min(n,m))；若 `other` 不是集合则为均摊 O(m) | O(min(n,m)) | 构建交集并替换进去；释放旧哈希表需 O(n)，这部分已由填满它的插入操作支付 |
-| `s.difference_update(other)`, `s -= other` | 均摊 O(min(n,m))；若 `other` 不是集合则为均摊 O(m) | O(n) | 原地从 `s` 中删除 |
-| `s.symmetric_difference_update(other)`, `s ^= other` | 均摊 O(m) | 均摊 O(m) | `s` 最多增加 m 个元素；非集合的 `other` 会先被复制成集合 |
+| `s.update(other)`, `s \|= other`, `set.__ior__(other)` | 均摊 O(m) | 均摊 O(m) | `s` 最多增加 m 个元素 |
+| `s.intersection_update(other)`, `s &= other`, `set.__iand__(other)` | 均摊 O(min(n,m))；若 `other` 不是集合则为均摊 O(m) | O(min(n,m)) | 构建交集并替换进去；释放旧哈希表需 O(n)，这部分已由填满它的插入操作支付 |
+| `s.difference_update(other)`, `s -= other`, `set.__isub__(other)` | 均摊 O(min(n,m))；若 `other` 不是集合则为均摊 O(m) | O(n) | 原地从 `s` 中删除 |
+| `s.symmetric_difference_update(other)`, `s ^= other`, `set.__ixor__(other)` | 均摊 O(m) | 均摊 O(m) | `s` 最多增加 m 个元素；非集合的 `other` 会先被复制成集合 |
 
 `set` 的运算符方法和比较方法只处理 set 和 frozenset：对其他操作数它们返回 `NotImplemented`，
 把运算交给该操作数自己的方法，代价也由该方法决定。字典视图会以一个新集合响应 `s | d.keys()`；
-列表没有这样的方法，因此 `s | [1]` 会引发 `TypeError`。原地运算符也以同样方式交出运算，因此
+列表没有这样的方法，因此 `s | [1]` 会引发 `TypeError`。原地运算符方法会更新 `s` 并返回 `s` 本身；
+对其他操作数，它们不改变 `s` 并返回 `NotImplemented`，于是 Python 像上面那样退回到二元运算符：
 `s |= d.keys()` 会把 `s` 绑定到一个新集合，原集合保持不变。方法接受任意可迭代对象。在最坏情况下，即所有元素的哈希值都相同时，
-O(1) 操作会变为 O(n)，而在另一个集合中查找某个集合全部元素的操作也会相应变慢。
+平均 O(1) 的查找会变为 O(n)，而在另一个集合中查找某个集合全部元素的操作也会相应变慢。
 
 用 `remove()`、`discard()` 或 `pop()` 删除元素不会缩小哈希表。删除大部分元素后，遍历哈希表的操作
-(迭代、`copy()`、`clear()`、`|`、`-`、`^`、`&=`、比较以及 `set(s)`) 所需时间仍与集合先前的大小成正比，
+(迭代、`copy()`、`clear()`、`repr()`、`set.__reduce__()`、`|`、`-`、`^`、`&=`、比较以及 `set(s)`) 所需时间仍与集合先前的大小成正比，
 直到之后的插入触发哈希表大小调整为止，单次 `pop()` 也可能如此。`len()` 和成员检测不受影响。`&=` 及其方法总会留下
 紧凑的哈希表。
+
+### 对象协议
+
+| 操作 | 时间 | 空间 | 说明 |
+|-----------|------|-------|-------|
+| `s.name`, `set.__getattribute__(name)` | O(1) | O(1) | |
+| `repr(s)`, `str(s)`, `set.__repr__()` | O(w) | O(w) | w = 结果的长度；另加每个元素的 `repr()`。经由自身某个元素再次遇到的集合显示为 `set(...)` |
+| `sys.getsizeof(s)`, `set.__sizeof__()` | O(1) | O(1) | 计入哈希表，不计它引用的元素 |
+| `set.__reduce__()` | O(n) | O(n) | 返回 `(type(s), (list(s),), state)`，其中是用于重建集合的、含 n 个元素的新列表 |
+| `set[int]`, `set.__class_getitem__(item)` | O(1) | O(1) | 用于类型注解的 `types.GenericAlias` |
 
 ## 集合运算
 

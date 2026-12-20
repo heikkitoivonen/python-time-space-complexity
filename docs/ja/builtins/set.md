@@ -1,5 +1,5 @@
 ---
-source_sha: 1e0b99ce6eda7085423dbc5084366ce3dc81cfcc37e9b573c1f96c50b66d6d66
+source_sha: f4bcd413068f3af7dcb266a156f0674b0ee36af8f10ed2c1206557569a612511
 translated: machine
 ---
 
@@ -19,26 +19,31 @@ translated: machine
 
 | 操作 | 時間 | 空間 | 備考 |
 |-----------|------|-------|-------|
-| `len(s)` | O(1) | O(1) | 要素数は保存されている |
-| `x in s` | 平均 O(1)、最悪 O(n) | O(1) | ハッシュ検索。最悪ケースはハッシュ衝突時。集合の `x` は frozenset としてハッシュされ、k 個の要素に対して O(k)、3.14 より前は空間も O(k) |
+| `len(s)`, `set.__len__()` | O(1) | O(1) | 要素数は保存されている |
+| `x in s`, `set.__contains__(x)` | 平均 O(1)、最悪 O(n) | O(1) | ハッシュ検索。最悪ケースはハッシュ衝突時。集合の `x` は frozenset としてハッシュされ、k 個の要素に対して O(k)、3.14 より前は空間も O(k) |
+| `iter(s)`, `set.__iter__()` | O(1) | O(1) | |
 | `set` の反復 | O(n) | O(1) | 順序は任意 |
 | `s.add(x)` | 償却 O(1) | 償却 O(1) | ときどきリサイズでテーブルを O(n) で作り直す |
 | `s.remove(x)`, `s.discard(x)` | 平均 O(1)、最悪 O(n) | O(1) | `x` がないとき `remove()` は `KeyError` を送出する。集合の `x` は `x in s` と同様にハッシュされる |
 | `s.pop()` | 空になるまで取り出す場合は償却 O(1) | O(1) | 任意の要素を、前回の `pop()` が止まった位置から探して取り除く。空なら `KeyError` を送出する。他の方法で削除した後は、1 回の呼び出しでテーブルの以前のサイズ分のコストがかかることがある |
 | `s.clear()` | O(n) | O(1) | すべての要素を解放する |
 | `s.copy()` | O(n) | O(n) | 浅いコピー。コピーは保持する要素数に合ったサイズになる |
-| `s == other`, `s != other` | O(n) | O(1) | 長さが異なれば O(1) |
-| `s <= other`, `s < other` | O(n) | O(1) | 集合に対する `issubset()` と同じ |
-| `s >= other`, `s > other` | O(m) | O(1) | 集合に対する `issuperset()` と同じ |
+| `s == other`, `s != other`, `set.__eq__(other)`, `set.__ne__(other)` | O(n) | O(1) | 長さが異なれば O(1) |
+| `s <= other`, `s < other`, `set.__le__(other)`, `set.__lt__(other)` | O(n) | O(1) | 集合に対する `issubset()` と同じ |
+| `s >= other`, `s > other`, `set.__ge__(other)`, `set.__gt__(other)` | O(m) | O(1) | 集合に対する `issuperset()` と同じ |
 
 ### 集合演算
 
 | 操作 | 時間 | 空間 | 備考 |
 |-----------|------|-------|-------|
-| `s.union(other)`, `s \| other` | O(n+m) | O(n+m) | 新しい集合を返す |
-| `s.intersection(other)`, `s & other` | O(min(n,m))。`other` が集合でなければ O(m) | O(min(n,m)) | 小さいほうの集合の要素を大きいほうで検索する |
-| `s.difference(other)`, `s - other` | O(n)。`other` が集合でなければ O(n+m) | O(n) | 新しい集合を返す |
-| `s.symmetric_difference(other)`, `s ^ other` | O(n+m) | O(n+m) | 新しい集合を返す |
+| `s.union(other)`, `s \| other`, `set.__or__(other)` | O(n+m) | O(n+m) | 新しい集合を返す |
+| `s.intersection(other)`, `s & other`, `set.__and__(other)` | O(min(n,m))。`other` が集合でなければ O(m) | O(min(n,m)) | 小さいほうの集合の要素を大きいほうで検索する |
+| `s.difference(other)`, `s - other`, `set.__sub__(other)` | O(n)。`other` が集合でなければ O(n+m) | O(n) | 新しい集合を返す |
+| `s.symmetric_difference(other)`, `s ^ other`, `set.__xor__(other)` | O(n+m) | O(n+m) | 新しい集合を返す |
+| `set.__ror__(other)` | O(1)。`other` が集合か frozenset なら O(n+m) | O(1)。`other` が集合か frozenset なら O(n+m) | それ以外の `other` には `NotImplemented` を返すので、`[1] \| s` は `TypeError` を送出する。それ以外は `other \| s` を返す |
+| `set.__rand__(other)` | O(1)。`other` が集合か frozenset なら O(min(n,m)) | O(1)。`other` が集合か frozenset なら O(min(n,m)) | それ以外の `other` には `NotImplemented` を返す。それ以外は `other & s` を返す |
+| `set.__rsub__(other)` | O(1)。`other` が集合か frozenset なら O(m) | O(1)。`other` が集合か frozenset なら O(m) | それ以外の `other` には `NotImplemented` を返す。それ以外は `other - s` を返す |
+| `set.__rxor__(other)` | O(1)。`other` が集合か frozenset なら O(n+m) | O(1)。`other` が集合か frozenset なら O(n+m) | それ以外の `other` には `NotImplemented` を返す。それ以外は `other ^ s` を返す |
 | `s.issubset(other)` | O(n)。`other` が集合でなければ O(n+m) | O(1)。`other` が集合でなければ O(m) | `other` がより短い集合なら O(1) |
 | `s.issuperset(other)` | O(m) | O(1) | `s` にない `other` の要素が最初に見つかった時点で止まる |
 | `s.isdisjoint(other)` | O(min(n,m))。`other` が集合でなければ O(m) | O(1) | 最初の共通要素で止まる。set や frozenset のサブクラスは一般のイテラブルと同様に反復される |
@@ -47,23 +52,35 @@ translated: machine
 
 | 操作 | 時間 | 空間 | 備考 |
 |-----------|------|-------|-------|
-| `s.update(other)`, `s \|= other` | 償却 O(m) | 償却 O(m) | `s` は最大 m 要素増える |
-| `s.intersection_update(other)`, `s &= other` | 償却 O(min(n,m))。`other` が集合でなければ償却 O(m) | O(min(n,m)) | 積集合を作って置き換える。古いテーブルの解放は O(n) だが、そのテーブルを埋めた挿入がその分を支払っている |
-| `s.difference_update(other)`, `s -= other` | 償却 O(min(n,m))。`other` が集合でなければ償却 O(m) | O(n) | `s` からその場で取り除く |
-| `s.symmetric_difference_update(other)`, `s ^= other` | 償却 O(m) | 償却 O(m) | `s` は最大 m 要素増える。集合でない `other` はまず集合にコピーされる |
+| `s.update(other)`, `s \|= other`, `set.__ior__(other)` | 償却 O(m) | 償却 O(m) | `s` は最大 m 要素増える |
+| `s.intersection_update(other)`, `s &= other`, `set.__iand__(other)` | 償却 O(min(n,m))。`other` が集合でなければ償却 O(m) | O(min(n,m)) | 積集合を作って置き換える。古いテーブルの解放は O(n) だが、そのテーブルを埋めた挿入がその分を支払っている |
+| `s.difference_update(other)`, `s -= other`, `set.__isub__(other)` | 償却 O(min(n,m))。`other` が集合でなければ償却 O(m) | O(n) | `s` からその場で取り除く |
+| `s.symmetric_difference_update(other)`, `s ^= other`, `set.__ixor__(other)` | 償却 O(m) | 償却 O(m) | `s` は最大 m 要素増える。集合でない `other` はまず集合にコピーされる |
 
 `set` の演算子メソッドと比較メソッドは集合と frozenset しか扱いません。それ以外のオペランドには
 `NotImplemented` を返し、演算はそのオペランド自身のメソッドに、そのコストで委ねられます。辞書ビューは
 `s | d.keys()` に新しい集合で応えますが、リストにはそのようなメソッドがないため `s | [1]` は `TypeError`
-になります。インプレース演算子も同じように委ねるため、`s |= d.keys()` は `s` を新しい集合に束縛し、
-元の集合は変更されません。メソッドは任意のイテラブルを受け付けます。すべての要素が
-同じハッシュ値になる最悪の場合、O(1) の操作は O(n) かかり、一方の集合の全要素をもう一方で検索する操作も
+になります。インプレース演算子のメソッドは `s` を更新して `s` 自身を返します。それ以外のオペランドには
+`s` を変更せずに `NotImplemented` を返すので、Python は上と同じく二項演算子にフォールバックします。
+そのため `s |= d.keys()` は `s` を新しい集合に束縛し、元の集合は変更されません。メソッドは任意のイテラブルを受け付けます。すべての要素が
+同じハッシュ値になる最悪の場合、平均 O(1) の検索は O(n) かかり、一方の集合の全要素をもう一方で検索する操作も
 それに応じて遅くなります。
 
 `remove()`、`discard()`、`pop()` で要素を削除してもテーブルは縮小しません。大半の要素を削除した後も、
-テーブルを走査する操作 (反復、`copy()`、`clear()`、`|`、`-`、`^`、`&=`、比較、`set(s)`) は、後の挿入で
+テーブルを走査する操作 (反復、`copy()`、`clear()`、`repr()`、`set.__reduce__()`、`|`、`-`、`^`、`&=`、
+比較、`set(s)`) は、後の挿入で
 リサイズが起きるまで集合の以前のサイズに比例した時間がかかり、1 回の `pop()` も同様になり得ます。
 `len()` とメンバーシップ判定は影響を受けません。`&=` とそのメソッドは常にコンパクトなテーブルを残します。
+
+### オブジェクトプロトコル
+
+| 操作 | 時間 | 空間 | 備考 |
+|-----------|------|-------|-------|
+| `s.name`, `set.__getattribute__(name)` | O(1) | O(1) | |
+| `repr(s)`, `str(s)`, `set.__repr__()` | O(w) | O(w) | w = 結果の長さ。加えて各要素の `repr()`。自身の要素を経由して再び現れた集合は `set(...)` と表示される |
+| `sys.getsizeof(s)`, `set.__sizeof__()` | O(1) | O(1) | 数えるのはテーブルで、それが参照する要素は含まない |
+| `set.__reduce__()` | O(n) | O(n) | `(type(s), (list(s),), state)` を返す。集合を作り直すための n 要素の新しいリストを含む |
+| `set[int]`, `set.__class_getitem__(item)` | O(1) | O(1) | 型アノテーション用の `types.GenericAlias` |
 
 ## 集合演算
 

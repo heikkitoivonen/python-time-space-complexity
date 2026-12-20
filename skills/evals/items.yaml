@@ -835,8 +835,8 @@
   source:
     page: docs/builtins/set.md
     row: >-
-      | `s.intersection(other)`, `s & other` | O(min(n,m)); O(m) if `other` is not a set
-      | O(min(n,m)) |
+      | `s.intersection(other)`, `s & other`, `set.__and__(other)` | O(min(n,m)); O(m) if
+      `other` is not a set | O(min(n,m)) |
 
 - id: set-difference
   stratum: tail
@@ -847,7 +847,9 @@
   space: {key: "O(n)"}
   source:
     page: docs/builtins/set.md
-    row: "| `s.difference(other)`, `s - other` | O(n); O(n+m) if `other` is not a set | O(n) |"
+    row: >-
+      | `s.difference(other)`, `s - other`, `set.__sub__(other)` | O(n); O(n+m) if `other` is
+      not a set | O(n) |
 
 - id: list-del-slice
   stratum: tail
