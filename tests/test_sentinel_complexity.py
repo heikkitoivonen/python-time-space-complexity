@@ -19,9 +19,10 @@ Measurement scope:
   distinct and unequal; `s == other` is asserted to call the other operand's
   `__eq__` exactly once and return its answer. `hash(s)` is asserted equal to
   `object.__hash__(s)`, and `bool(s)` `True`.
-* `__name__` is asserted read-only and `__module__` writable; pointing
-  `__module__` at a module without the name makes pickling raise
-  `PicklingError`.
+* `__name__` is asserted read-only and `__module__` writable: a sentinel
+  that a registered module holds under its name round-trips through pickle,
+  and pointing its `__module__` at a module without the name makes pickling
+  raise `PicklingError`.
 * `copy.copy()` and `copy.deepcopy()` are asserted to return `s` itself, and
   a pickle round trip to return it for a module-level sentinel and for a
   class-level one named by its qualified name; one that no module holds under
@@ -30,11 +31,35 @@ Measurement scope:
   not imported the module, importing it. A pickled `object()` is asserted to
   load as a different object.
 * `s | U` and `U | s` over unions of u = 10 and 1,000 classes whose
-  metaclass counts `__hash__`: the count is the same for both orders, at
-  least u, and exactly 100 times larger for the 100 times larger union.
-  `s | s` is asserted to be `s`, and `typing.get_args(int | s)` to be
-  `(int, s)`.
+  metaclass counts `__hash__`: the count is at least u and exactly 100 times
+  larger for the 100 times larger union, in both operand orders, and the
+  same for both orders at u = 100. Over unions of 50 and 500 classes whose
+  metaclass counts `__eq__` and either gives every class one hash or makes
+  them unhashable, the 10 times larger union makes between 50 and 200 times
+  the comparisons in both orders; with distinct hashes, 500 members make
+  none in either order. `s | s` is asserted to be `s`, and
+  `typing.get_args(int | s)` to be `(int, s)`.
 * Subclassing `sentinel` is asserted to raise `TypeError`.
+* Each dunder called directly matches its operator row: `__repr__()` is the
+  stored string itself; `__eq__()` is `True` for the sentinel itself and
+  `NotImplemented` for another sentinel of the same name, `1` and `None`, and
+  `__ne__()` is `False` and `NotImplemented` for the same operands; `s != x`
+  returns what `x.__ne__` returns when that method answers.
+  `__lt__()`, `__le__()`, `__gt__()` and `__ge__()` return `NotImplemented`
+  for the sentinel itself, another sentinel and `1`; `<` raises `TypeError`
+  and returns what a reflected `__gt__` answers. `__hash__()` equals
+  `object.__hash__()`, `__copy__()` and `__deepcopy__({})` return the
+  sentinel, and `__reduce__()` returns its `__name__` object.
+  `__or__()` and `__ror__()` build a union holding the sentinel for a class,
+  a class with a custom metaclass, `None`, another sentinel, a union,
+  `list[int]`, and a `typing.TypeAliasType` made by a `type` statement and
+  by calling it, and return `NotImplemented` for `1`, `'x'`,
+  `typing.List[int]` and a `TypeVar`; `s | 1` and `1 | s` raise
+  `TypeError`, while `s | typing.List[int]` and `typing.List[int] | s` are
+  built by `typing`.
+* The dunders the audit gates for `sentinel` are asserted to be the thirteen
+  that `TestEveryDunderHasItsOwnMention` lists, each covered on the page only
+  by its own `sentinel.__x__(` mention.
 * Every fenced Python block runs in its own subprocess, and a mutated
   assertion in one of them is asserted to fail.
 
@@ -43,10 +68,11 @@ Not settled here:
 * The O(k) pickling bound is read from Modules/_pickle.c's `save_global`,
   which writes the module and qualified name and walks the dotted name on
   load; the tests check what is written, not how its cost grows with k.
-* Hashing and comparing union members is treated as O(1); a member whose
-  `__hash__` is costly adds that cost u times over, and members whose hashes
-  collide cost what the set's probing does. Unhashable members, which the union
-  builder compares in a list instead, are not varied.
+* Hashing and comparing union members is treated as O(1); members with a
+  costly `__hash__` or `__eq__` add that cost for every call the build makes.
+  Hashes that collide only in part are not varied. The distinct-hash case
+  relies on the identity hashes of live classes differing, which
+  `_Py_HashPointer` guarantees; the test does not check them.
 * The type is new in Python 3.15, so this file skips on earlier versions.
 """
 
@@ -65,6 +91,8 @@ import typing
 from typing import Any
 
 import pytest
+
+from scripts import audit_documentation as audit
 
 if sys.version_info < (3, 15):
     pytest.skip("version: sentinel is new in Python 3.15", allow_module_level=True)
@@ -97,6 +125,42 @@ class CountingMeta(type):
 def union_of(size: int) -> Any:
     classes = tuple(CountingMeta(f"Member{i}", (), {}) for i in range(size))
     return typing.Union[classes]  # noqa: UP007 - a union of runtime classes
+
+
+class ComparingMeta(type):
+    """A metaclass whose instances count every `==` taken of them."""
+
+    comparisons = 0
+
+    def __eq__(cls, other: object) -> bool:
+        ComparingMeta.comparisons += 1
+        return cls is other
+
+    __hash__ = type.__hash__
+
+
+class CollidingMeta(ComparingMeta):
+    """Every instance hashes alike."""
+
+    def __hash__(cls) -> int:
+        return 1
+
+
+class UnhashableMeta(ComparingMeta):
+    """No instance can be hashed."""
+
+    __hash__ = None  # type: ignore[assignment]
+
+
+def comparisons_for(meta: type, size: int, *, sentinel_first: bool) -> int:
+    classes = tuple(meta(f"Member{i}", (), {}) for i in range(size))
+    members = typing.Union[classes]  # noqa: UP007 - a union of runtime classes
+    mark = sentinel("MARK")
+    ComparingMeta.comparisons = 0
+    result = mark | members if sentinel_first else members | mark
+    counted = ComparingMeta.comparisons
+    assert len(typing.get_args(result)) == size + 1
+    return counted
 
 
 class TestConstructionKeepsWhatItIsGiven:
@@ -181,6 +245,17 @@ class TestIdentityAndEquality:
         assert MODULE_LEVEL == Agreeable()
         assert calls == 1
 
+    def test_the_other_operand_s_ne_can_answer(self) -> None:
+        answer = object()
+
+        class Different:
+            def __ne__(self, other: object) -> Any:
+                return answer
+
+            __hash__ = object.__hash__
+
+        assert (MODULE_LEVEL != Different()) is answer
+
     def test_hash_is_the_identity_hash(self) -> None:
         assert hash(MODULE_LEVEL) == object.__hash__(MODULE_LEVEL)
         assert {MODULE_LEVEL: 1}[MODULE_LEVEL] == 1
@@ -198,8 +273,16 @@ class TestAttributes:
         with pytest.raises(AttributeError):
             made.__name__ = "OTHER"
 
-    def test_module_can_be_reassigned_and_pickling_follows_it(self) -> None:
+    def test_module_can_be_reassigned_and_pickling_follows_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        home = types.ModuleType("sentinel_home")
         made = sentinel("MODULE_LEVEL")
+        made.__module__ = "sentinel_home"
+        home.MODULE_LEVEL = made  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "sentinel_home", home)
+        assert pickle.loads(pickle.dumps(made)) is made
+
         made.__module__ = "types"
         assert made.__module__ == "types"
         assert not hasattr(types, "MODULE_LEVEL")
@@ -291,6 +374,21 @@ class TestUnionHashesEachMember:
         assert small >= 10
         assert large == small * 100, f"10 members took {small} hashes, 1,000 took {large}"
 
+    @pytest.mark.parametrize("sentinel_first", [True, False])
+    @pytest.mark.parametrize("meta", [CollidingMeta, UnhashableMeta])
+    def test_the_worst_case_build_is_quadratic(self, meta: type, sentinel_first: bool) -> None:
+        small = comparisons_for(meta, 50, sentinel_first=sentinel_first)
+        large = comparisons_for(meta, 500, sentinel_first=sentinel_first)
+
+        assert small > 0
+        assert small * 50 < large < small * 200, (
+            f"50 members took {small} comparisons, 500 took {large}"
+        )
+
+    @pytest.mark.parametrize("sentinel_first", [True, False])
+    def test_distinct_hashes_need_no_comparisons(self, sentinel_first: bool) -> None:
+        assert comparisons_for(ComparingMeta, 500, sentinel_first=sentinel_first) == 0
+
     def test_both_orders_cost_the_same(self) -> None:
         assert self.hashes_for(100, sentinel_first=True) == self.hashes_for(
             100, sentinel_first=False
@@ -315,6 +413,151 @@ class TestTheTypeIsClosed:
         assert type(MODULE_LEVEL) is sentinel
         assert isinstance(MODULE_LEVEL, sentinel)
         assert not isinstance(object(), sentinel)
+
+
+CUSTOM = CountingMeta("Custom", (), {})
+OTHER = sentinel("OTHER")
+
+
+class TestDundersMatchTheirOperators:
+    """Each dunder called directly answers as its operator row says."""
+
+    def test_repr_returns_the_stored_string(self) -> None:
+        name = "".join(["DIR", "ECT"])
+        text = "".join(["<", "direct", ">"])
+
+        assert sentinel(name).__repr__() is name
+        assert sentinel(name, repr=text).__repr__() is text
+
+    def test_eq_and_ne_answer_only_for_the_sentinel_itself(self) -> None:
+        mark = sentinel("MARK")
+
+        assert mark.__eq__(mark) is True
+        assert mark.__ne__(mark) is False
+        for other in (sentinel("MARK"), 1, None):
+            assert mark.__eq__(other) is NotImplemented
+            assert mark.__ne__(other) is NotImplemented
+
+    @pytest.mark.parametrize("dunder", ["__lt__", "__le__", "__gt__", "__ge__"])
+    def test_ordering_dunders_return_not_implemented(self, dunder: str) -> None:
+        mark = sentinel("MARK")
+        for other in (mark, sentinel("MARK"), 1):
+            assert getattr(mark, dunder)(other) is NotImplemented
+
+    def test_ordering_raises_unless_the_other_operand_answers(self) -> None:
+        class Above:
+            def __gt__(self, other: object) -> str:
+                return "answered"
+
+        with pytest.raises(TypeError, match="not supported"):
+            _ = MODULE_LEVEL < MODULE_LEVEL
+        with pytest.raises(TypeError, match="not supported"):
+            _ = MODULE_LEVEL >= 1
+        assert (MODULE_LEVEL < Above()) == "answered"
+
+    def test_hash_is_object_s(self) -> None:
+        assert MODULE_LEVEL.__hash__() == object.__hash__(MODULE_LEVEL)
+
+    def test_copy_dunders_return_the_sentinel(self) -> None:
+        assert MODULE_LEVEL.__copy__() is MODULE_LEVEL
+        assert MODULE_LEVEL.__deepcopy__({}) is MODULE_LEVEL
+
+    def test_reduce_returns_the_name_itself(self) -> None:
+        name = "".join(["RED", "UCED"])
+        made = sentinel(name)
+
+        assert made.__reduce__() is made.__name__ is name
+
+    @pytest.mark.parametrize(
+        ("other", "members"),
+        [
+            (int, (int,)),
+            (CUSTOM, (CUSTOM,)),
+            (None, (type(None),)),
+            (OTHER, (OTHER,)),
+            (int | str, (int, str)),
+            (list[int], (list[int],)),
+        ],
+        ids=["class", "metaclass", "None", "sentinel", "union", "generic-alias"],
+    )
+    def test_or_dunders_build_a_union(self, other: Any, members: tuple[Any, ...]) -> None:
+        built = MODULE_LEVEL.__or__(other)
+        reflected = MODULE_LEVEL.__ror__(other)
+
+        assert isinstance(built, typing.Union)
+        assert typing.get_args(built) == (MODULE_LEVEL, *members)
+        assert isinstance(reflected, typing.Union)
+        assert typing.get_args(reflected) == (*members, MODULE_LEVEL)
+
+    def test_or_dunders_accept_a_type_alias(self) -> None:
+        alias_type = vars(typing)["TypeAliasType"]
+        namespace: dict[str, Any] = {}
+        exec("type Alias = int", namespace)
+
+        for alias in (namespace["Alias"], alias_type("Direct", int)):
+            built = MODULE_LEVEL.__or__(alias)
+            reflected = MODULE_LEVEL.__ror__(alias)
+
+            assert type(alias) is alias_type
+            assert isinstance(built, typing.Union)
+            assert typing.get_args(built) == (MODULE_LEVEL, alias)
+            assert isinstance(reflected, typing.Union)
+            assert typing.get_args(reflected) == (alias, MODULE_LEVEL)
+
+    @pytest.mark.parametrize(
+        "other",
+        [1, "x", typing.List[int], typing.TypeVar("T")],  # noqa: UP006 - typing's own alias
+        ids=["int", "str", "typing-alias", "typevar"],
+    )
+    def test_or_dunders_refuse_anything_else(self, other: Any) -> None:
+        assert not isinstance(other, types.GenericAlias)
+        assert MODULE_LEVEL.__or__(other) is NotImplemented
+        assert MODULE_LEVEL.__ror__(other) is NotImplemented
+
+    def test_or_raises_unless_the_other_operand_answers(self) -> None:
+        with pytest.raises(TypeError, match="unsupported operand"):
+            _ = MODULE_LEVEL | 1
+        with pytest.raises(TypeError, match="unsupported operand"):
+            _ = 1 | MODULE_LEVEL
+        alias = typing.List[int]  # noqa: UP006 - typing's own alias answers `|`
+        assert not isinstance(alias, types.GenericAlias)
+        assert typing.get_args(MODULE_LEVEL | alias) == (MODULE_LEVEL, alias)
+        assert typing.get_args(alias | MODULE_LEVEL) == (alias, MODULE_LEVEL)
+
+
+class TestEveryDunderHasItsOwnMention:
+    """Each dunder the audit gates for `sentinel` is covered by the page only
+    through its own `sentinel.__x__(` mention."""
+
+    def test_sentinel_is_gated_for_every_dunder_it_defines(self) -> None:
+        expected = {
+            "__copy__",
+            "__deepcopy__",
+            "__eq__",
+            "__ge__",
+            "__gt__",
+            "__hash__",
+            "__le__",
+            "__lt__",
+            "__ne__",
+            "__or__",
+            "__reduce__",
+            "__repr__",
+            "__ror__",
+        }
+
+        assert "builtins.sentinel" in audit.DUNDER_MODULES
+        assert audit.audited_dunders(sentinel) == expected
+
+    @pytest.mark.parametrize("dunder", sorted(audit.audited_dunders(sentinel)))
+    def test_the_page_covers_it_only_through_its_own_mention(self, dunder: str) -> None:
+        name = f"builtins.sentinel.{dunder}"
+        text = PAGE.read_text(encoding="utf-8")
+        removed = text.replace(f"`sentinel.{dunder}(", "`removed(")
+
+        assert removed != text, f"sentinel.{dunder}() is not on the sentinel page"
+        assert audit.documents_name(text, "builtins", name, dedicated=True)
+        assert not audit.documents_name(removed, "builtins", name, dedicated=True)
 
 
 def _blocks() -> list[tuple[int, str]]:
@@ -374,4 +617,6 @@ class TestDocumentedExamples:
         mutated = source.replace("MISSING | MISSING is MISSING", "MISSING | MISSING is int", 1)
 
         assert mutated != source, f"the mutation matched nothing in {PAGE.name}:{line}"
-        assert _run_block(mutated, tmp_path).returncode != 0
+        result = _run_block(mutated, tmp_path)
+        assert result.returncode != 0
+        assert "AssertionError" in result.stderr
