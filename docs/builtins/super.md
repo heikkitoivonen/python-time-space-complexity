@@ -9,11 +9,17 @@ goes through a per-class cache and costs O(1) once cached, however deep the hier
 `super().name` scans the MRO tuple from the front: first to find the starting class, then through
 each later class's `__dict__` until one defines the name.
 
-`d` is the classes in the MRO the lookup uses: `type(obj).__mro__`, or `obj.__mro__` when `obj` is a
-class. Positions in it count from 1. `s` is the position of the starting class, the class `super()`
-was called in or the one passed as its first argument. `p` is the position where the lookup stops:
-the class that defines the name, or `d` when none does; `s <= p <= d`. Name hashing is treated as
-O(1), and a found descriptor's `__get__` and the method that is then called cost what they do.
+`d` is the classes in the MRO the lookup uses: `obj.__mro__` when `obj` is a class derived from the
+starting class, as a classmethod's `cls` is, and `type(obj).__mro__` otherwise. Positions in it
+count from 1. `s` is the position of the starting class, the class `super()` was called in or the
+one passed as its first argument. `p` is the position where the lookup stops: the class that
+defines the name, or `d` when none does; `s <= p <= d`. When `obj` is a class not derived from the
+starting class, as a metaclass method's `cls` is not, the check first scans all of `obj.__mro__`,
+adding its length to every operation that creates or binds the proxy. An object that passes the
+check only through its `__class__` attribute, as a proxy may, is outside these bounds. Name hashing
+is treated as O(1), as is the zero-argument form's search of its function's free variables for
+`__class__`, fixed per function; a found descriptor's `__get__` and the method that is then called
+cost what they do.
 
 ## Complexity Reference
 
@@ -25,15 +31,24 @@ O(1), and a found descriptor's `__get__` and the method that is then called cost
 | `super(cls, obj)` | O(s) | O(1) | `obj` is an instance of `cls` or a subclass of it; any other object except `None` raises `TypeError` |
 | `super(cls)`, `super(cls, None)` | O(1) | O(1) | Unbound: holds no object, so looking up a method of `cls`'s bases raises `AttributeError` |
 | `super()` in a function with no arguments, or outside a class body | O(1) | O(1) | Raises `RuntimeError`, as in a `staticmethod` that takes no arguments |
+| `super(cls).__get__(obj)`, `super.__get__(instance, owner=None)` | O(s) | O(1) | Binds an unbound `super`, as reading one stored as a class attribute does: a new `super(cls, obj)`, after the same check and its `TypeError`. Returns itself when already bound or `obj` is `None`; `__get__(None)` with no owner raises `TypeError`. On a subclass of `super`, calls `type(proxy)(cls, obj)` |
 
 ### Attribute lookup
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `super().name`, `super(cls, obj).name` | O(p) | O(1) | Not cached: scans the MRO to the starting class, then each later class's `__dict__` until one defines `name`, and binds what it finds with `__get__` |
+| `super().name`, `super(cls, obj).name`, `super.__getattribute__(name)` | O(p) | O(1) | Not cached: scans the MRO to the starting class, then each later class's `__dict__` until one defines `name`, and binds what it finds with `__get__`. Reads class `__dict__`s only, so a name set on the instance itself is not found |
 | `super().name`, `name` not defined after the starting class | O(d) | O(1) | Scans to the end of the MRO, then the `super` object's own attributes such as `__self__`; anything else raises `AttributeError` |
+| `super().__class__` | O(s) | O(1) | Creating the `super` object; `__class__` is the proxy's own class, `super`, never the instance's |
+| `super(cls).name`, unbound | O(1) | O(1) | Skips the MRO: finds only the `super` object's own attributes, such as `__thisclass__` and `__get__`; anything else raises `AttributeError` |
 | `super().name = value`, `del super().name` | O(s) | O(1) | Creating the `super` object, then `AttributeError`: it cannot assign or delete through the MRO |
 | `Parent.method(self)` | O(1) | O(1) | An ordinary class attribute, cached per class; it names one class and does not follow the instance's MRO |
+
+### Representing a super object
+
+| Operation | Time | Space | Notes |
+|-----------|------|-------|-------|
+| `repr(proxy)`, `str(proxy)`, `super.__repr__()` | O(n) | O(n) | n = characters in the two class names. `<super: <class 'Child'>, <Child object>>`, naming `__thisclass__` and `__self_class__`, also when bound to a class; `<super: <class 'Child'>, NULL>` when unbound. Calls no `repr()`; `super().__repr__()` in a method is a lookup instead, and runs the next class's `__repr__` on the instance |
 
 ## Calling the Next Method
 
@@ -247,6 +262,39 @@ except AttributeError:
 else:
     raise AssertionError("expected AttributeError")
 assert child.value == 10
+```
+
+### Binding and Printing a super Object
+
+`repr()` of a `super` object names its two classes and calls nothing, so it does not reach a
+parent's `__repr__`: `super().__repr__()` does. An unbound `super(cls)` is bound with `__get__`,
+which checks the object's MRO the way `super(cls, obj)` does.
+
+```python
+class Base:
+    def greet(self):
+        return "base"
+
+    def __repr__(self):
+        return "Base()"
+
+class Child(Base):
+    def proxy(self):
+        return super()
+
+    def __repr__(self):
+        return "Child of " + super().__repr__()  # Runs Base.__repr__ on self
+
+child = Child()
+assert repr(child) == "Child of Base()"
+assert repr(child.proxy()) == "<super: <class 'Child'>, <Child object>>"  # O(n) - two names
+assert child.proxy().__class__ is super
+
+unbound = super(Child)
+assert repr(unbound) == "<super: <class 'Child'>, NULL>"
+bound = unbound.__get__(child)  # O(s) - checks child's MRO for Child
+assert bound.greet() == "base"
+assert unbound.__get__(None, Child) is unbound
 ```
 
 ## Common Patterns
