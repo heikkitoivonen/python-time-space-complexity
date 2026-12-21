@@ -4,11 +4,21 @@ The `zip()` function combines elements from multiple iterables into tuples.
 
 ## Complexity Analysis
 
-| Case | Time | Space | Notes |
-|------|------|-------|-------|
-| Creating iterator | O(1) | O(1) | Just creates iterator |
-| Consuming iterator | O(n) | O(1) per tuple | n = items; creates tuples lazily |
-| With unequal lengths | O(n) | O(n) | Stops at shortest iterable |
+k is the number of iterables and n the number of tuples the `zip` yields, which for independent
+inputs is the length of the shortest. Each `iter()` or `next()` call on an input counts as one
+step; what an input's own iterator does in that call is on top.
+
+| Operation | Time | Space | Notes |
+|-----------|------|-------|-------|
+| `zip(*iterables, strict=False)` | O(k) | O(k) | Calls `iter()` on each iterable; takes no item |
+| `iter()` on a `zip`, `zip.__iter__()` | O(1) | O(1) | Returns the `zip` itself |
+| `next()` on a `zip`, `zip.__next__()` | O(k) | O(k) | Takes one item from each input in order; refills the one tuple the `zip` keeps instead of building a new one whenever the caller has let go of it |
+| Iterating a `zip` to the end | O(n·k) | O(k) | Stops at the first input that runs out; the items already taken from the inputs before it in that step are not yielded |
+| `list(zip(...))` | O(n·k) | O(n·k) | The list holds n tuples of k items |
+| Iterating a `zip(..., strict=True)` to the end | O(n·k) | O(k) | For unequal lengths, raises `ValueError` naming the argument that is shorter or longer, taking at most one more item from each input to find out |
+| Attribute lookup on a `zip`, `zip.__getattribute__(name)` | O(1) | O(1) | |
+| `zip.__reduce__()` | O(1) | O(1) | Returns `(zip, iterators)`, where `iterators` is the zip's own tuple of its inputs' iterators, not a copy, plus a third item `True` for a strict `zip`; see [Copying and Pickling](#copying-and-pickling) |
+| `zip.__setstate__(state)` | O(1) | O(1) | Sets the `strict` flag from the truth of `state`, which is how a copied or unpickled strict `zip` stays strict |
 
 ## Basic Usage
 
@@ -19,6 +29,7 @@ The `zip()` function combines elements from multiple iterables into tuples.
 list1 = [1, 2, 3]
 list2 = ['a', 'b', 'c']
 zipped = zip(list1, list2)  # Iterator
+assert iter(zipped) is zipped  # O(1) - a zip is its own iterator
 
 # O(n) - consumed when needed
 result = list(zipped)
@@ -55,6 +66,47 @@ zipped = zip(list1, list2)
 result = list(zipped)
 # [(1, 'a'), (2, 'b'), (3, 'c')]
 # Elements 4, 5 are ignored
+```
+
+Each step takes from the inputs in order, so when a later input runs out, the item already taken
+from each input before it is lost. Put the input that may be shortest first if you need the
+others afterwards.
+
+```python
+longer = iter([1, 2, 3])
+assert list(zip(longer, [10, 20])) == [(1, 10), (2, 20)]
+assert list(longer) == []  # 3 was taken in the last step and discarded
+
+longer = iter([1, 2, 3])
+assert list(zip([10, 20], longer)) == [(10, 1), (20, 2)]
+assert list(longer) == [3]  # the shorter input ran out first
+```
+
+### Checking Lengths with strict=True
+
+With `strict=True`, `zip()` raises `ValueError` instead of stopping quietly when the inputs' lengths
+differ. It finds out as it goes, so the error comes after every tuple up to the shortest input's
+end has been produced, and it takes at most one more item from each input.
+
+```python
+names = ["Alice", "Bob", "Charlie"]
+ages = [30, 25]
+
+assert list(zip(names, ages)) == [("Alice", 30), ("Bob", 25)]  # "Charlie" is dropped
+
+try:
+    list(zip(names, ages, strict=True))  # O(n·k)
+except ValueError as exc:
+    assert str(exc) == "zip() argument 2 is shorter than argument 1"
+else:
+    raise AssertionError("strict=True accepted unequal lengths")
+
+try:
+    list(zip(ages, names, strict=True))
+except ValueError as exc:
+    assert str(exc) == "zip() argument 2 is longer than argument 1"
+else:
+    raise AssertionError("strict=True accepted unequal lengths")
 ```
 
 ## Performance Patterns
@@ -103,13 +155,14 @@ matrix = [
 
 # O(n*m) - consumes all
 transposed = list(zip(*matrix))
-# [(1, 4, 7), (2, 5, 8), (3, 6, 9)]
+assert transposed == [(1, 4, 7), (2, 5, 8), (3, 6, 9)]
 
-# Equivalent to:
+# The same values as lists instead of tuples:
 transposed = [
     [matrix[i][j] for i in range(len(matrix))]
     for j in range(len(matrix[0]))
 ]
+assert transposed == [[1, 4, 7], [2, 5, 8], [3, 6, 9]]
 ```
 
 ### Pairing with Indices
@@ -120,9 +173,11 @@ items = ['a', 'b', 'c']
 for index, item in enumerate(items):
     print(index, item)
 
-# Less efficient alternative
+# The same pairs, spelled longer
 for i, item in zip(range(len(items)), items):
-    print(i, item)  # Slower due to range + len
+    print(i, item)
+
+assert list(zip(range(len(items)), items)) == list(enumerate(items))
 ```
 
 ### Creating Dictionaries
@@ -152,9 +207,9 @@ items = [1, 2, 3, 4, 5, 6]
 grouped = list(zip(items[::2], items[1::2]))
 # [(1, 2), (3, 4), (5, 6)]
 
-# More efficient with itertools
-from itertools import zip_longest
-grouped = list(zip_longest(iter(items), iter(items)))
+# Without slicing: one iterator shared by both arguments
+it = iter(items)
+assert list(zip(it, it)) == grouped == [(1, 2), (3, 4), (5, 6)]
 ```
 
 ### Sliding Window
@@ -173,10 +228,10 @@ windows = list(zip(items, items[1:]))
 ### Unzipping
 
 ```python
-# O(n) - unzip using zip again
+# O(p) for p pairs - unzip using zip again
 zipped = [(1, 'a'), (2, 'b'), (3, 'c')]
 
-# O(n) - unzip with zip(*...)
+# O(p) - zip(*...) takes the p pairs as p inputs
 list1, list2 = zip(*zipped)
 # list1 = (1, 2, 3)
 # list2 = ('a', 'b', 'c')
@@ -259,6 +314,53 @@ for a, b in zip(iter1, iter2):
 
 # ❌ Creating list - uses huge memory
 all_pairs = list(zip(range(10**9), range(10**9)))  # Out of memory!
+```
+
+## Copying and Pickling
+
+`zip.__reduce__()` takes no item and copies nothing: it returns the zip's own tuple of iterators,
+so pickling or deep-copying a `zip` costs what pickling or copying each input's iterator costs.
+`copy.copy()` copies none of them. It rebuilds the zip from the same iterators, one `iter()` call
+each, so the copy is a second `zip` over them and each step goes to whichever of the two asks
+first. A `zip` pickles only when every iterator does, so one over a generator does not. A strict
+`zip` stays strict when copied or pickled.
+
+```python
+import copy
+import pickle
+
+left = iter([1, 2, 3, 4])
+right = iter([10, 20, 30, 40])
+pairs = zip(left, right)
+
+cls, iterators = pairs.__reduce__()  # O(1) - the zip's own tuple
+assert cls is zip
+assert iterators[0] is left and iterators[1] is right  # not copies
+assert pairs.__reduce__()[1] is iterators
+
+shallow = copy.copy(pairs)  # O(k) - shares both iterators
+assert next(pairs) == (1, 10)
+assert next(shallow) == (2, 20)  # the copy resumes where pairs stopped
+assert next(pairs) == (3, 30)
+
+restored = pickle.loads(pickle.dumps(pairs))  # pickles both list iterators, and their lists
+assert list(restored) == [(4, 40)]
+assert list(pairs) == [(4, 40)]  # the original is not advanced
+
+try:
+    pickle.dumps(zip((x for x in [1, 2]), [3, 4]))
+except TypeError as exc:
+    assert "generator" in str(exc)
+else:
+    raise AssertionError("a zip over a generator pickled")
+
+checked = zip([1, 2, 3], [4, 5], strict=True)
+try:
+    list(pickle.loads(pickle.dumps(checked)))
+except ValueError as exc:
+    assert "shorter" in str(exc)  # the unpickled zip is strict too
+else:
+    raise AssertionError("the unpickled zip was not strict")
 ```
 
 ## Edge Cases
