@@ -18,13 +18,15 @@ is warm; an uncached lookup costs O(d).
 | `staticmethod(function)` | O(1) | O(1) | Stores `function` without calling it, and copies its `__module__`, `__name__`, `__qualname__` and `__doc__`; any object is accepted, callable or not |
 | `@staticmethod` on a function | O(1) | O(1) | The same as `staticmethod(func)` |
 | `sm.__func__`, `sm.__wrapped__` | O(1) | O(1) | The wrapped object itself |
-| `sm(*args, **kwargs)` | O(1) | O(1) | Plus one call of the wrapped function |
+| `sm(*args, **kwargs)`, `staticmethod.__call__(*args, **kwargs)` | O(1) | O(1) | Plus one call of the wrapped function, with the same arguments |
+| `repr(sm)`, `staticmethod.__repr__()` | O(r) | O(r) | r = characters in the wrapped object's `repr()`, which the text embeds; plus the cost of that call |
+| `staticmethod[T]`, `staticmethod.__class_getitem__(item)` | O(1) | O(1) | Python 3.14+; a `types.GenericAlias` for type annotations |
 
 ### Attribute Access
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `Class.method`, `obj.method` | O(1) | O(1) | Returns the wrapped function itself; no bound method is created |
+| `Class.method`, `obj.method`, `staticmethod.__get__(instance, owner=None)` | O(1) | O(1) | Returns the wrapped function itself whatever the instance and owner; no bound method is created. `None` as the instance with no owner raises `TypeError` |
 | `obj.method(*args)` | O(1) | O(1) | Plus one call of the function, with no `self` or `cls` argument |
 | `obj.method` where a base class defines the static method | O(1) | O(1) | The cached lookup does not grow with d |
 | `obj.method` where `obj.__dict__` has the same name | O(1) | O(1) | The instance entry wins: a static method is a non-data descriptor |
@@ -52,6 +54,7 @@ assert wrapper.__func__ is wrapper.__wrapped__ is Temperature.to_fahrenheit
 assert wrapper.__name__ == "to_fahrenheit"
 assert wrapper.__doc__ == "Convert Celsius to Fahrenheit."
 assert wrapper(37) == 98.6  # The wrapper itself is callable
+assert repr(wrapper) == f"<staticmethod({Temperature.to_fahrenheit!r})>"
 ```
 
 ## Accessing Static Methods
@@ -59,7 +62,8 @@ assert wrapper(37) == 98.6  # The wrapper itself is callable
 ### No Bound Object Is Created
 
 Looking up an ordinary method on an instance builds a new bound method on every access. Looking up a
-static method returns the same function object each time, from the class and from any instance.
+static method calls the wrapper's `staticmethod.__get__()`, which returns the same function object
+each time, from the class and from any instance.
 
 ```python
 class Shapes:
@@ -73,6 +77,8 @@ class Shapes:
 shapes = Shapes()
 assert shapes.square_area is Shapes.square_area  # O(1) - the function itself
 assert shapes.square_area is Shapes.__dict__["square_area"].__func__
+descriptor = Shapes.__dict__["square_area"]
+assert descriptor.__get__(shapes) is shapes.square_area  # O(1) - what the lookup does
 assert shapes.describe is not shapes.describe    # A new bound method each time
 assert shapes.square_area(3) == 9
 ```
