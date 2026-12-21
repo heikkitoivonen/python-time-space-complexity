@@ -1,5 +1,5 @@
 ---
-source_sha: 0f682082c1e815cf6cb74518bbbdc670c90d687d42c87d1afd5e6f989b5ac7c8
+source_sha: c8caad0bdf8fcdaeb57effd5f4591831bdf44b0e5e9680dbf0250d826d141d69
 translated: machine
 ---
 
@@ -21,22 +21,31 @@ vertailu tai hajautus lasketaan O(1):ksi.
 
 | Operaatio | Aika | Tila | Huomiot |
 |-----------|------|-------|-------|
-| `len(t)` | O(1) | O(1) | Pituus on tallennettu monikkoon, sitä ei lasketa |
-| `t[k]` | O(1) | O(1) | Suora indeksointi |
-| `t[i:j]` (viipalointi) | O(j-i) | O(j-i) | Askeleen kanssa O(m); täsmälleen `tuple`-tyyppisen monikon `t[:]` palauttaa `t`:n itsensä |
+| `len(t)`, `tuple.__len__()` | O(1) | O(1) | Pituus on tallennettu monikkoon, sitä ei lasketa |
+| `t[k]`, `tuple.__getitem__(k)` | O(1) | O(1) | Suora indeksointi |
+| `t[i:j]` (viipalointi), `tuple.__getitem__(slice)` | O(j-i) | O(j-i) | Askeleen kanssa O(m); täsmälleen `tuple`-tyyppisen monikon `t[:]` palauttaa `t`:n itsensä |
 | `t.index(x)` | O(n) | O(1) | Lineaarinen haku; `t.index(x, i, j)` hakee vain alueelta `t[i:j]`, O(j-i) |
 | `t.count(x)` | O(n) | O(1) | Lineaarinen läpikäynti |
-| `x in t` (jäsenyys) | O(n) | O(1) | Lineaarinen haku |
+| `x in t` (jäsenyys), `tuple.__contains__(x)` | O(n) | O(1) | Lineaarinen haku |
 | `tuple(t)`, `copy.copy(t)` | O(1) | O(1) | Palauttavat `t`:n itsensä, kun `t` on täsmälleen `tuple`-tyyppinen; monikoilla ei ole `copy()`-metodia |
 | `tuple(iterable)` | O(n) | O(n) | n = iteroitavan tuottamat alkiot; katso [tuple()](tuple_func.md) |
-| `t1 + t2` (yhdistäminen) | O(len(t1)+len(t2)) | O(len(t1)+len(t2)) | |
-| `t * k` (toisto) | O(nk) | O(nk) | k ≤ 0 antaa tyhjän monikon |
-| `t1 == t2` | O(min(len(t1), len(t2))) | O(1) | Vertaa alkioita, vaikka pituudet eroavat; pysähtyy ensimmäiseen erisuureen pariin |
-| `t1 < t2`, `<=`, `>`, `>=` | O(min(len(t1), len(t2))) | O(1) | Pysähtyy ensimmäiseen erisuureen pariin |
+| `t1 + t2` (yhdistäminen), `tuple.__add__(t2)` | O(len(t1)+len(t2)) | O(len(t1)+len(t2)) | `t + ()` ja `() + t` palauttavat `t`:n itsensä, kun `t` on täsmälleen `tuple`-tyyppinen |
+| `t * k`, `k * t` (toisto), `tuple.__mul__(k)`, `tuple.__rmul__(k)` | O(nk) | O(nk) | k ≤ 0 antaa tyhjän monikon; `t * 1` palauttaa `t`:n itsensä, kun `t` on täsmälleen `tuple`-tyyppinen |
+| `t1 == t2`, `t1 != t2`, `tuple.__eq__(t2)`, `tuple.__ne__(t2)` | O(min(len(t1), len(t2))) | O(1) | Vertaa alkioita, vaikka pituudet eroavat; pysähtyy ensimmäiseen erisuureen pariin. Alkio, joka on sama olio kuin vastinparinsa, katsotaan yhtä suureksi kutsumatta sen `==`-vertailua |
+| `t1 < t2`, `<=`, `>`, `>=`, `tuple.__lt__(t2)`, `tuple.__le__(t2)`, `tuple.__gt__(t2)`, `tuple.__ge__(t2)` | O(min(len(t1), len(t2))) | O(1) | Pysähtyy ensimmäiseen erisuureen pariin. Kaikki kuusi vertailun erikoismetodia palauttavat `NotImplemented` ajassa O(1), kun toinen operandi ei ole monikko |
 | `for x in t` (iterointi) | O(n) | O(1) | O(1) askelta kohden |
-| `reversed(t)` | O(1) | O(1) | Laiska iteraattori; sen läpikäynti on O(n) |
+| `iter(t)`, `reversed(t)`, `tuple.__iter__()` | O(1) | O(1) | Laiska iteraattori; sen läpikäynti on O(n) |
 | `min(t)`, `max(t)` | O(n) | O(1) | n-1 vertailua |
-| `hash(t)` | O(n) ensimmäisellä kerralla; sen jälkeen O(1) versiosta 3.14 alkaen | O(1) | 3.11-3.13 laskevat sen joka kutsulla uudelleen; hajautuskelvoton alkio nostaa `TypeError`-poikkeuksen eikä mitään tallenneta |
+| `hash(t)`, `tuple.__hash__()` | O(n) ensimmäisellä kerralla; sen jälkeen O(1) versiosta 3.14 alkaen | O(1) | 3.11-3.13 laskevat sen joka kutsulla uudelleen; hajautuskelvoton alkio nostaa `TypeError`-poikkeuksen eikä mitään tallenneta |
+
+### Olioprotokolla
+
+| Operaatio | Aika | Tila | Huomiot |
+|-----------|------|-------|-------|
+| `t.name`, `tuple.__getattribute__(name)` | O(1) | O(1) | |
+| `repr(t)`, `str(t)`, `tuple.__repr__()` | O(w) | O(w) | w = tuloksen pituus; lisäksi jokaisen alkion `repr()`. Monikko, johon päädytään uudelleen sen oman alkion kautta, näytetään muodossa `(...)` |
+| `tuple.__getnewargs__()` | O(1); aliluokan instanssille O(n) | O(1); aliluokan instanssille O(n) | `(t,)` täsmälleen `tuple`-tyyppiselle monikolle; aliluokan instanssin alkiot kopioidaan tavalliseen monikkoon |
+| `tuple[int]`, `tuple.__class_getitem__(item)` | O(1) | O(1) | `types.GenericAlias` tyyppiannotaatioita varten |
 
 ## Kopiointi palauttaa saman monikon
 

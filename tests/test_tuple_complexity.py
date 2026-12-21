@@ -10,8 +10,10 @@ and a timing ratio.
 
 The rows for `len()`, `t[k]`, `in`, `index()`, `count()`, concatenation,
 slicing and `tuple(list)` are timed by `TestTupleComplexity` in
-tests/test_builtin_complexity.py; this file covers the rest of the table and
-the page's examples.
+tests/test_builtin_complexity.py; this file covers the rest of the table, the
+dunder methods - the exact-tuple shortcuts of `+` and `*`, the comparisons
+refusing a non-tuple, `iter()`, `repr()`, `__getnewargs__()` and
+`tuple[...]` - and the page's examples.
 
 Measurement scope:
 
@@ -27,11 +29,11 @@ Measurement scope:
   `hash()` of 50 counted elements followed by a list raises `TypeError` and
   calls `__hash__` 50 times on each of two attempts, so a failure caches
   nothing.
-* `t1 == t2` on 999 and 1,000 counted elements with an equal prefix makes 999
-  `__eq__` calls, where the same lists make none. `<`, `<=`, `>` and `>=`
+* `t1 == t2` and `t1 != t2` on 999 and 1,000 counted elements with an equal
+  prefix each make 999 `__eq__` calls, where the same lists make none. `<`, `<=`, `>` and `>=`
   between a 10-element tuple and a 1,000-element one sharing its prefix make
   exactly 10 `__eq__` calls. Equal 1,000-element tuples make 1,000; tuples
-  differing at index 5 make 6, and `<` between them makes 6 `__eq__` calls
+  differing at index 5 make 6 under `==` and under `!=`, and `<` between them makes 6 `__eq__` calls
   and one `__lt__`.
 * `t.index(x, i, j)` on 1,000 counted elements, with `x` absent from
   `t[100:110]`, makes exactly 10 `__eq__` calls before raising `ValueError`.
@@ -47,6 +49,40 @@ Measurement scope:
   converting once: from 1,000 to 10,000 items the first must grow more than
   40x (quadratic predicts 100x) and the second less than 40x (linear predicts
   10x).
+* Each dunder named beside an operator in the tuple table is called directly
+  and asserted to give the operator's result. Each dunder the audit gates on
+  the tuple page is asserted to be covered by its own `tuple.__x__(` mention;
+  `__eq__` and `__hash__` are also covered by the examples' class bodies, and
+  each spelling is asserted to cover them without the other.
+* `t + ()`, `() + t`, `t * 1`, `1 * t`, `t[:]` and their dunders return a
+  1,000-element exact tuple itself; for a tuple subclass instance each gives
+  a new, equal plain tuple.
+* The six comparison dunders return `NotImplemented` for a list of 1,000
+  elements equal to the tuple's but distinct from them, and compare none of
+  them; `==` with that list is `False` and `<` raises `TypeError`, also
+  without comparing an element. A tuple subclass is compared, 1,000 `__eq__`
+  calls.
+* Two distinct 1,000-element tuples holding the same counted objects are
+  `==`, `<=` and `>=` with no `__eq__` call, and a tuple holding one NaN
+  object equals a tuple holding that same object, not a tuple holding another
+  NaN.
+* `iter(t)` and `reversed(t)` cost under x5 for 1,000x the length (1,000 and
+  1,000,000 elements), and a hundred live iterators trace under 16 KB on
+  either length.
+* `repr()` of 1,000 elements, each with a distinct five-character repr, calls
+  each one's `__repr__` exactly once, and `str()` and `tuple.__repr__()` give
+  the same text. A tuple whose one element has a 10,000,000-character repr
+  traces between one and three times the whole result's length in bytes. A
+  tuple inside a list inside itself prints as `([(...)],)`.
+* `__getnewargs__()` of a 1,000,000-element exact tuple returns `(t,)` holding
+  `t` itself and traces under 1 KB; of a subclass instance of the same length
+  it returns a one-tuple holding an equal plain tuple and traces more than a
+  pointer per element (8 MB on a 64-bit build).
+* Looking up `t.count` costs under x5 for 1,000x the length.
+  `tuple.__getattribute__()` returns the bound method and raises
+  `AttributeError` for a missing name. `tuple[int]` is a `types.GenericAlias`
+  equal to `tuple.__class_getitem__(int)`, and `__class_getitem__()` of a
+  1,000-item tuple keeps that tuple as `__args__` without copying it.
 * Every fenced Python block runs in its own subprocess, and a mutated
   assertion in one of them is asserted to fail.
 
@@ -57,6 +93,14 @@ Not settled here:
   their own hash, are not varied.
 * `tuple(iterable)` for iterables other than a list is priced on the
   tuple() page and not measured here.
+* The `repr()` row's O(w) time follows from the released
+  Objects/tupleobject.c (`tuple_repr()` appends each element's text once to
+  one Unicode writer); the tests count the reprs called and trace the peak of
+  one long result, but do not time it. Nested tuples were not measured: each
+  nested container's `Py_ReprEnter()` scans the containers already being
+  printed, a nesting-depth term inside that element's own repr().
+* `tuple.__getattribute__` is the tuple's own slot wrapper on 3.11 to 3.13 and
+  `object`'s from 3.14; the tests call it on whichever the interpreter has.
 """
 
 from __future__ import annotations
@@ -65,16 +109,20 @@ import copy
 import pathlib
 import random
 import re
+import struct
 import subprocess
 import sys
 import textwrap
 import time
 import tracemalloc
+import types
 from collections.abc import Callable
 from itertools import islice
 from typing import Any
 
 import pytest
+
+from scripts import audit_documentation as audit
 
 PAGE = pathlib.Path(__file__).parent.parent / "docs" / "builtins" / "tuple.md"
 EXPECTED_BLOCKS = 4
@@ -94,6 +142,16 @@ def best_ns(func: Callable[[], Any], repeats: int = 7, inner: int = 20) -> float
         best = elapsed if best is None else min(best, elapsed)
     assert best is not None
     return best
+
+
+def peak_bytes(func: Callable[[], Any]) -> int:
+    """Peak traced allocation while func runs."""
+    tracemalloc.start()
+    try:
+        func()
+        return tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
 
 
 class Counted:
@@ -259,16 +317,18 @@ class TestComparisonsWalkThePrefix:
     def test_unequal_lengths_still_compare_the_prefix(self) -> None:
         short, long = equals(range(999)), equals(range(1_000))
 
-        Equal.calls = 0
-        assert short != long
-        assert Equal.calls == 999
+        for compare in (lambda: not short == long, lambda: short != long):
+            Equal.calls = 0
+            assert compare()
+            assert Equal.calls == 999
 
     def test_a_list_answers_unequal_lengths_without_comparing(self) -> None:
         short, long = list(equals(range(999))), list(equals(range(1_000)))
 
-        Equal.calls = 0
-        assert short != long
-        assert Equal.calls == 0
+        for compare in (lambda: not short == long, lambda: short != long):
+            Equal.calls = 0
+            assert compare()
+            assert Equal.calls == 0
 
     def test_equal_tuples_compare_every_pair(self) -> None:
         first, second = equals(range(1_000)), equals(range(1_000))
@@ -281,9 +341,10 @@ class TestComparisonsWalkThePrefix:
         first = equals(range(1_000))
         second = equals(range(5)) + equals(range(-1, -996, -1))
 
-        Equal.calls = 0
-        assert first != second
-        assert Equal.calls == 6
+        for compare in (lambda: not first == second, lambda: first != second):
+            Equal.calls = 0
+            assert compare()
+            assert Equal.calls == 6
 
     def test_ordering_compares_the_shorter_length(self) -> None:
         short = equals(range(10))
@@ -452,6 +513,296 @@ class TestBuildingByConcatenationIsQuadratic:
 
         ratio = large_ns / small_ns
         assert ratio < 40, f"10x the items cost x{ratio:.1f}"
+
+
+class Pair(tuple[int, ...]):
+    """A tuple subclass, which the exact-tuple shortcuts do not apply to."""
+
+
+class TestTheOperatorDundersAreTheOperators:
+    """Each dunder named beside an operator in the tuple table does what the operator does."""
+
+    def test_item_access_length_and_membership(self) -> None:
+        data = (0, 1, 2, 3, 4, 5)
+
+        assert tuple.__len__(data) == len(data) == 6
+        assert tuple.__getitem__(data, 2) == data[2] == 2
+        assert tuple.__getitem__(data, slice(1, 4)) == data[1:4] == (1, 2, 3)
+        assert tuple.__contains__(data, 5) and not tuple.__contains__(data, 6)
+
+    def test_concatenation_repetition_and_hash(self) -> None:
+        data = (1, 2)
+
+        assert tuple.__add__(data, (3,)) == data + (3,) == (1, 2, 3)
+        assert tuple.__mul__(data, 3) == data * 3 == tuple.__rmul__(data, 3) == 3 * data
+        assert tuple.__hash__(data) == hash(data)
+
+    def test_iteration_and_comparison(self) -> None:
+        data = (1, 2, 3)
+
+        assert list(tuple.__iter__(data)) == [1, 2, 3]
+        assert tuple.__eq__(data, (1, 2, 3)) is True and tuple.__ne__(data, (1, 2)) is True
+        assert tuple.__lt__(data, (1, 3)) is True and tuple.__le__(data, (1, 2, 3)) is True
+        assert tuple.__gt__(data, (1, 2)) is True and tuple.__ge__(data, (2,)) is False
+
+
+class TestAnExactTupleIsReturnedUnchanged:
+    """`t + ()`, `() + t` and `t * 1` return `t` itself when `t` is an exact
+    tuple, as `t[:]` does; a subclass instance gets a new plain tuple."""
+
+    def test_adding_an_empty_tuple_or_repeating_once_returns_t(self) -> None:
+        data = tuple(range(SMALL))
+
+        assert data + () is data and () + data is data
+        assert tuple.__add__(data, ()) is data and tuple.__add__((), data) is data
+        assert data * 1 is data and 1 * data is data
+        assert tuple.__mul__(data, 1) is data and tuple.__rmul__(data, 1) is data
+        assert tuple.__getitem__(data, slice(None)) is data
+
+    def test_a_subclass_instance_is_copied(self) -> None:
+        pair = Pair((1, 2))
+        results = (
+            pair + (),
+            () + pair,
+            pair * 1,
+            1 * pair,
+            pair[:],
+            tuple.__add__(pair, ()),
+            tuple.__add__((), pair),
+            tuple.__mul__(pair, 1),
+            tuple.__rmul__(pair, 1),
+            tuple.__getitem__(pair, slice(None)),
+        )
+
+        for result in results:
+            assert result is not pair and result == pair and type(result) is tuple
+
+
+COMPARISONS = ("__eq__", "__ne__", "__lt__", "__le__", "__gt__", "__ge__")
+
+
+class TestComparingWithANonTupleIsRefused:
+    """All six comparison dunders return `NotImplemented` in O(1) for an
+    operand that is not a tuple. A 1,000-element tuple is compared with a list
+    of equal but distinct counted elements, so the identity shortcut cannot
+    hide a comparison: every dunder returns `NotImplemented` and no element is
+    compared, `==` is `False`, and `<` raises `TypeError`, also without
+    comparing an element. A tuple subclass is compared element by element."""
+
+    @pytest.mark.parametrize("name", COMPARISONS)
+    def test_each_comparison_returns_not_implemented(self, name: str) -> None:
+        data = equals(range(SMALL))
+        other = list(equals(range(SMALL)))
+        Equal.calls = 0
+
+        assert getattr(tuple, name)(data, other) is NotImplemented
+        assert Equal.calls == 0
+
+    def test_the_operators_compare_no_element(self) -> None:
+        data = equals(range(SMALL))
+        other = list(equals(range(SMALL)))
+        Equal.calls = 0
+
+        assert (data == other) is False
+        with pytest.raises(TypeError, match="'<' not supported"):
+            _ = data < other  # type: ignore[operator]
+        assert Equal.calls == 0
+
+    def test_a_tuple_subclass_is_compared(self) -> None:
+        class Equals(tuple[Equal, ...]):
+            pass
+
+        data = equals(range(SMALL))
+        other = Equals(equals(range(SMALL)))
+        Equal.calls = 0
+
+        assert tuple.__eq__(data, other) is True
+        assert Equal.calls == SMALL
+
+
+class TestIdenticalElementsAreNotCompared:
+    """An element that is the same object as its counterpart is equal without
+    an `__eq__` call: two 1,000-element tuples holding the same counted
+    objects compare equal with no `__eq__` calls, and so does a tuple holding a
+    NaN compared with a copy holding the same NaN object."""
+
+    def test_shared_elements_make_no_eq_call(self) -> None:
+        elements = equals(range(SMALL))
+        other = elements[:-1] + elements[-1:]
+        assert other is not elements
+
+        Equal.calls = 0
+        assert elements == other and not elements != other
+        assert elements <= other and elements >= other
+        assert Equal.calls == 0
+
+    def test_a_shared_nan_is_equal(self) -> None:
+        nan = float("nan")
+        assert nan != nan
+        assert (nan,) == (nan,)
+        assert (nan,) != (float("nan"),)
+
+
+class TestMakingAnIteratorIsConstant:
+    """`iter(t)`, `reversed(t)` | O(1) | O(1): neither walks nor copies the
+    tuple. 1,000x the length is held under x5 in time, and a hundred live
+    iterators trace under 16 KB on either length."""
+
+    @pytest.mark.timing
+    @pytest.mark.parametrize("make", [iter, reversed], ids=["iter", "reversed"])
+    def test_the_cost_does_not_scale_with_the_tuple(self, make: Callable[[Any], Any]) -> None:
+        small = tuple(range(SMALL))
+        large = tuple(range(LARGE))
+
+        small_ns = best_ns(lambda: make(small), inner=10_000)
+        large_ns = best_ns(lambda: make(large), inner=10_000)
+
+        assert large_ns < small_ns * 5, f"{small_ns:.0f}ns vs {large_ns:.0f}ns on 1,000x"
+
+    @pytest.mark.parametrize("make", [iter, reversed], ids=["iter", "reversed"])
+    def test_the_tuple_is_not_copied(self, make: Callable[[Any], Any]) -> None:
+        # A hundred live iterators, so a freelist cannot hide the allocation.
+        small = tuple(range(SMALL))
+        large = tuple(range(LARGE))
+
+        small_peak = peak_bytes(lambda: [make(small) for _ in range(100)])
+        large_peak = peak_bytes(lambda: [make(large) for _ in range(100)])
+
+        assert small_peak < 16_384 and large_peak < 16_384, f"{small_peak} vs {large_peak} bytes"
+
+
+class CountedRepr:
+    """An object whose repr() calls are counted per instance."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.calls = 0
+
+    def __repr__(self) -> str:
+        self.calls += 1
+        return self.text
+
+
+class TestObjectProtocol:
+    """`t.name` | O(1); `repr(t)`, `str(t)` | O(w) | O(w), w = length of the
+    result, plus each element's repr(), with a tuple reached again shown as
+    `(...)`; `__getnewargs__()` | O(1) for an exact tuple, O(n) for a subclass
+    instance; `tuple[int]` | a `types.GenericAlias`."""
+
+    def test_repr_formats_every_element_once(self) -> None:
+        items = tuple(CountedRepr(f"E{i:04d}") for i in range(SMALL))
+
+        text = repr(items)
+
+        assert all(item.calls == 1 for item in items)
+        assert text == "(" + ", ".join(item.text for item in items) + ")"
+        assert tuple.__repr__(items) == str(items) == text
+        assert repr((1,)) == "(1,)" and repr(()) == "()"
+
+    def test_repr_allocates_the_length_of_its_result(self) -> None:
+        data = (CountedRepr("x" * 10_000_000),)
+        width = len(repr(data))
+
+        peak = peak_bytes(lambda: repr(data))
+
+        assert width < peak < 3 * width, f"a {width}-character repr peaked at {peak} bytes"
+
+    def test_repr_shows_a_tuple_reached_again_as_dots(self) -> None:
+        holder: list[Any] = []
+        data = (holder,)
+        holder.append(data)
+
+        assert repr(data) == "([(...)],)"
+
+    def test_getnewargs_wraps_an_exact_tuple_without_copying(self) -> None:
+        data = tuple(range(LARGE))
+        getnewargs = data.__getnewargs__  # pyright: ignore[reportAttributeAccessIssue]
+
+        peak = peak_bytes(getnewargs)
+        args = getnewargs()
+
+        assert args == (data,) and args[0] is data
+        assert peak < 1_000, f"__getnewargs__() of an exact tuple allocated {peak} bytes"
+
+    def test_getnewargs_copies_a_subclass_instance(self) -> None:
+        pair = Pair(range(LARGE))
+        getnewargs = pair.__getnewargs__  # pyright: ignore[reportAttributeAccessIssue]
+
+        peak = peak_bytes(getnewargs)
+        (args,) = getnewargs()
+
+        assert args is not pair and type(args) is tuple and args == pair
+        pointer = struct.calcsize("P")
+        assert peak > pointer * LARGE, f"__getnewargs__() of a subclass allocated {peak} bytes"
+
+    @pytest.mark.timing
+    def test_attribute_lookup_does_not_scale_with_the_tuple(self) -> None:
+        small = tuple(range(SMALL))
+        large = tuple(range(LARGE))
+
+        small_ns = best_ns(lambda: small.count, inner=10_000)
+        large_ns = best_ns(lambda: large.count, inner=10_000)
+
+        assert large_ns < small_ns * 5, f"{small_ns:.0f}ns vs {large_ns:.0f}ns on 1,000x"
+
+    def test_getattribute_finds_the_bound_method(self) -> None:
+        data = (1, 2, 1)
+
+        count = tuple.__getattribute__(data, "count")
+        assert count == data.count and count(1) == 2
+        with pytest.raises(AttributeError):
+            tuple.__getattribute__(data, "missing")
+
+    def test_getattribute_is_tuple_s_own_before_3_14(self) -> None:
+        own = sys.version_info < (3, 14)
+        assert ("__getattribute__" in vars(tuple)) == own
+        assert ("__getattribute__" in audit.audited_dunders(tuple)) == own
+
+    def test_subscripting_the_class_gives_a_generic_alias(self) -> None:
+        alias = tuple[int]
+
+        assert isinstance(alias, types.GenericAlias)
+        assert alias.__origin__ is tuple and alias.__args__ == (int,)
+        assert tuple.__class_getitem__(int) == alias
+
+    def test_class_getitem_keeps_the_argument_tuple(self) -> None:
+        args = (int,) * SMALL
+
+        assert tuple.__class_getitem__(args).__args__ is args
+
+
+# The hash and comparison examples define __eq__ and __hash__, bare mentions
+# the audit also accepts.
+EXAMPLE_MENTIONS = {"__eq__": ("def __eq__(",), "__hash__": ("def __hash__(", "__hash__ = None")}
+
+
+def without(text: str, spellings: tuple[str, ...]) -> str:
+    """The text with every spelling replaced, asserting each one was there."""
+    for spelling in spellings:
+        assert spelling in text, f"the examples no longer contain {spelling!r}"
+        text = text.replace(spelling, "removed")
+    return text
+
+
+@pytest.mark.parametrize("dunder", sorted(audit.audited_dunders(tuple)))
+def test_the_tuple_page_covers_each_dunder_only_through_its_own_mention(dunder: str) -> None:
+    assert "builtins.tuple" in audit.DUNDER_MODULES
+    name = f"builtins.tuple.{dunder}"
+    text = PAGE.read_text(encoding="utf-8")
+    removed = text.replace(f"`tuple.{dunder}(", "`removed(")
+    assert removed != text, f"tuple.{dunder}() is not on the tuple page"
+    if dunder in EXAMPLE_MENTIONS:
+        # The table's mention and the examples' mentions each cover the dunder alone.
+        assert audit.documents_name(removed, "builtins", name, dedicated=True)
+        assert audit.documents_name(
+            without(text, EXAMPLE_MENTIONS[dunder]), "builtins", name, dedicated=True
+        )
+        removed = without(removed, EXAMPLE_MENTIONS[dunder])
+
+    assert audit.documents_name(text, "builtins", name, dedicated=True)
+    assert not audit.documents_name(removed, "builtins", name, dedicated=True)
+    # Another class's dunder does not stand in for it.
+    assert not audit.documents_name(f"`list.{dunder}()`", "builtins", name, dedicated=True)
 
 
 def _blocks() -> list[tuple[int, str]]:

@@ -15,22 +15,31 @@ element counts as O(1).
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `len(t)` | O(1) | O(1) | The length is stored in the tuple, not counted |
-| `t[k]` | O(1) | O(1) | Direct indexing |
-| `t[i:j]` (slicing) | O(j-i) | O(j-i) | With a step, O(m); `t[:]` of an exact tuple returns `t` itself |
+| `len(t)`, `tuple.__len__()` | O(1) | O(1) | The length is stored in the tuple, not counted |
+| `t[k]`, `tuple.__getitem__(k)` | O(1) | O(1) | Direct indexing |
+| `t[i:j]` (slicing), `tuple.__getitem__(slice)` | O(j-i) | O(j-i) | With a step, O(m); `t[:]` of an exact tuple returns `t` itself |
 | `t.index(x)` | O(n) | O(1) | Linear search; `t.index(x, i, j)` searches only `t[i:j]`, O(j-i) |
 | `t.count(x)` | O(n) | O(1) | Linear scan |
-| `x in t` (membership) | O(n) | O(1) | Linear search |
+| `x in t` (membership), `tuple.__contains__(x)` | O(n) | O(1) | Linear search |
 | `tuple(t)`, `copy.copy(t)` | O(1) | O(1) | Return `t` itself when `t` is an exact tuple; tuples have no `copy()` method |
 | `tuple(iterable)` | O(n) | O(n) | n = items the iterable yields; see [tuple()](tuple_func.md) |
-| `t1 + t2` (concatenation) | O(len(t1)+len(t2)) | O(len(t1)+len(t2)) | |
-| `t * k` (repetition) | O(nk) | O(nk) | k ≤ 0 gives an empty tuple |
-| `t1 == t2` | O(min(len(t1), len(t2))) | O(1) | Compares elements even when the lengths differ; stops at the first unequal pair |
-| `t1 < t2`, `<=`, `>`, `>=` | O(min(len(t1), len(t2))) | O(1) | Stops at the first unequal pair |
+| `t1 + t2` (concatenation), `tuple.__add__(t2)` | O(len(t1)+len(t2)) | O(len(t1)+len(t2)) | `t + ()` and `() + t` return `t` itself when `t` is an exact tuple |
+| `t * k`, `k * t` (repetition), `tuple.__mul__(k)`, `tuple.__rmul__(k)` | O(nk) | O(nk) | k ≤ 0 gives an empty tuple; `t * 1` returns `t` itself when `t` is an exact tuple |
+| `t1 == t2`, `t1 != t2`, `tuple.__eq__(t2)`, `tuple.__ne__(t2)` | O(min(len(t1), len(t2))) | O(1) | Compares elements even when the lengths differ; stops at the first unequal pair. An element that is the same object as its counterpart counts as equal without calling its `==` |
+| `t1 < t2`, `<=`, `>`, `>=`, `tuple.__lt__(t2)`, `tuple.__le__(t2)`, `tuple.__gt__(t2)`, `tuple.__ge__(t2)` | O(min(len(t1), len(t2))) | O(1) | Stops at the first unequal pair. All six comparison dunders return `NotImplemented` in O(1) for an operand that is not a tuple |
 | `for x in t` (iteration) | O(n) | O(1) | O(1) per step |
-| `reversed(t)` | O(1) | O(1) | A lazy iterator; walking it is O(n) |
+| `iter(t)`, `reversed(t)`, `tuple.__iter__()` | O(1) | O(1) | A lazy iterator; walking it is O(n) |
 | `min(t)`, `max(t)` | O(n) | O(1) | n-1 comparisons |
-| `hash(t)` | O(n) first call; O(1) after it on 3.14+ | O(1) | 3.11-3.13 recompute it on every call; an unhashable element raises `TypeError` and nothing is cached |
+| `hash(t)`, `tuple.__hash__()` | O(n) first call; O(1) after it on 3.14+ | O(1) | 3.11-3.13 recompute it on every call; an unhashable element raises `TypeError` and nothing is cached |
+
+### Object protocol
+
+| Operation | Time | Space | Notes |
+|-----------|------|-------|-------|
+| `t.name`, `tuple.__getattribute__(name)` | O(1) | O(1) | |
+| `repr(t)`, `str(t)`, `tuple.__repr__()` | O(w) | O(w) | w = length of the result; plus the `repr()` of every element. A tuple reached again through one of its own elements is shown as `(...)` |
+| `tuple.__getnewargs__()` | O(1); O(n) for a subclass instance | O(1); O(n) for a subclass instance | `(t,)` for an exact tuple; a subclass instance's elements are copied into a plain tuple |
+| `tuple[int]`, `tuple.__class_getitem__(item)` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
 
 ## Copying Returns the Same Tuple
 
