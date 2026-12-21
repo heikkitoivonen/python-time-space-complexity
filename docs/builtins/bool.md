@@ -14,13 +14,13 @@ Every operation in the operations tables is O(1) on `bool` operands, which take 
 | `==` | O(1) | O(1) | Equality comparison |
 | `!=` | O(1) | O(1) | Inequality comparison |
 | `<`, `>`, `<=`, `>=` | O(1) | O(1) | Numeric comparison |
-| `&`, `\|`, `^` | O(1) | O(1) | Return a `bool` when both operands are; no short-circuit |
-| `~x` | O(1) | O(1) | Returns the int `-2` or `-1`, not the negation; deprecated since 3.12 |
+| `&`, `\|`, `^`, `bool.__and__(y)`, `bool.__rand__(y)`, `bool.__or__(y)`, `bool.__ror__(y)`, `bool.__xor__(y)`, `bool.__rxor__(y)` | O(1) | O(1) | Return a `bool` when both operands are; no short-circuit. With an int that is not a `bool`, the dunders return what int's do, priced by [int's bitwise rows](int.md#bit-operations). For any other `y` the dunder returns `NotImplemented`, which leaves the operator to `y`'s type |
+| `~x`, `bool.__invert__()` | O(1) | O(1) | Returns the int `-2` or `-1`, not the negation. 3.12+: the dunder emits a `DeprecationWarning`, then returns int's `~x`; before 3.12 `~x` is int's operator |
 | `+`, `-`, `*` | O(1) | O(1) | Int arithmetic; the result is an `int` (`True + True == 2`) |
 | `bool(x)` | O(1) | O(1) | Returns `x` itself when it is a `bool` |
 | `hash(x)` | O(1) | O(1) | Hash value |
 | `int(x)` | O(1) | O(1) | Convert to int |
-| `str(x)` | O(1) | O(1) | String conversion |
+| `str(x)`, `repr(x)`, `bool.__repr__()` | O(1) | O(1) | Returns one stored string, `"True"` or `"False"`; nothing is built |
 
 ## Logical Operations
 

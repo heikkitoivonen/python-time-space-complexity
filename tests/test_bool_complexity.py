@@ -6,9 +6,10 @@ table's operations act on those two values, so their O(1) bounds hold by
 construction: there is no size variable to grow. What the tests settle is what
 the rows and the prose say beyond the bound - which object an operation
 returns, what type it is, how many truth tests and operand evaluations a
-logical operator makes, and that a built-in truth test does not scan its
-operand. Those are observed directly (identity, a counting `__bool__`, a call
-counter); only the built-in truth test needs a stopwatch.
+logical operator makes, that a built-in truth test does not scan its operand,
+and that a bitwise operator with a non-bool int costs what int's does. Those
+are observed directly (identity, a counting `__bool__`, a call counter); only
+the built-in truth test and the mixed bitwise cost need a stopwatch.
 
 Measurement scope:
 
@@ -21,6 +22,26 @@ Measurement scope:
 * mixed operands: `&`, `|`, `^` with a bool and a non-bool int return an int,
   in both operand orders;
 * `~` on a bool warns with DeprecationWarning from 3.12 and is silent before;
+* the dunders the audit gates for bool, which are the methods in `vars(bool)`
+  apart from `__new__`: `__and__`, `__or__`, `__xor__` and their reflected
+  forms, `__repr__`, and `__invert__` from 3.12, run on 3.11.18 and 3.15.2. For every bool pair each bitwise dunder returns the
+  object its operator does, the reflected one with the operands swapped. With
+  a non-bool int - 2, -2, an int subclass instance and a 1,001-bit int - in
+  either role each returns the plain int that int's method gives, and for a
+  float, complex, str, None, Fraction and Decimal it returns NotImplemented
+  while the operator raises TypeError; for an object whose forward and
+  reflected methods return distinct sentinels, the dunder returns
+  NotImplemented, the operator with True on the left returns the reflected
+  method's sentinel, and with True on the right the forward method's. Deferring to int's method is timed for
+  a 1,000,000-digit `y` of all one bits against a 10-digit one, and their
+  negations built before timing: `True | y` and `True ^ y` grow by more than
+  x100 (x2,200 and x2,400 on one aarch64 machine under 3.15.2), as does
+  `True & y` for the negative `y` (x25,000), and `True & y` for the
+  non-negative `y` by less than x5 (x1.0), as int's rows predict for a one-digit operand: O(min(n, m)) for
+  `&` on non-negative operands, O(max(n, m)) otherwise. `bool.__invert__` called
+  directly warns and returns `int.__invert__`'s result; on 3.11 the name
+  resolves to int's own method. `bool.__repr__`, repr() and str() all return
+  the same "True" or "False" object on every call;
 * `and`, `or`, `not`: one truth test of the operand they examine, the right
   operand not evaluated once the left decides, and an operand returned as is;
 * custom objects: `__bool__` is used and `__len__` is not called when both
@@ -54,6 +75,7 @@ Not settled here:
 
 from __future__ import annotations
 
+import operator
 import pathlib
 import re
 import subprocess
@@ -62,8 +84,12 @@ import textwrap
 import timeit
 import warnings
 from collections.abc import Callable
+from decimal import Decimal
+from fractions import Fraction
 
 import pytest
+
+from scripts import audit_documentation as audit
 
 PAGE = pathlib.Path(__file__).parent.parent / "docs" / "builtins" / "bool.md"
 EXPECTED_BLOCKS = 8
@@ -160,6 +186,13 @@ class TestOperatorResults:
     def test_repeated_str_calls_return_the_same_string(self, value: bool) -> None:
         assert str(value) is str(value)
 
+    @pytest.mark.parametrize("value", BOOLS)
+    def test_repr_and_its_dunder_return_the_stored_string(self, value: bool) -> None:
+        stored = str(value)
+        assert repr(value) is stored
+        assert bool.__repr__(value) is stored
+        assert stored == ("True" if value else "False")
+
     @pytest.mark.parametrize(("value", "expected"), [(True, -2), (False, -1)])
     def test_invert_returns_an_int_not_the_negation(self, value: bool, expected: int) -> None:
         with warnings.catch_warnings():
@@ -184,6 +217,140 @@ class TestInvertDeprecation:
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             assert ~value == -2
+
+
+class TestInvertDunder:
+    """Operations table: `bool.__invert__` is 3.12+, warns, then returns int's
+    `~x`."""
+
+    def test_bool_defines_invert_from_3_12(self) -> None:
+        assert ("__invert__" in vars(bool)) == (sys.version_info >= (3, 12))
+        if sys.version_info < (3, 12):
+            assert bool.__invert__ is int.__invert__
+
+    @pytest.mark.skipif(sys.version_info < (3, 12), reason="version: bool.__invert__ is 3.12+")
+    @pytest.mark.parametrize("value", BOOLS)
+    def test_dunder_warns_and_returns_int_s_result(self, value: bool) -> None:
+        with pytest.warns(DeprecationWarning, match="Bitwise inversion"):
+            result = bool.__invert__(value)
+        assert type(result) is int
+        assert result == int.__invert__(int(value))
+
+
+BITWISE_DUNDERS = [
+    ("__and__", operator.and_),
+    ("__or__", operator.or_),
+    ("__xor__", operator.xor),
+]
+
+
+class _Int(int):
+    """An int subclass that is not a bool."""
+
+
+class TestBitwiseDunders:
+    """Operations table: the bitwise dunders return a bool for two bools,
+    int's result for any other int, and NotImplemented for anything else."""
+
+    @pytest.mark.parametrize(("dunder", "op"), BITWISE_DUNDERS)
+    @pytest.mark.parametrize(("a", "b"), PAIRS)
+    def test_dunders_on_two_bools_return_what_the_operator_does(
+        self, dunder: str, op: Callable[[object, object], object], a: bool, b: bool
+    ) -> None:
+        reflected = "__r" + dunder[2:]
+        assert getattr(bool, dunder)(a, b) is op(a, b)
+        assert getattr(bool, reflected)(a, b) is op(b, a)
+
+    @pytest.mark.parametrize(("dunder", "op"), BITWISE_DUNDERS)
+    @pytest.mark.parametrize("value", BOOLS)
+    @pytest.mark.parametrize("other", [2, -2, _Int(6), (1 << 1_000) + 1], ids=repr)
+    def test_a_non_bool_int_gets_int_s_result(
+        self, dunder: str, op: Callable[[object, object], object], value: bool, other: int
+    ) -> None:
+        reflected = "__r" + dunder[2:]
+        expected = getattr(int, dunder)(int(value), int(other))
+        for result in (
+            getattr(bool, dunder)(value, other),
+            getattr(bool, reflected)(value, other),
+            op(value, other),
+            op(other, value),
+        ):
+            assert type(result) is int
+            assert result == expected
+
+    @pytest.mark.parametrize(("dunder", "op"), BITWISE_DUNDERS)
+    @pytest.mark.parametrize("other", [1.5, 1j, "1", None, Fraction(1, 2), Decimal(1)], ids=repr)
+    def test_anything_else_gets_not_implemented(
+        self, dunder: str, op: Callable[[object, object], object], other: object
+    ) -> None:
+        reflected = "__r" + dunder[2:]
+        assert getattr(bool, dunder)(True, other) is NotImplemented
+        assert getattr(bool, reflected)(True, other) is NotImplemented
+        with pytest.raises(TypeError):
+            op(True, other)
+        with pytest.raises(TypeError):
+            op(other, True)
+
+    @pytest.mark.parametrize(("dunder", "op"), BITWISE_DUNDERS)
+    def test_the_operator_falls_back_to_the_other_operand(
+        self, dunder: str, op: Callable[[object, object], object]
+    ) -> None:
+        reflected = "__r" + dunder[2:]
+        forward, backward = object(), object()
+        other = type("Other", (), {dunder: lambda *_: forward, reflected: lambda *_: backward})()
+
+        assert getattr(bool, dunder)(True, other) is NotImplemented
+        assert op(True, other) is backward
+        assert op(other, True) is forward
+
+    @pytest.mark.timing
+    @pytest.mark.parametrize(
+        ("statement", "sign", "grows"),
+        [
+            ("flag | y", 1, True),
+            ("flag ^ y", 1, True),
+            ("flag & y", -1, True),
+            ("flag & y", 1, False),
+        ],
+        ids=["or", "xor", "and-negative", "and"],
+    )
+    def test_a_non_bool_int_is_priced_by_int_s_rows(
+        self, statement: str, sign: int, grows: bool
+    ) -> None:
+        small = {"flag": True, "y": sign * ((1 << (30 * 10)) - 1)}
+        large = {"flag": True, "y": sign * ((1 << (30 * 1_000_000)) - 1)}
+
+        ratio = fastest_ns(statement, large, number=200) / fastest_ns(statement, small, number=200)
+
+        if grows:
+            assert ratio > 100, f"{statement} at 1,000,000 digits costs x{ratio:.1f} 10 digits"
+        else:
+            assert ratio < 5, f"{statement} at 1,000,000 digits costs x{ratio:.1f} 10 digits"
+
+
+class TestEveryDunderHasItsOwnMention:
+    """Each dunder the audit gates for `bool` is covered by the page only
+    through its own `bool.__x__(` mention, not by another class's."""
+
+    def test_bool_is_gated_for_every_dunder_it_defines(self) -> None:
+        expected = {"__and__", "__or__", "__xor__", "__rand__", "__ror__", "__rxor__", "__repr__"}
+        if sys.version_info >= (3, 12):
+            expected.add("__invert__")
+
+        assert "builtins" in audit.DUNDER_MODULES or "builtins.bool" in audit.DUNDER_MODULES
+        assert audit.audited_dunders(bool) == expected
+
+    @pytest.mark.parametrize("dunder", sorted(audit.audited_dunders(bool)))
+    def test_the_page_covers_it_only_through_its_own_mention(self, dunder: str) -> None:
+        name = f"builtins.bool.{dunder}"
+        text = PAGE.read_text(encoding="utf-8")
+        removed = text.replace(f"`bool.{dunder}(", "`removed(")
+
+        assert removed != text, f"bool.{dunder}() is not on the bool page"
+        assert audit.documents_name(text, "builtins", name, dedicated=True)
+        assert not audit.documents_name(removed, "builtins", name, dedicated=True)
+        # Another class's dunder does not stand in for it.
+        assert not audit.documents_name(f"`int.{dunder}()`", "builtins", name, dedicated=True)
 
 
 class TestLogicalOperators:
