@@ -447,7 +447,7 @@ class TestSubscriptingTheClass:
 
 @pytest.mark.parametrize("dunder", sorted(audit.audited_dunders(classmethod)))
 def test_the_page_covers_each_dunder_only_through_its_own_mention(dunder: str) -> None:
-    assert "builtins.classmethod" in audit.DUNDER_MODULES
+    assert "builtins" in audit.DUNDER_MODULES
     name = f"builtins.classmethod.{dunder}"
     text = PAGE.read_text(encoding="utf-8")
     removed = text.replace(f"`classmethod.{dunder}(", "`removed(")

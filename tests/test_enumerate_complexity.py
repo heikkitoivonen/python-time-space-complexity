@@ -458,7 +458,7 @@ def test_the_audit_gates_these_dunders() -> None:
 
 @pytest.mark.parametrize("dunder", sorted(audit.audited_dunders(enumerate)))
 def test_the_page_covers_each_dunder_only_through_its_own_mention(dunder: str) -> None:
-    assert "builtins.enumerate" in audit.DUNDER_MODULES
+    assert "builtins" in audit.DUNDER_MODULES
     name = f"builtins.enumerate.{dunder}"
     text = PAGE.read_text(encoding="utf-8")
     removed = text.replace(f"`enumerate.{dunder}(", "`removed(")

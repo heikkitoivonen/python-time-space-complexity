@@ -114,6 +114,63 @@ Measurement scope:
   the whole of "only the display changes". `from error` is asserted to set
   `__suppress_context__` and still display the cause, which is the
   distinction the page draws between the two links.
+* The dunder rows, run on 3.15.2, 3.14.11, 3.13.18, 3.12.16 and 3.11.18. The
+  set of callable dunders each public exception class defines in its own
+  dict is asserted exactly, per version, so a class gaining or losing one
+  fails loudly: `__getattribute__` on `BaseException` through 3.13 and
+  `__setattr__`/`__delattr__` on 3.11, `NameError.__str__` and
+  `AttributeError.__str__` through 3.13, `AttributeError.__getstate__` and
+  `__reduce__` from 3.12, `BaseExceptionGroup.__repr__` from 3.13.12, 3.14.4
+  and 3.15, `ImportError.__repr__` from 3.15. Each of those is then asserted
+  to appear on the page as `Class.__name__(`. `__init__`, `__new__`,
+  `__hash__` and `__annotate__` are left out of the set, as the audit leaves
+  them out.
+* `str()` is asserted to return a single exact-`str` argument itself, for
+  `BaseException` and `ImportError`, and a copy for a `str` subclass; a
+  counting payload is formatted zero times by construction, once by `str()`
+  of a one-argument error, and once per argument of a three-argument one -
+  by `str()` for the one and by `repr()` for the three, recorded per
+  instance. `ImportError` is asserted to return `msg` itself after `msg` is
+  reassigned away from `args[0]`.
+  `KeyError` is asserted to show `repr(key)` and to format a counting key
+  zero times when raised and caught and again on each of two
+  `format_exception_only()` calls. `repr()` is asserted to omit an `OSError`'s
+  filename and the notes.
+* `__reduce__()` is asserted to return `args` and `__dict__` by identity, a
+  two-item tuple for an instance without a dict, and through `pickle` to
+  carry the notes and drop the traceback, `__cause__` and `__context__`,
+  which `copy.copy()` is asserted to drop as well;
+  `copy.copy()` is asserted to share the `__notes__` list. `__setstate__()`
+  is asserted to call a recording `__setattr__` once per key, in the state's
+  order, for 51 keys, with `args` landing on the attribute rather than in the
+  dict, and to refuse a list. Setting `args` is asserted to keep an exact
+  tuple by identity, to convert a tuple subclass, and to consume a
+  1,000-item generator in full. `AttributeError` (3.12+) is asserted to pickle and copy
+  `name` and the dict but not `obj`, from a state that is not the instance
+  dict; on 3.11 `name` is asserted lost. `ImportError`'s state is asserted
+  to be a copy with `name` and `path` (and `name_from` on 3.12+) when one is
+  set, and the instance dict itself otherwise; `OSError`'s arguments are
+  asserted rebuilt in their three- and five-argument forms, the subclass
+  and filenames to survive pickling, and a `characters_written` set after
+  construction not to; one passed as the third argument is asserted to
+  survive both `pickle` and `copy.copy()`.
+* The Unicode errors' `str()` is asserted to name the bad byte or
+  character, or a span, and is timed over a one-long and a 10,000,000-long
+  `object` for all three classes, where the large one must stay within 5x;
+  a copy of the object would cost thousands of times more. `SyntaxError`'s
+  `str()` is asserted to cut the filename at `os.sep`, for each combination
+  of filename and line number, to leave out a `bool` line number and a
+  `bytes` filename, and to include a 100,000-character filename in full.
+* A group's `str()` is asserted to format none of 1,000 counting leaves and
+  to say "1 sub-exception" for one child. `repr()` is asserted to format all
+  three leaves of a nested tree once each. A group built from a list or a
+  tuple formats nothing at construction; one built from a deque formats
+  every leaf at construction and none in `repr()` on 3.13.12+, 3.14.4+ and
+  3.15+, and the reverse before; `derive()` is asserted to do the same with
+  a deque. Each leaf is recorded by identity, so three calls on one leaf
+  would not pass for one on each. `repr()` of a chain of nested groups is
+  timed at depths 10 and 160, where 16x the text costs more than 40x. `__class_getitem__` is asserted to return
+  a `types.GenericAlias` and to accept a non-class argument.
 * Every fenced Python block runs in its own subprocess with a temporary
   working directory, and a mutated assertion in one of them is asserted to
   fail first.
@@ -131,11 +188,19 @@ Not settled here:
   and holds everything else fixed, which prices the pair.
 * The whole cost of formatting. Two dimensions are timed separately - one
   traceback's depth, and a flat group's width - and nothing combines them. A
-  chain of c exceptions each carrying its own traceback, nested group depth,
-  note and message lengths, and a custom `__str__` are all outside what is
-  measured.
+  chain of c exceptions each carrying its own traceback, nested group depth
+  in `format_exception()`, note and message lengths, and a custom `__str__`
+  are all outside what is measured.
 * `OSError.winerror` and the Windows `errno` values behind it. Only its
   absence is asserted on this platform; no run here reaches the attribute.
+  The `[WinError n]` text of `OSError.__str__()` is asserted on Windows
+  alone, so it is checked by the Windows CI run and skipped here.
+* The O(r) of `str()` and `repr()` is not timed, apart from the nested
+  group chain above. The tests count the payloads they format and compare
+  the text built; how long a given
+  argument's own `repr()` takes is the argument's cost, not the
+  exception's. `__setstate__()`'s O(k) is the counted `setattr()` calls,
+  not a stopwatch.
 * That `MemoryError` instances are pre-allocated. Exhausting memory to
   observe it is not something a test suite should do.
 * `PythonFinalizationError` being raised. It requires an operation blocked
@@ -151,9 +216,13 @@ Not settled here:
 from __future__ import annotations
 
 import builtins
+import collections
+import copy
 import errno
 import gc
+import os
 import pathlib
+import pickle
 import re
 import subprocess
 import sys
@@ -161,6 +230,7 @@ import textwrap
 import time
 import traceback
 import tracemalloc
+import types
 import warnings
 import weakref
 from collections.abc import Callable
@@ -169,7 +239,7 @@ from typing import Any
 import pytest
 
 PAGE = pathlib.Path(__file__).parent.parent / "docs" / "builtins" / "exceptions.md"
-EXPECTED_BLOCKS = 21
+EXPECTED_BLOCKS = 22
 
 
 def best_ns(func: Callable[[], Any], repeats: int = 7, inner: int = 1) -> float:
@@ -603,8 +673,7 @@ class TestOSErrorSplitsItsState:
 class TestAFailedDecodeCopiesItsInput:
     """`UnicodeDecodeError` from `decode()` | O(len(object)) | O(len(object)).
 
-    The one size-dependent bound on the page, and the only claim here that
-    distinguishes a raised exception from a constructed one: built directly
+    The claim here that distinguishes a raised exception from a constructed one: built directly
     from `bytes` the exception references its buffer, raised by `decode()` it
     gets a copy. The identity assertions are what settle that. The linear
     *time* is not separated here into the scan up to the failure and the copy
@@ -1434,6 +1503,607 @@ class TestWarningCategories:
                 warnings.warn("going away", DeprecationWarning, stacklevel=2)
 
         assert caught.value.args == ("going away",)
+
+
+def _group_repr_is_its_own() -> bool:
+    """3.13.12+, 3.14.4+ and 3.15+ give groups a `__repr__` of their own."""
+    return (3, 13, 12) <= sys.version_info[:3] < (3, 14) or sys.version_info[:3] >= (3, 14, 4)
+
+
+def _defined_dunders() -> dict[str, set[str]]:
+    """Callable dunders each public exception class defines in its own dict,
+    apart from the four the audit does not price on a class's page: the
+    constructor's `__init__` and `__new__`, `__hash__` and `__annotate__`."""
+    data = {"__init__", "__new__", "__hash__", "__annotate__"}
+    found: dict[str, set[str]] = {}
+    for name in TestTheHierarchy._public_exception_classes():
+        cls = getattr(builtins, name)
+        if cls.__name__ != name:  # EnvironmentError and IOError are OSError
+            continue
+        own = {
+            key
+            for key, value in vars(cls).items()
+            if key.startswith("__") and key.endswith("__") and key not in data and callable(value)
+        }
+        if own:
+            found[name] = own
+    return found
+
+
+class CountingRepr:
+    """A payload that records, per instance, each `str()` and `repr()` of it."""
+
+    strs: list[int] = []
+    reprs: list[int] = []
+
+    @classmethod
+    def reset(cls) -> None:
+        cls.strs.clear()
+        cls.reprs.clear()
+
+    def __repr__(self) -> str:
+        CountingRepr.reprs.append(id(self))
+        return "CountingRepr()"
+
+    def __str__(self) -> str:
+        CountingRepr.strs.append(id(self))
+        return "counted"
+
+
+class CountingLeaf(ValueError):
+    """A group leaf that records, per instance, each `str()` and `repr()` of it."""
+
+    strs: list[int] = []
+    reprs: list[int] = []
+
+    @classmethod
+    def reset(cls) -> None:
+        cls.strs.clear()
+        cls.reprs.clear()
+
+    def __repr__(self) -> str:
+        CountingLeaf.reprs.append(id(self))
+        return "CountingLeaf()"
+
+    def __str__(self) -> str:
+        CountingLeaf.strs.append(id(self))
+        return "leaf"
+
+
+class TestFormattingAndPickling:
+    """The dunder rows: `str()`, `repr()`, `__reduce__()`, `__setstate__()`,
+    attribute access and `__class_getitem__`, per class that defines them."""
+
+    def test_each_class_defines_the_dunders_the_page_names(self) -> None:
+        version = sys.version_info[:3]
+        expected: dict[str, set[str]] = {
+            "BaseException": {"__reduce__", "__repr__", "__setstate__", "__str__"},
+            "BaseExceptionGroup": {"__class_getitem__", "__str__"},
+            "ImportError": {"__reduce__", "__str__"},
+            "KeyError": {"__str__"},
+            "OSError": {"__reduce__", "__str__"},
+            "SyntaxError": {"__str__"},
+            "UnicodeDecodeError": {"__str__"},
+            "UnicodeEncodeError": {"__str__"},
+            "UnicodeTranslateError": {"__str__"},
+        }
+        if version < (3, 14):
+            expected["BaseException"].add("__getattribute__")
+            expected["NameError"] = {"__str__"}
+            expected["AttributeError"] = {"__str__"}
+        if version < (3, 12):
+            expected["BaseException"] |= {"__setattr__", "__delattr__"}
+        else:
+            expected.setdefault("AttributeError", set()).update({"__getstate__", "__reduce__"})
+        if _group_repr_is_its_own():
+            expected["BaseExceptionGroup"].add("__repr__")
+        if version >= (3, 15):
+            expected["ImportError"].add("__repr__")
+
+        assert _defined_dunders() == expected
+        text = PAGE.read_text(encoding="utf-8")
+        unnamed = sorted(
+            f"{owner}.{dunder}"
+            for owner, dunders in expected.items()
+            for dunder in dunders
+            if f"`{owner}.{dunder}(" not in text
+        )
+        assert unnamed == [], "defined here but not named on the page"
+
+    def test_str_by_argument_count(self) -> None:
+        message = "disk full"
+        subclassed = type("Text", (str,), {})("disk full")
+
+        assert str(ValueError(message)) is message
+        assert str(ValueError(subclassed)) == "disk full"
+        assert str(ValueError(subclassed)) is not subclassed
+        assert type(str(ValueError(subclassed))) is str
+        assert str(ValueError()) == ""
+        assert str(ValueError(5)) == "5"
+        assert str(ValueError(1, "b")) == "(1, 'b')"
+
+    def test_str_formats_one_argument_by_str_and_several_by_repr(self) -> None:
+        one = CountingRepr()
+        several = [CountingRepr(), CountingRepr(), CountingRepr()]
+        CountingRepr.reset()
+
+        single = ValueError(one)
+        multiple = ValueError(*several)
+        assert (CountingRepr.strs, CountingRepr.reprs) == ([], [])
+
+        assert str(single) == "counted"
+        assert (CountingRepr.strs, CountingRepr.reprs) == ([id(one)], [])
+
+        CountingRepr.reset()
+        assert str(multiple) == "(CountingRepr(), CountingRepr(), CountingRepr())"
+        assert CountingRepr.strs == []
+        assert CountingRepr.reprs == [id(payload) for payload in several]
+
+    def test_repr_shows_args_only(self) -> None:
+        error = ValueError("a")
+        error.add_note("a note")
+        missing = OSError(errno.ENOENT, "No such file or directory", "missing.txt")
+
+        assert repr(error) == "ValueError('a')"
+        assert repr(ValueError(1, "b")) == "ValueError(1, 'b')"
+        assert repr(ValueError()) == "ValueError()"
+        assert "missing.txt" not in repr(missing)
+        assert repr(missing) == f"FileNotFoundError({errno.ENOENT}, 'No such file or directory')"
+
+    def test_reduce_returns_the_exceptions_own_args_and_dict(self) -> None:
+        error = ValueError("a")
+
+        fresh = error.__reduce__()
+        assert fresh == (ValueError, ("a",))
+        assert fresh[1] is error.args
+
+        error.detail = 1  # pyright: ignore[reportAttributeAccessIssue]
+        cls, args, state = error.__reduce__()
+        assert cls is ValueError
+        assert args is error.args
+        assert state is error.__dict__
+
+    def test_pickle_carries_notes_but_not_the_traceback_or_the_chain(self) -> None:
+        try:
+            try:
+                raise KeyError("inner")
+            except KeyError as inner:
+                raise ValueError("outer") from inner
+        except ValueError as caught:
+            error = caught
+        error.add_note("while saving")
+
+        restored = pickle.loads(pickle.dumps(error))
+
+        assert error.__traceback__ is not None
+        assert error.__cause__ is not None and error.__context__ is not None
+        assert restored.args == ("outer",)
+        assert restored.__notes__ == ["while saving"]
+        assert restored.__traceback__ is None
+        assert restored.__cause__ is None
+        assert restored.__context__ is None
+        duplicate = copy.copy(error)
+        assert duplicate.__traceback__ is None
+        assert duplicate.__cause__ is None and duplicate.__context__ is None
+
+    def test_a_shallow_copy_shares_the_notes_list(self) -> None:
+        error = ValueError("a")
+        error.add_note("first")
+
+        duplicate = copy.copy(error)
+        duplicate.add_note("second")
+
+        assert duplicate.__notes__ is error.__notes__
+        assert error.__notes__ == ["first", "second"]
+        assert duplicate.args[0] is error.args[0]
+
+    def test_setstate_calls_setattr_once_per_key(self) -> None:
+        class Recording(ValueError):
+            names: list[str] = []
+
+            def __setattr__(self, name: str, value: Any) -> None:
+                Recording.names.append(name)
+                super().__setattr__(name, value)
+
+        error = Recording()
+        state: dict[str, Any] = {f"field{index}": index for index in range(50)}
+        state["args"] = (1, 2)
+
+        error.__setstate__(state)
+
+        assert Recording.names == list(state)  # each key once, in order
+        assert error.args == (1, 2)
+        assert "args" not in error.__dict__
+        assert error.__dict__["field49"] == 49
+
+    def test_setstate_accepts_none_and_rejects_other_non_dicts(self) -> None:
+        error = ValueError("a")
+
+        error.__setstate__(None)
+        assert error.args == ("a",)
+        with pytest.raises(TypeError, match="state is not a dictionary"):
+            error.__setstate__([("args", ())])  # pyright: ignore[reportArgumentType]
+
+    def test_the_generic_attribute_protocol(self) -> None:
+        error = ValueError("a")
+
+        error.detail = 1  # pyright: ignore[reportAttributeAccessIssue]
+        assert error.detail == 1  # pyright: ignore[reportAttributeAccessIssue]
+        del error.detail  # pyright: ignore[reportAttributeAccessIssue]
+        assert not hasattr(error, "detail")
+        assert BaseException.__getattribute__(error, "args") == ("a",)
+
+    def test_setting_args_converts_anything_but_an_exact_tuple(self) -> None:
+        error = ValueError()
+        kept = (1, 2)
+        consumed: list[int] = []
+
+        def items():
+            for index in range(1_000):
+                consumed.append(index)
+                yield index
+
+        error.args = kept
+        assert error.args is kept
+        error.args = [1, 2]  # pyright: ignore[reportAttributeAccessIssue]
+        assert type(error.args) is tuple and error.args == (1, 2)
+        subclassed = type("Pair", (tuple,), {})((3, 4))
+        error.args = subclassed
+        assert type(error.args) is tuple and error.args is not subclassed
+        assert error.args == (3, 4)
+        error.args = items()  # pyright: ignore[reportAttributeAccessIssue]
+        assert len(consumed) == 1_000  # the whole value is read
+        assert error.args == tuple(range(1_000))
+
+    def test_keyerror_str_is_the_repr_of_its_key(self) -> None:
+        key = tuple(range(1_000))
+
+        assert str(KeyError("a")) == "'a'"
+        assert str(KeyError(key)) == repr(key)
+        assert str(KeyError()) == ""
+        assert str(KeyError("a", "b")) == "('a', 'b')"
+
+    def test_keyerror_pays_for_its_key_only_when_displayed(self) -> None:
+        key = CountingRepr()
+        CountingRepr.reset()
+        try:
+            {}[key]
+        except KeyError as missing:
+            error = missing
+        else:
+            raise AssertionError("an empty dict had the key")
+        assert (CountingRepr.strs, CountingRepr.reprs) == ([], [])  # raised and caught
+
+        assert str(error) == "CountingRepr()"
+        assert (CountingRepr.strs, CountingRepr.reprs) == ([], [id(key)])
+
+        CountingRepr.reset()
+        displayed = traceback.format_exception_only(type(error), error)
+        assert "CountingRepr()" in "".join(displayed)
+        first = len(CountingRepr.reprs)
+        traceback.format_exception_only(type(error), error)
+        assert first >= 1
+        assert len(CountingRepr.reprs) >= 2 * first  # formatted again on every display
+
+    def test_name_and_attribute_errors_format_like_base_exception(self) -> None:
+        assert str(NameError("x", name="n")) == "x"
+        assert str(AttributeError("x", name="n", obj=object())) == "x"
+        assert str(AttributeError(1, 2)) == "(1, 2)"
+
+    def test_attributeerror_pickles_name_but_not_obj(self) -> None:
+        if sys.version_info < (3, 12):
+            pytest.skip("version: AttributeError.__reduce__ is Python 3.12+")
+        error = AttributeError("missing", name="port", obj=object())
+        error.detail = 1  # pyright: ignore[reportAttributeAccessIssue]
+
+        cls, args, state = error.__reduce__()
+
+        assert cls is AttributeError and args is error.args
+        assert state is not error.__dict__  # a fresh copy
+        assert state == {"detail": 1, "name": "port", "args": ("missing",)}
+        assert error.__getstate__() == state
+        assert AttributeError("m").__reduce__()[2] == {"args": ("m",)}  # no name, none added
+        for rebuilt in (pickle.loads(pickle.dumps(error)), copy.copy(error)):
+            assert rebuilt.name == "port"
+            assert rebuilt.obj is None
+            assert rebuilt.detail == 1
+
+    def test_attributeerror_on_311_loses_name_too(self) -> None:
+        if sys.version_info >= (3, 12):
+            pytest.skip("version: AttributeError keeps name from Python 3.12")
+        error = AttributeError("missing", name="port", obj=object())
+
+        rebuilt = pickle.loads(pickle.dumps(error))
+
+        assert error.__reduce__() == (AttributeError, ("missing",))
+        assert rebuilt.name is None
+        assert rebuilt.obj is None
+
+    def test_importerror_str_returns_its_message(self) -> None:
+        message = "no module named spam"
+
+        subclassed = type("Text", (str,), {})("no module named spam")
+
+        assert str(ImportError(message)) is message
+        assert str(ImportError(subclassed)) == "no module named spam"
+        assert str(ImportError(subclassed)) is not subclassed
+        reassigned = ImportError("from args")
+        reassigned.msg = message
+        assert str(reassigned) is message  # msg, not args[0]
+        assert str(ImportError("a", "b")) == "('a', 'b')"
+        assert str(ImportError(5)) == "5"
+        assert str(ImportError()) == ""
+
+    def test_importerror_repr_shows_name_and_path_from_315(self) -> None:
+        error = ImportError("m", name="x", path="p")
+
+        if sys.version_info >= (3, 15):
+            assert repr(error) == "ImportError('m', name='x', path='p')"
+            assert repr(ImportError("m", name="x")) == "ImportError('m', name='x')"
+            assert repr(ImportError(name="x")) == "ImportError(name='x')"
+        else:
+            assert repr(error) == "ImportError('m')"
+        assert repr(ImportError("m")) == "ImportError('m')"
+
+    def test_importerror_reduce_copies_the_dict_only_when_names_are_set(self) -> None:
+        named = ImportError("m", name="x", path="p")
+        named.detail = 1  # pyright: ignore[reportAttributeAccessIssue]
+        plain = ImportError("m")
+        plain.detail = 1  # pyright: ignore[reportAttributeAccessIssue]
+
+        cls, args, state = named.__reduce__()
+        assert cls is ImportError and args is named.args
+        assert state is not named.__dict__
+        assert state == {"detail": 1, "name": "x", "path": "p"}
+        assert plain.__reduce__()[2] is plain.__dict__
+        assert ImportError("m").__reduce__() == (ImportError, ("m",))
+
+        rebuilt = pickle.loads(pickle.dumps(ModuleNotFoundError("m", name="x", path="p")))
+        assert type(rebuilt) is ModuleNotFoundError
+        assert (rebuilt.name, rebuilt.path) == ("x", "p")
+
+    def test_importerror_reduce_carries_name_from_from_312(self) -> None:
+        if sys.version_info < (3, 12):
+            pytest.skip("version: ImportError.name_from is Python 3.12+")
+        error = ImportError("m", name_from="y")  # pyright: ignore[reportCallIssue]
+
+        state = error.__reduce__()[2]
+
+        assert state == {"name_from": "y"}
+
+    def test_oserror_str(self) -> None:
+        enoent = errno.ENOENT
+
+        assert str(OSError(enoent, "No such file or directory", "missing.txt")) == (
+            f"[Errno {enoent}] No such file or directory: 'missing.txt'"
+        )
+        assert str(OSError(errno.EXDEV, "cross-device", "a.txt", None, "b.txt")) == (
+            f"[Errno {errno.EXDEV}] cross-device: 'a.txt' -> 'b.txt'"
+        )
+        assert str(OSError(enoent, "No such file or directory")) == (
+            f"[Errno {enoent}] No such file or directory"
+        )
+        assert str(OSError("plain")) == "plain"
+        assert str(OSError(enoent)) == str(enoent)
+
+    def test_oserror_str_shows_winerror_on_windows(self) -> None:
+        if sys.platform != "win32":
+            pytest.skip("platform: OSError.winerror exists only on Windows builds")
+        error = OSError(0, "Access is denied", "f.txt", 5)
+
+        assert str(error) == "[WinError 5] Access is denied: 'f.txt'"
+
+    def test_oserror_reduce_puts_the_filenames_back(self) -> None:
+        one = OSError(errno.ENOENT, "No such file or directory", "missing.txt")
+        two = OSError(errno.EXDEV, "cross-device", "a.txt", None, "b.txt")
+        bare = OSError(errno.ENOENT, "No such file or directory")
+
+        assert one.__reduce__() == (
+            FileNotFoundError,
+            (errno.ENOENT, "No such file or directory", "missing.txt"),
+        )
+        assert two.__reduce__()[1] == (errno.EXDEV, "cross-device", "a.txt", None, "b.txt")
+        assert bare.__reduce__()[1] is bare.args
+        rebuilt = pickle.loads(pickle.dumps(one))
+        assert type(rebuilt) is FileNotFoundError
+        assert rebuilt.filename == "missing.txt"
+        assert rebuilt.args == one.args
+        rebuilt_two = pickle.loads(pickle.dumps(two))
+        assert (rebuilt_two.filename, rebuilt_two.filename2) == ("a.txt", "b.txt")
+
+    def test_oserror_reduce_carries_characters_written_only_from_args(self) -> None:
+        blocked = BlockingIOError(errno.EAGAIN, "write would block")
+        blocked.characters_written = 512
+        passed = BlockingIOError(errno.EAGAIN, "write would block", 512)
+
+        for rebuilt in (pickle.loads(pickle.dumps(blocked)), copy.copy(blocked)):
+            assert type(rebuilt) is BlockingIOError
+            assert not hasattr(rebuilt, "characters_written")
+        assert passed.args == (errno.EAGAIN, "write would block", 512)
+        for rebuilt in (pickle.loads(pickle.dumps(passed)), copy.copy(passed)):
+            assert rebuilt.characters_written == 512
+
+    def test_unicode_errors_str_never_shows_the_object(self) -> None:
+        data = b"\xff" * 100_000
+        text = "\ud800" + "a" * 100_000
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError as failure:
+            decoded = str(failure)
+        else:
+            raise AssertionError("invalid UTF-8 decoded")
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError as failure:
+            encoded = str(failure)
+        else:
+            raise AssertionError("a lone surrogate encoded")
+
+        assert decoded == "'utf-8' codec can't decode byte 0xff in position 0: invalid start byte"
+        assert encoded == (
+            "'utf-8' codec can't encode character '\\ud800' in position 0: surrogates not allowed"
+        )
+        assert str(UnicodeTranslateError("ab\u1234", 2, 3, "bad")) == (
+            "can't translate character '\\u1234' in position 2: bad"
+        )
+        assert str(UnicodeDecodeError("utf-8", data, 3, 9, "bad")) == (
+            "'utf-8' codec can't decode bytes in position 3-8: bad"
+        )
+
+    @pytest.mark.timing
+    def test_unicode_errors_str_does_not_follow_the_object(self) -> None:
+        size = 10_000_000
+        pairs = [
+            (
+                UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad"),
+                UnicodeDecodeError("utf-8", b"\xff" * size, 0, 1, "bad"),
+            ),
+            (
+                UnicodeEncodeError("ascii", "\xe9", 0, 1, "bad"),
+                UnicodeEncodeError("ascii", "\xe9" * size, 0, 1, "bad"),
+            ),
+            (
+                UnicodeTranslateError("\xe9", 0, 1, "bad"),
+                UnicodeTranslateError("\xe9" * size, 0, 1, "bad"),
+            ),
+        ]
+
+        for small, large in pairs:
+            small_ns = best_ns(lambda error=small: str(error), inner=2_000)
+            large_ns = best_ns(lambda error=large: str(error), inner=2_000)
+            assert large_ns < small_ns * 5, (
+                f"{type(small).__name__}: a {size:,}-long object cost "
+                f"{large_ns / small_ns:.1f}x a one-long one: {small_ns:.0f}ns to {large_ns:.0f}ns"
+            )
+
+    def test_syntaxerror_str(self) -> None:
+        path = os.sep.join(["", "src", "pkg", "demo.py"])
+        located = SyntaxError("invalid syntax", (path, 3, 4, "if True\n", 3, 8))
+
+        assert str(located) == "invalid syntax (demo.py, line 3)"
+        assert str(SyntaxError("m", ("demo.py", None, None, None))) == "m (demo.py)"
+        assert str(SyntaxError("m", (None, 7, None, None))) == "m (line 7)"
+        assert str(SyntaxError("m")) == "m"
+        assert str(SyntaxError()) == "None"
+        assert str(SyntaxError("m", ("demo.py", True, None, None))) == "m (demo.py)"  # not exact
+        info: Any = (b"demo.py", 3, None, None)
+        assert str(SyntaxError("m", info)) == "m (line 3)"  # a filename that is not a str
+        assert str(IndentationError("m", (path, 2, 1, "x\n"))) == "m (demo.py, line 2)"
+
+    def test_syntaxerror_str_grows_with_the_filename(self) -> None:
+        long_name = "x" * 100_000
+
+        rendered = str(SyntaxError("m", (long_name, 1, 1, None)))
+
+        assert rendered == f"m ({long_name}, line 1)"
+
+    def test_group_str_counts_without_formatting(self) -> None:
+        group = ExceptionGroup("batch", [CountingLeaf() for _ in range(1_000)])
+        CountingLeaf.reset()
+
+        assert str(group) == "batch (1000 sub-exceptions)"
+        assert str(ExceptionGroup("one", [ValueError()])) == "one (1 sub-exception)"
+        assert (CountingLeaf.strs, CountingLeaf.reprs) == ([], [])
+
+    def test_group_repr_formats_every_node(self) -> None:
+        leaves = [CountingLeaf(), CountingLeaf(), CountingLeaf()]
+        inner = ExceptionGroup("inner", leaves[:2])
+        group = ExceptionGroup("outer", [inner, leaves[2]])
+        CountingLeaf.reset()
+
+        rendered = repr(group)
+
+        assert sorted(CountingLeaf.reprs) == sorted(id(leaf) for leaf in leaves)  # each once
+        assert CountingLeaf.strs == []
+        assert rendered == (
+            "ExceptionGroup('outer', [ExceptionGroup('inner', "
+            "[CountingLeaf(), CountingLeaf()]), CountingLeaf()])"
+        )
+        assert (
+            repr(ExceptionGroup("t", (ValueError(1),))) == "ExceptionGroup('t', (ValueError(1),))"
+        )
+
+    def test_another_sequence_is_formatted_when_the_group_is_built(self) -> None:
+        leaves = [CountingLeaf(), CountingLeaf(), CountingLeaf()]
+        every_leaf = sorted(id(leaf) for leaf in leaves)
+        inner = ExceptionGroup("inner", leaves[:2])
+        CountingLeaf.reset()
+
+        ExceptionGroup("outer", [inner, leaves[2]])
+        ExceptionGroup("outer", (inner, leaves[2]))
+        assert (CountingLeaf.strs, CountingLeaf.reprs) == ([], [])  # neither is formatted
+
+        group = ExceptionGroup("outer", collections.deque([inner, leaves[2]]))
+        at_construction = sorted(CountingLeaf.reprs)
+        CountingLeaf.reset()
+        rendered = repr(group)
+        in_repr = sorted(CountingLeaf.reprs)
+        assert CountingLeaf.strs == []
+
+        assert rendered == (
+            "ExceptionGroup('outer', deque([ExceptionGroup('inner', "
+            "[CountingLeaf(), CountingLeaf()]), CountingLeaf()]))"
+        )
+        if _group_repr_is_its_own():
+            assert (at_construction, in_repr) == (every_leaf, [])
+        else:
+            assert (at_construction, in_repr) == ([], every_leaf)
+
+    def test_derive_builds_from_another_sequence_as_the_constructor_does(self) -> None:
+        group = ExceptionGroup("outer", [ValueError(1)])
+        leaf = CountingLeaf()
+        CountingLeaf.reset()
+
+        group.derive([leaf])
+        assert CountingLeaf.reprs == []
+        derived = group.derive(collections.deque([leaf]))
+        at_construction = list(CountingLeaf.reprs)
+        assert CountingLeaf.strs == []
+        CountingLeaf.reset()
+        rendered = repr(derived)
+        assert CountingLeaf.strs == []
+
+        assert rendered == "ExceptionGroup('outer', deque([CountingLeaf()]))"
+        if _group_repr_is_its_own():
+            assert (at_construction, CountingLeaf.reprs) == ([id(leaf)], [])
+        else:
+            assert (at_construction, CountingLeaf.reprs) == ([], [id(leaf)])
+
+    @pytest.mark.timing
+    def test_repr_pays_for_each_nesting_level(self) -> None:
+        """h: a chain of single-child groups with 4,000-character messages,
+        160 levels against 10. r grows 16x (asserted between 15x and 17x);
+        the time grows more than 40x, about 125x measured on 3.11 and 3.15,
+        well past the text's growth and within the 256x of h*r. Only a chain
+        is measured, not a wide tree."""
+
+        def chain(depth: int) -> Any:
+            group: Any = ExceptionGroup("m" * 4_000, [ValueError(1)])
+            for _ in range(depth - 1):
+                group = ExceptionGroup("m" * 4_000, [group])
+            return group
+
+        shallow = chain(10)
+        deep = chain(160)
+        assert len(repr(shallow)) * 15 < len(repr(deep)) < len(repr(shallow)) * 17
+
+        shallow_ns = best_ns(lambda: repr(shallow), inner=20)
+        deep_ns = best_ns(lambda: repr(deep), inner=2)
+
+        assert deep_ns > shallow_ns * 40, (
+            f"16x the depth cost {deep_ns / shallow_ns:.1f}x: {shallow_ns:.0f}ns to {deep_ns:.0f}ns"
+        )
+
+    def test_class_getitem_is_an_unchecked_alias(self) -> None:
+        group_class: Any = BaseExceptionGroup
+        alias = group_class.__class_getitem__(ValueError)
+
+        assert isinstance(alias, types.GenericAlias)
+        assert alias == BaseExceptionGroup[ValueError]
+        assert alias.__origin__ is BaseExceptionGroup
+        assert alias.__args__ == (ValueError,)
+        assert group_class[42].__args__ == (42,)  # not an exception class, and not refused
+        assert types.GenericAlias(ExceptionGroup, KeyError) == ExceptionGroup[KeyError]
 
 
 class TestPageCoversTheClasses:

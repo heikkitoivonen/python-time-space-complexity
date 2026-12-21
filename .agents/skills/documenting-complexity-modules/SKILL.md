@@ -329,12 +329,13 @@ coverage.
 
 ### Dunder Methods
 
-The audit gates class dunder methods only for the modules in `DUNDER_MODULES`
-in `scripts/audit_documentation.py`. The manifests carry no dunders, so it
-finds them at runtime. Converting a page means adding its module to that set in
-the same change and resolving the misses the scoped audit then reports. A
-builtin type has a page of its own and is converted on its own, as
-`builtins.bytearray`.
+The audit gates class dunder methods only for the modules, and the single
+classes, in `DUNDER_MODULES` in `scripts/audit_documentation.py`. The manifests
+carry no dunders, so it finds them at runtime. Converting a page means adding its module to that set in
+the same change and resolving the misses the scoped audit then reports.
+`builtins` is in the set, so every builtin type and exception class is gated.
+A single class can be named on its own, as `module.Class`, to convert one page
+of a module at a time.
 
 A dunder counts when the class defines it, or resolves it to a definition
 outside `builtins` - one it inherits from a stdlib base. What `object`,

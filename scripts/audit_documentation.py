@@ -223,39 +223,13 @@ SPECIAL_BUILTINS = {"__import__"}
 # Importing these runs a program (antigravity opens a web browser, idlelib.idle starts
 # IDLE), so their names are read from source instead.
 PROGRAM_MODULES = {"antigravity", "idlelib.idle"}
-# Modules whose classes' dunder methods are audited API, and builtin types, which have a page
-# each, named one at a time as builtins.<type>. build_api_manifest.py leaves every dunder out
-# of the manifests, so these are found at runtime instead; see audited_dunders().
+# Modules whose classes' dunder methods are audited API; builtins covers every builtin type and
+# exception class. A single class can be named on its own, as module.Class. build_api_manifest.py
+# leaves every dunder out of the manifests, so these are found at runtime instead; see
+# audited_dunders().
 DUNDER_MODULES = {
     "csv",
-    "builtins.bytearray",
-    "builtins.bytes",
-    "builtins.classmethod",
-    "builtins.complex",
-    "builtins.dict",
-    "builtins.enumerate",
-    "builtins.filter",
-    "builtins.float",
-    "builtins.frozendict",
-    "builtins.frozenset",
-    "builtins.int",
-    "builtins.list",
-    "builtins.map",
-    "builtins.memoryview",
-    "builtins.object",
-    "builtins.property",
-    "builtins.range",
-    "builtins.reversed",
-    "builtins.sentinel",
-    "builtins.set",
-    "builtins.slice",
-    "builtins.staticmethod",
-    "builtins.str",
-    "builtins.super",
-    "builtins.tuple",
-    "builtins.type",
-    "builtins.zip",
-    "builtins.bool",
+    "builtins",
 }
 # A class's own row prices its construction, and __annotate__ is annotation metadata.
 UNAUDITED_DUNDERS = {"__init__", "__new__", "__annotate__", "__annotate_func__"}
@@ -726,7 +700,7 @@ def inspect_public_api(
     DUNDER_MODULES; __import__ remains included as a builtin API. In a DUNDER_MODULES
     module, the classes the inventory documents under its name, and its RETURNED_TYPES,
     contribute their audited_dunders(), marked ``dunder``; so does a documented class
-    named in DUNDER_MODULES itself, such as builtins.bytearray. A ``__main__`` binding is never
+    named in DUNDER_MODULES itself, as module.Class. A ``__main__`` binding is never
     resolved: that would run the program. No API functions or constructors are called;
     descriptors are inspected statically.
     """

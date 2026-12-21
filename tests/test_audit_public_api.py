@@ -274,12 +274,15 @@ def test_builtin_descriptors_do_not_break_inventory(module: str) -> None:
     dunders = {
         name for name in names if name.count(".") >= 2 and name.rsplit(".", 1)[-1].startswith("__")
     }
-    # Only the builtin types named in DUNDER_MODULES contribute dunders.
+    # A module in DUNDER_MODULES contributes its classes' dunders; otherwise only the classes
+    # named there on their own do.
     assert dunders == {item["name"] for item in result["items"] if item.get("dunder")}
-    assert {name.rsplit(".", 1)[0] for name in dunders} <= audit.DUNDER_MODULES
+    owners = {name.rsplit(".", 1)[0] for name in dunders}
+    assert module in audit.DUNDER_MODULES or owners <= audit.DUNDER_MODULES
     if module == "builtins":
         assert "builtins.type.mro" in names
         assert "builtins.bytearray.__iter__" in dunders
+        assert "builtins.BaseException.__reduce__" in dunders
         assert "builtins.memoryview.nbytes" in names
         assert "builtins.__import__" in names
         assert "builtins.__debug__" not in names
@@ -1285,7 +1288,7 @@ BYTEARRAY_PAGE = Path(__file__).parent.parent / "docs" / "builtins" / "bytearray
 
 @pytest.mark.parametrize("dunder", sorted(audit.audited_dunders(bytearray)))
 def test_the_bytearray_page_covers_each_dunder_only_through_its_own_mention(dunder: str) -> None:
-    assert "builtins.bytearray" in audit.DUNDER_MODULES
+    assert "builtins" in audit.DUNDER_MODULES
     name = f"builtins.bytearray.{dunder}"
     text = BYTEARRAY_PAGE.read_text(encoding="utf-8")
     removed = text.replace(f"`bytearray.{dunder}(", "`removed(")
