@@ -1,5 +1,5 @@
 ---
-source_sha: d68992f3f4de5abc5706af482d0525f0a95ba6718edc716dc1d6379f72e39aa0
+source_sha: f109cd516082c625c0163f22b4a10f88866fbf2fdfdbc1e8a1170d414977d7c2
 translated: machine
 ---
 
@@ -15,17 +15,18 @@ translated: machine
 
 | 操作 | 时间 | 空间 | 说明 |
 |-----------|------|-------|-------|
-| `len(s)` | O(1) | O(1) | 长度存储在字符串中，不需要计数 |
-| `s[k]` | O(1) | O(1) | 直接索引；结果是单字符字符串 |
-| `s[i:j]`（切片） | O(j-i) | O(j-i) | 带步长时为 O(r)；类型恰好是 `str` 时 `s[:]` 返回 `s` 本身 |
-| `s[:]`, `str(s)`, `copy.copy(s)` | O(1) | O(1) | 当 `s` 类型恰好是 `str` 时返回 `s` 本身；子类实例以 O(n) 复制 |
-| `s + t`（拼接） | O(n+len(t)) | O(n+len(t)) | 一方为空时返回另一个操作数本身；在循环中用 `+=` 构建字符串最坏为 O(r²) |
-| `s * k`（重复） | O(nk) | O(nk) | k ≤ 0 得到空字符串；`s * 1` 返回 `s` 本身 |
-| `s == t` | O(n) | O(1) | 长度或字符宽度不同，或两者是同一个对象时为 O(1) |
-| `s < t`, `<=`, `>`, `>=` | O(min(n, len(t))) | O(1) | 在第一个不相等的字符处停止 |
-| `hash(s)` | 首次调用 O(n)；之后 O(1) | O(1) | 结果保存在字符串中；另外构建的相等字符串要付出它自己的首次哈希开销 |
+| `len(s)`, `str.__len__()` | O(1) | O(1) | 长度存储在字符串中，不需要计数 |
+| `s[k]`, `str.__getitem__(k)` | O(1) | O(1) | 直接索引；结果是单字符字符串 |
+| `s[i:j]`（切片）, `str.__getitem__(slice)` | O(j-i) | O(j-i) | 带步长时为 O(r)；类型恰好是 `str` 时 `s[:]` 返回 `s` 本身 |
+| `s[:]`, `str(s)`, `copy.copy(s)`, `str.__str__()` | O(1) | O(1) | 当 `s` 类型恰好是 `str` 时返回 `s` 本身；子类实例以 O(n) 复制 |
+| `s + t`（拼接）, `str.__add__(t)` | O(n+len(t)) | O(n+len(t)) | 一方为空时返回另一个操作数本身；在循环中用 `+=` 构建字符串最坏为 O(r²) |
+| `s * k`, `k * s`（重复）, `str.__mul__(k)`, `str.__rmul__(k)` | O(nk) | O(nk) | k ≤ 0 得到空字符串；`s * 1` 返回 `s` 本身 |
+| `s == t`, `s != t`, `str.__eq__(t)`, `str.__ne__(t)` | O(n) | O(1) | 长度或字符宽度不同，或两者是同一个对象时为 O(1) |
+| `s < t`, `<=`, `>`, `>=`, `str.__lt__(t)`, `str.__le__(t)`, `str.__gt__(t)`, `str.__ge__(t)` | O(min(n, len(t))) | O(1) | 在第一个不相等的字符处停止。`t` 不是 `str` 时，全部六个比较特殊方法都返回 `NotImplemented`，随后运算符会询问 `t` |
+| `hash(s)`, `str.__hash__()` | 首次调用 O(n)；之后 O(1) | O(1) | 结果保存在字符串中；另外构建的相等字符串要付出它自己的首次哈希开销 |
+| `iter(s)`, `str.__iter__()` | O(1) | O(1) | 惰性迭代器；遍历它为 O(n) |
 | `for c in s` | O(n) | O(1) | 每一步一个单字符字符串 |
-| `sub in s`（子串） | O(n) | O(1)，加宽时 O(m) | 最坏情况为线性的正向搜索；比字符串更长的子串立即返回 |
+| `sub in s`（子串）, `str.__contains__(sub)` | O(n) | O(1)，加宽时 O(m) | 最坏情况为线性的正向搜索；比字符串更长的子串立即返回 |
 | **搜索** ||||
 | `find(sub, start, end)` | O(n) | O(1)，加宽时 O(m) | 正向搜索；n = 被搜索的字符数 |
 | `rfind(sub, start, end)` | 最坏 O(n·m) | O(1)，加宽时 O(m) | 反向搜索；典型输入下为 O(n) |
@@ -80,9 +81,16 @@ translated: machine
 | **格式化** ||||
 | `format(*args, **kwargs)` | O(n) + 每个字段的 `format()` | O(n) + 每个字段的 `format()` | n = 模板长度；见 [format()](format.md) |
 | `format_map(mapping)` | O(n) + 每个字段的 `format()` | O(n) + 每个字段的 `format()` | 与 `format()` 相同，但使用映射 |
-| `s % values` | O(n) + 每次转换 | O(n) + 每次转换 | `%s` 调用 `str()`；见 [format()](format.md) |
+| `s % values`, `str.__mod__(values)` | O(n) + 每次转换 | O(n) + 每次转换 | `%s` 调用 `str()`；见 [format()](format.md) |
+| `str.__rmod__(other)` | O(1)；`other` 是 `str` 时同 `other % s` | O(1)；`other` 是 `str` 时同 `other % s` | 对其他任何 `other` 返回 `NotImplemented`，因此 `5 % s` 抛出 `TypeError`；`str` 类型的 `other` 以 `s` 作为其值进行格式化 |
+| `format(s, spec)`, `str.__format__(spec)` | O(len(spec) + r) | O(r) | `spec` 既不设置大于 n 的宽度，也不设置小于 n 的精度时（空 `spec` 也算在内），类型恰好是 `str` 的 `s` 本身以 O(len(spec)) 返回。精度只读取它保留的字符 |
 | **编码** ||||
 | `encode(encoding)` | O(n) | O(n) | 转换为字节串；假设编解码器对每个字符做常数量的工作 |
+| **对象协议** ||||
+| `s.name`, `str.__getattribute__(name)` | O(1) | O(1) | |
+| `repr(s)`, `str.__repr__()` | O(n) | O(n) | 加上引号并转义的新字符串；见 [repr()](repr.md) |
+| `sys.getsizeof(s)`, `str.__sizeof__()` | O(1) | O(1) | 由存储的长度计算，不读取字符 |
+| `str.__getnewargs__()` | O(n) | O(n) | 一个单元素元组，含有由相同 n 个字符组成、类型恰好是 `str` 的字符串；即使 `s` 是非空且类型恰好是 `str` 的字符串，也会被复制 |
 
 ## 复制返回同一个字符串
 

@@ -201,7 +201,7 @@
   space: {key: "O(1)"}
   source:
     page: docs/builtins/str.md
-    row: "| `hash(s)` | O(n) first call; O(1) after | O(1) |"
+    row: "| `hash(s)`, `str.__hash__()` | O(n) first call; O(1) after | O(1) |"
 
 - id: str-rfind
   stratum: tail
@@ -270,7 +270,7 @@
   case: worst
   time: {key: "O(n)", accept: ["O(n + m)", "O(m + n)"]}
   space: {key: "O(1)"}
-  source: {page: docs/builtins/str.md, row: "| `sub in s` (substring) | O(n) | O(1), O(m) to widen |"}
+  source: {page: docs/builtins/str.md, row: "| `sub in s` (substring), `str.__contains__(sub)` | O(n) | O(1), O(m) to widen |"}
 
 - id: list-from-iterator
   stratum: common
@@ -290,7 +290,7 @@
   case: worst
   time: {key: "O(1)"}
   space: {key: "O(1)"}
-  source: {page: docs/builtins/str.md, row: "| `s[:]`, `str(s)`, `copy.copy(s)` | O(1) | O(1) |"}
+  source: {page: docs/builtins/str.md, row: "| `s[:]`, `str(s)`, `copy.copy(s)`, `str.__str__()` | O(1) | O(1) |"}
 
 - id: getattr-literal-name
   stratum: common

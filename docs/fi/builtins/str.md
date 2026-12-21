@@ -1,5 +1,5 @@
 ---
-source_sha: d68992f3f4de5abc5706af482d0525f0a95ba6718edc716dc1d6379f72e39aa0
+source_sha: f109cd516082c625c0163f22b4a10f88866fbf2fdfdbc1e8a1170d414977d7c2
 translated: machine
 ---
 
@@ -24,17 +24,18 @@ sekä metodeille `count()`, `replace()`, `split()`, `rsplit()`, `partition()` ja
 
 | Operaatio | Aika | Tila | Huomiot |
 |-----------|------|-------|-------|
-| `len(s)` | O(1) | O(1) | Pituus on tallennettu merkkijonoon, sitä ei lasketa |
-| `s[k]` | O(1) | O(1) | Suora indeksointi; tulos on yhden merkin merkkijono |
-| `s[i:j]` (viipalointi) | O(j-i) | O(j-i) | Askeleen kanssa O(r); täsmälleen `str`-tyyppisen merkkijonon `s[:]` palauttaa `s`:n itsensä |
-| `s[:]`, `str(s)`, `copy.copy(s)` | O(1) | O(1) | Palauttavat `s`:n itsensä, kun se on täsmälleen `str`; aliluokan instanssi kopioidaan ajassa O(n) |
-| `s + t` (yhdistäminen) | O(n+len(t)) | O(n+len(t)) | Palauttaa toisen operandin itsensä, kun toinen on tyhjä; merkkijonon rakentaminen silmukassa `+=`-operaattorilla on pahimmassa tapauksessa O(r²) |
-| `s * k` (toisto) | O(nk) | O(nk) | k ≤ 0 antaa tyhjän merkkijonon; `s * 1` palauttaa `s`:n itsensä |
-| `s == t` | O(n) | O(1) | O(1), kun pituudet tai merkkien leveydet eroavat tai kumpikin on sama olio |
-| `s < t`, `<=`, `>`, `>=` | O(min(n, len(t))) | O(1) | Pysähtyy ensimmäiseen erisuureen merkkiin |
-| `hash(s)` | O(n) ensimmäisellä kutsulla; O(1) sen jälkeen | O(1) | Tulos säilytetään merkkijonossa; erikseen rakennettu yhtäsuuri merkkijono maksaa oman ensimmäisen hajautuksensa |
+| `len(s)`, `str.__len__()` | O(1) | O(1) | Pituus on tallennettu merkkijonoon, sitä ei lasketa |
+| `s[k]`, `str.__getitem__(k)` | O(1) | O(1) | Suora indeksointi; tulos on yhden merkin merkkijono |
+| `s[i:j]` (viipalointi), `str.__getitem__(slice)` | O(j-i) | O(j-i) | Askeleen kanssa O(r); täsmälleen `str`-tyyppisen merkkijonon `s[:]` palauttaa `s`:n itsensä |
+| `s[:]`, `str(s)`, `copy.copy(s)`, `str.__str__()` | O(1) | O(1) | Palauttavat `s`:n itsensä, kun se on täsmälleen `str`; aliluokan instanssi kopioidaan ajassa O(n) |
+| `s + t` (yhdistäminen), `str.__add__(t)` | O(n+len(t)) | O(n+len(t)) | Palauttaa toisen operandin itsensä, kun toinen on tyhjä; merkkijonon rakentaminen silmukassa `+=`-operaattorilla on pahimmassa tapauksessa O(r²) |
+| `s * k`, `k * s` (toisto), `str.__mul__(k)`, `str.__rmul__(k)` | O(nk) | O(nk) | k ≤ 0 antaa tyhjän merkkijonon; `s * 1` palauttaa `s`:n itsensä |
+| `s == t`, `s != t`, `str.__eq__(t)`, `str.__ne__(t)` | O(n) | O(1) | O(1), kun pituudet tai merkkien leveydet eroavat tai kumpikin on sama olio |
+| `s < t`, `<=`, `>`, `>=`, `str.__lt__(t)`, `str.__le__(t)`, `str.__gt__(t)`, `str.__ge__(t)` | O(min(n, len(t))) | O(1) | Pysähtyy ensimmäiseen erisuureen merkkiin. Kaikki kuusi vertailun erikoismetodia palauttavat `NotImplemented`, kun `t` ei ole `str`, ja operaattori kysyy silloin `t`:ltä |
+| `hash(s)`, `str.__hash__()` | O(n) ensimmäisellä kutsulla; O(1) sen jälkeen | O(1) | Tulos säilytetään merkkijonossa; erikseen rakennettu yhtäsuuri merkkijono maksaa oman ensimmäisen hajautuksensa |
+| `iter(s)`, `str.__iter__()` | O(1) | O(1) | Laiska iteraattori; sen läpikäynti on O(n) |
 | `for c in s` | O(n) | O(1) | Yksi yhden merkin merkkijono askelta kohden |
-| `sub in s` (osajono) | O(n) | O(1), leventäessä O(m) | Eteenpäin suuntautuva haku, jonka pahin tapaus on lineaarinen; merkkijonoa pidempi osajono palaa heti |
+| `sub in s` (osajono), `str.__contains__(sub)` | O(n) | O(1), leventäessä O(m) | Eteenpäin suuntautuva haku, jonka pahin tapaus on lineaarinen; merkkijonoa pidempi osajono palaa heti |
 | **Haku** ||||
 | `find(sub, start, end)` | O(n) | O(1), leventäessä O(m) | Eteenpäin suuntautuva haku; n = haettavat merkit |
 | `rfind(sub, start, end)` | pahin O(n·m) | O(1), leventäessä O(m) | Taaksepäin suuntautuva haku; tyypillisellä syötteellä O(n) |
@@ -89,9 +90,16 @@ sekä metodeille `count()`, `replace()`, `split()`, `rsplit()`, `partition()` ja
 | **Muotoilu** ||||
 | `format(*args, **kwargs)` | O(n) + kunkin kentän `format()` | O(n) + kunkin kentän `format()` | n = mallipohjan pituus; katso [format()](format.md) |
 | `format_map(mapping)` | O(n) + kunkin kentän `format()` | O(n) + kunkin kentän `format()` | Kuten `format()`, mutta kuvauksella |
-| `s % values` | O(n) + kukin muunnos | O(n) + kukin muunnos | `%s` kutsuu `str()`-funktiota; katso [format()](format.md) |
+| `s % values`, `str.__mod__(values)` | O(n) + kukin muunnos | O(n) + kukin muunnos | `%s` kutsuu `str()`-funktiota; katso [format()](format.md) |
+| `str.__rmod__(other)` | O(1), tai kuten `other % s`, kun `other` on `str` | O(1), tai kuten `other % s`, kun `other` on `str` | Palauttaa `NotImplemented` kaikille muille `other`-arvoille, joten `5 % s` nostaa `TypeError`-poikkeuksen; `str`-tyyppinen `other` muotoillaan käyttäen `s`:ää sen arvoina |
+| `format(s, spec)`, `str.__format__(spec)` | O(len(spec) + r) | O(r) | Kun `spec` ei aseta n:ää suurempaa leveyttä eikä n:ää pienempää tarkkuutta, tyhjä `spec` mukaan lukien, täsmälleen `str`-tyyppinen `s` palautetaan itsenään ajassa O(len(spec)). Tarkkuus lukee vain merkit, jotka se säilyttää |
 | **Koodaus** ||||
 | `encode(encoding)` | O(n) | O(n) | Muuntaa tavuiksi; olettaa koodekin, joka tekee vakiomäärän työtä merkkiä kohden |
+| **Olioprotokolla** ||||
+| `s.name`, `str.__getattribute__(name)` | O(1) | O(1) | |
+| `repr(s)`, `str.__repr__()` | O(n) | O(n) | Uusi merkkijono lainausmerkeissä ja tarvittavin escape-merkinnöin; katso [repr()](repr.md) |
+| `sys.getsizeof(s)`, `str.__sizeof__()` | O(1) | O(1) | Lasketaan tallennetuista pituuksista lukematta merkkejä |
+| `str.__getnewargs__()` | O(n) | O(n) | Yhden alkion monikko, jossa on täsmälleen `str`-tyyppinen merkkijono samoista n merkistä, kopioituna myös ei-tyhjästä täsmälleen `str`-tyyppisestä `s`:stä |
 
 ## Kopiointi palauttaa saman merkkijonon
 
