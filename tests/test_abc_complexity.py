@@ -35,11 +35,24 @@ Measurement scope:
   registry and calls the hook on each of two checks; a subclass of it is
   cached after one.
   `isinstance()` is asserted to take the same cached path.
-* `register()` of the k-th class into one ABC calls `__subclasscheck__` on
-  the k - 1 classes already registered plus the one being added (the cycle
-  test), so k registrations are O(k^2) in total. Re-registering a class that
-  already is a subclass leaves the cache token unchanged; a new one advances
-  it, on any ABC.
+* `ABCMeta.__instancecheck__` and `ABCMeta.__subclasscheck__`, called
+  directly, make the same 51 hook calls on a first negative check of a tree
+  of 50 subclasses, and a check through any of the four spellings afterwards
+  makes none. An instance whose `__class__` property names a cached subclass
+  is answered `True` with no hook call, so `__class__` is consulted; one
+  naming a cached unrelated class makes 51 calls on its first `isinstance()`,
+  after which `issubclass(type(obj), C)` makes none, so the walk was for
+  its type.
+* Registering a plain class into an ABC derived from
+  `collections.abc.Sequence`, or into an ABC registered with it, makes
+  `match` treat instances of a grandchild of the class as sequences, and
+  registering it into a plain ABC does not.
+* `register()` of the k-th class into one plain ABC, the classes being
+  non-ABC instances of a metaclass that records `__subclasscheck__`, calls
+  it on the k - 1 classes already registered plus the one being added (the
+  cycle test), so k registrations are O(k^2) in total. Re-registering a
+  class that already is a subclass leaves the cache token unchanged; a new
+  one advances it, on any ABC.
 * The `__subclasshook__` row is asserted to answer `True` and `False` ahead
   of registration and inheritance: a hook returning `False` overrides both.
 * The decorators are asserted to set `__isabstractmethod__`, to be enforced
@@ -55,9 +68,14 @@ Not settled here:
   caching one weak reference is observed through the hook counts, but the
   registry snapshot taken during the walk (Modules/_abc.c,
   `subclasscheck_check_registry`) is read from source, not measured.
-* Attribute lookup, a plain class's MRO test, method-name comparison and
+* Attribute lookup, a class's MRO test, method-name comparison and
   joining, and a caller's `__subclasshook__` are priced O(1) by the page's
   cost model; deep MROs, long names and expensive hooks are not varied.
+* That the `d` walk follows each subclass link below the registered class
+  at most once, and stops at a class already marked or immutable, is read
+  from Modules/_abc.c `set_collection_flag_recursive` (3.11, 3.12) and
+  Objects/typeobject.c `set_flags_recursive` (3.13+); it is not counted,
+  and multiple inheritance below the registered class is not varied.
 * The per-link bound for a first check is read from the loops over the
   registry and `__subclasses__()` in Modules/_abc.c; the measured subclass
   trees have one link per class, and DAGs where a class has many ABC bases
@@ -92,7 +110,7 @@ from abc import (
     get_cache_token,
     update_abstractmethods,
 )
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from functools import singledispatch
 from typing import Any
 
@@ -393,9 +411,91 @@ class TestChecksAreCached:
         assert visits == []
 
 
+class TestTheDundersShareTheCache:
+    """`ABCMeta.__instancecheck__(instance)` and `ABCMeta.__subclasscheck__(subclass)`
+    share the rows of `isinstance()` and `issubclass()`: a first check walks,
+    and whichever of the four spellings ran it, the others find its cached
+    answer. (`isinstance(obj, C)` with `type(obj) is C` answers before any
+    dunder runs, so it caches nothing; that case is not exercised.)"""
+
+    SUBCLASSES = 50
+
+    def _tree(self) -> tuple[type, list[type], list[type]]:
+        """The subclasses are returned so a collection cannot drop them mid-test."""
+        root, visits = hooked_abc()
+        subclasses = [type(root)(f"S{i}", (root,), {}) for i in range(self.SUBCLASSES)]
+        return root, subclasses, visits
+
+    def test_a_first_instancecheck_walks_and_caches_for_issubclass(self) -> None:
+        root, _, visits = self._tree()
+        checker: Any = root
+
+        class Unrelated:
+            pass
+
+        assert not checker.__instancecheck__(Unrelated())
+        assert len(visits) == self.SUBCLASSES + 1
+
+        visits.clear()
+        assert not issubclass(Unrelated, root)
+        assert not checker.__subclasscheck__(Unrelated)
+        assert visits == []
+
+    def test_a_first_subclasscheck_walks_and_caches_for_isinstance(self) -> None:
+        root, _, visits = self._tree()
+        checker: Any = root
+
+        class Unrelated:
+            pass
+
+        assert not checker.__subclasscheck__(Unrelated)
+        assert len(visits) == self.SUBCLASSES + 1
+
+        visits.clear()
+        assert not isinstance(Unrelated(), root)
+        assert not checker.__instancecheck__(Unrelated())
+        assert visits == []
+
+    def test_a_proxy_is_checked_by_its_class_then_its_type(self) -> None:
+        """`isinstance()` tries the instance's `__class__` first; when that
+        answers `False` and differs from the type, the type gets a check of
+        its own, which is then cached like any other."""
+        root, subclasses, visits = self._tree()
+
+        class Unrelated:
+            pass
+
+        def proxy(reported: type) -> object:
+            class Proxy:
+                @property
+                def __class__(self) -> type:  # type: ignore[override]
+                    return reported
+
+            return Proxy()
+
+        positive = proxy(subclasses[0])
+        assert issubclass(subclasses[0], root)
+        visits.clear()
+        assert isinstance(positive, root)
+        assert visits == []
+
+        negative = proxy(Unrelated)
+        assert not issubclass(Unrelated, root)
+        visits.clear()
+        assert not isinstance(negative, root)
+        assert len(visits) == self.SUBCLASSES + 1
+
+        visits.clear()
+        assert not issubclass(type(negative), root)
+        assert not isinstance(negative, root)
+        assert visits == []
+
+
 class TestRegistration:
-    """`ABCMeta.register(subclass)` | O(g): it starts with a first
-    `issubclass()` check, which walks the registry built so far."""
+    """`ABCMeta.register(subclass)` | O(g + d): it starts with a first
+    `issubclass()` check, which walks the registry built so far (`g`), and an
+    ABC `match` treats as a sequence or mapping also marks the classes
+    already derived from `subclass` (`d`)."""
 
     def test_each_registration_walks_the_registry_so_far(self) -> None:
         class Target(ABC):
@@ -410,6 +510,56 @@ class TestRegistration:
 
         # k - 1 registered classes tested, plus the cycle test on the new one
         assert per_call == list(range(1, 41))
+
+    def test_a_sequence_abc_marks_the_registered_classes_descendants(self) -> None:
+        """The `d` term: registering into a `Sequence` ABC, or an ABC
+        registered with one, reaches classes already derived from the
+        registered one; a plain ABC does not."""
+
+        def lineage() -> tuple[type, type]:
+            class Base:
+                def __len__(self) -> int:
+                    return 1
+
+                def __getitem__(self, index: int) -> int:
+                    if index:
+                        raise IndexError(index)
+                    return 7
+
+            class Child(Base):
+                pass
+
+            class Grandchild(Child):
+                pass
+
+            return Base, Grandchild
+
+        def matches_a_sequence(obj: object) -> bool:
+            match obj:
+                case [_]:
+                    return True
+                case _:
+                    return False
+
+        class Plain(ABC):
+            pass
+
+        ordered: Any = ABCMeta("Ordered", (Sequence,), {})
+
+        base, grandchild = lineage()
+        Plain.register(base)
+        assert not matches_a_sequence(grandchild())
+
+        base, grandchild = lineage()
+        assert not matches_a_sequence(grandchild())
+        ordered.register(base)
+        assert matches_a_sequence(grandchild())
+
+        virtual: Any = ABCMeta("Virtual", (ABC,), {})
+        ordered.register(virtual)
+        base, grandchild = lineage()
+        virtual.register(base)
+        assert matches_a_sequence(grandchild())
 
     def test_register_returns_the_class_and_checks_no_methods(self) -> None:
         class Drawable(ABC):

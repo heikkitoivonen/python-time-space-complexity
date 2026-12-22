@@ -228,6 +228,12 @@ PROGRAM_MODULES = {"antigravity", "idlelib.idle"}
 # leaves every dunder out of the manifests, so these are found at runtime instead; see
 # audited_dunders().
 DUNDER_MODULES = {
+    "__future__",
+    "abc",
+    "aifc",
+    "annotationlib",
+    "antigravity",
+    "argparse",
     "csv",
     "builtins",
 }
@@ -241,6 +247,8 @@ RETURNED_TYPES = {
     "csv.csvwriter": ("_csv.Writer", "writer"),
     "csv.csvreader.dialect": ("_csv.Dialect", "dialect"),
     "csv.csvwriter.dialect": ("_csv.Dialect", "dialect"),
+    "__future__._Feature": ("__future__._Feature", "_Feature"),
+    "argparse._SubParsersAction": ("argparse._SubParsersAction", "_SubParsersAction"),
 }
 # POSIX start methods read os.WNOHANG at import, so on Windows they raise
 # AttributeError rather than ImportError; they are unavailable there, not broken.

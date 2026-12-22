@@ -52,9 +52,40 @@ quadratic pass. `evaluate()` on cached code is timed at 1,000 against
 x9 for x10; `eval_str=True`, which compiles on every call, costs x98 for
 x100 in items.
 
-Not varied: the shape of the expressions beyond that one subscript (no
-nesting, attributes, operators or literals), the cost of a
-call made inside an annotation, and the number of type parameters, closure
+The dunder rows are settled by observation. `Format`'s five audited dunders
+are `enum.Enum`'s own functions; `copy.copy()` and `copy.deepcopy()` return
+the member, and at every pickle protocol `__reduce_ex__` gives the class and
+the value and loading returns the same member. `ForwardRef` equality is
+checked field by field: text, `module`, `owner` and `is_class` each separate
+two references, and two `FORWARDREF` results for one unresolved name compare
+and hash equal while a reference constructed with the same text and owner
+does not, because the result also carries the function's globals. Two
+`FORWARDREF` retries of one `evaluate()` over equal globals agree in every
+other field and hold equal but distinct merged namespaces, and compare
+unequal, so the globals are compared by identity. Comparing and hashing an
+undefined name or a malformed expression raises nothing and leaves
+`__code__` empty. The `e` term of `==` is timed on equal texts held as
+distinct strings, 2,000 against 20,000,000 characters: x1,200 for x10,000
+against x1 for a bound without `e`, and the traced peak of `==` and
+`hash()` on 2,000,000-character references stays under 64KB. A `FORWARDREF`
+result for a subscript of 20,000 names holds no text until first used: its
+first `hash()` peaks at 830KB for a 149,000-character text, its second at
+260 bytes. A result whose names resolved to values holds each as an extra
+name, which every `hash()`, and every `==` that reaches that field, sorts
+into a fresh tuple (read from the source): a second hash peaks at 1.9KB
+for 10 such names and 300KB for 2,000. So the `==`, `hash()` and `|` rows
+price space in `e`, which a constructed reference does not reach. The `u` term of `|` is counted with source texts whose
+`__hash__` counts calls per text: one `|` against a union of 10 and of
+1,000 references hashes every argument, each the same number of times,
+three on 3.14 and 3.15. `repr()` is checked to hold the whole source text
+of a constructed reference and only the fields that are set; from 3.14.5 a
+`FORWARDREF` result whose names were resolved to values shows those values
+instead of its stored text, which is not asserted.
+
+Not varied: the length of a reference's `module` string, a module name
+that `==`, `hash()` and `repr()` also read, the shape of the expressions
+beyond that one subscript (no nesting, attributes, operators or literals),
+the cost of a call made inside an annotation, and the number of type parameters, closure
 cells and wrapper layers an evaluation consults, none of which carries a
 term on the page. The `l` term is timed on `ForwardRef.evaluate()` twice:
 a given `locals` of 10 against 1,000,000 names costs x480 to x740 with a
@@ -76,6 +107,7 @@ boundary at 3.14.1 is described above and not asserted, so the file holds on
 every 3.14 patch.
 """
 
+import collections
 import gc
 import importlib
 import pathlib
@@ -87,7 +119,7 @@ import time
 import tracemalloc
 import types
 from collections.abc import Callable
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
@@ -474,6 +506,220 @@ class TestLookupsAndReprs:
         assert result["b"] is source["b"]
 
 
+class CountingText(str):
+    """Source text that counts how often each text is hashed."""
+
+    hashes: ClassVar[collections.Counter[str]] = collections.Counter()
+
+    def __hash__(self) -> int:
+        CountingText.hashes[str(self)] += 1
+        return super().__hash__()
+
+
+class TestFormatDunders:
+    """The two `Format` dunder rows: `enum.Enum` supplies all five, a copy is the
+    member itself, and a pickle stores the value and loads the same member."""
+
+    def test_the_dunders_are_enums_own(self) -> None:
+        enum = importlib.import_module("enum")
+
+        for name in ("__repr__", "__dir__", "__copy__", "__deepcopy__", "__reduce_ex__"):
+            assert name not in vars(Format), name
+            assert getattr(Format, name) is getattr(enum.Enum, name), name
+
+    def test_repr_and_dir_describe_the_member(self) -> None:
+        listing = dir(Format.VALUE)
+
+        assert repr(Format.VALUE) == "<Format.VALUE: 1>"
+        assert listing == sorted(listing)
+        assert {"name", "value", "STRING"} <= set(listing)
+
+    def test_a_copy_is_the_member_and_a_pickle_loads_the_same_member(self) -> None:
+        copy = importlib.import_module("copy")
+        pickle = importlib.import_module("pickle")
+
+        for member in Format:
+            assert copy.copy(member) is member
+            assert copy.deepcopy(member) is member
+            for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+                assert member.__reduce_ex__(protocol) == (Format, (member.value,))
+                assert pickle.loads(pickle.dumps(member, protocol)) is member
+
+
+class TestForwardRefDunders:
+    """The ForwardRef dunder rows. Equality is observed field by field, the
+    union's `u` term by counting the hashes one `|` makes, and the repr's
+    length against the source text's."""
+
+    def test_equal_fields_compare_and_hash_equal(self) -> None:
+        class Owner:
+            pass
+
+        first = ForwardRef("Row", module="m", owner=Owner, is_class=True)
+        second = ForwardRef("Row", module="m", owner=Owner, is_class=True)
+
+        assert first == second and first is not second
+        assert hash(first) == hash(second)
+        assert {first: 1}[second] == 1
+
+    def test_each_compared_field_separates_two_references(self) -> None:
+        class Owner:
+            pass
+
+        base = ForwardRef("Row", module="m", owner=Owner)
+
+        assert base != ForwardRef("Col", module="m", owner=Owner)
+        assert base != ForwardRef("Row", module="n", owner=Owner)
+        assert base != ForwardRef("Row", module="m", owner=type("Owner", (), {}))
+        assert base != ForwardRef("Row", module="m", owner=Owner, is_class=True)
+
+    def test_a_forwardref_result_also_compares_its_globals_by_identity(self) -> None:
+        """Two retries of one reference over equal globals build their results
+        in distinct merged namespaces, and nothing else about them differs."""
+        fn = function_with("Missing")
+        first = get_annotations(fn, format=Format.FORWARDREF)["a0"]
+        second = get_annotations(fn, format=Format.FORWARDREF)["a0"]
+
+        assert first is not second
+        assert first == second and hash(first) == hash(second)
+        assert first.__forward_arg__ == "Missing" and first.__owner__ is fn
+        assert first != ForwardRef("Missing", owner=fn), "same text and owner, no globals"
+
+        ref = ForwardRef("list[Missing]")
+        left = ref.evaluate(format=Format.FORWARDREF, globals={"a": 1}).__args__[0]
+        right = ref.evaluate(format=Format.FORWARDREF, globals={"a": 1}).__args__[0]
+        fields = ("__arg__", "__forward_module__", "__owner__", "__forward_is_class__")
+        fields += ("__cell__", "__extra_names__")
+
+        assert left.__forward_arg__ == right.__forward_arg__ == "Missing"
+        for field in fields:
+            assert object.__getattribute__(left, field) == object.__getattribute__(right, field)
+        assert left.__globals__ == right.__globals__
+        assert left.__globals__ is not right.__globals__
+        assert left != right
+
+    def test_comparing_and_hashing_evaluate_and_compile_nothing(self) -> None:
+        undefined = ForwardRef("Missing")
+        malformed = ForwardRef("1 +")
+
+        assert undefined == ForwardRef("Missing")
+        assert malformed == ForwardRef("1 +")
+        hash(undefined)
+        hash(malformed)
+        assert undefined.__code__ is None
+        assert malformed.__code__ is None
+        with pytest.raises(SyntaxError):
+            malformed.evaluate()
+
+    def test_or_builds_a_union_in_either_order_and_collapses_equal_references(self) -> None:
+        ref = ForwardRef("Row")
+
+        assert types.UnionType is importlib.import_module("typing").Union
+        assert isinstance(ref | int, types.UnionType)
+        assert (ref | int).__args__ == (ref, int)
+        assert (int | ref).__args__ == (int, ref)
+        assert (ref | None).__args__ == (ref, type(None))
+        assert ref | ForwardRef("Row") is ref
+
+    def test_or_hashes_each_argument_of_a_union_operand(self) -> None:
+        """One `|` hashes the reference and every argument of a union operand
+        the same number of times each (three on 3.14 and 3.15), so the count
+        per argument is the same at 10 and 1,000 arguments."""
+
+        def hashes_for(u: int) -> int:
+            members = [ForwardRef(CountingText(f"T{i}")) for i in range(u)]
+            union = members[0] | members[1]
+            for member in members[2:]:
+                union = union | member
+            assert len(union.__args__) == u
+            ref = ForwardRef(CountingText("Row"))
+            CountingText.hashes.clear()
+            assert len((ref | union).__args__) == u + 1
+            counts = set(CountingText.hashes.values())
+            assert set(CountingText.hashes) == {"Row"} | {f"T{i}" for i in range(u)}
+            assert len(counts) == 1, f"uneven hashes per argument: {sorted(counts)}"
+            return counts.pop()
+
+        small, large = hashes_for(10), hashes_for(1_000)
+
+        assert small > 0
+        assert large == small, f"{small} hashes per argument at 10, {large} at 1,000"
+
+    def test_repr_holds_the_source_text_and_the_fields_that_are_set(self) -> None:
+        class Owner:
+            pass
+
+        text = "list[" + ", ".join(f"T{i}" for i in range(2_000)) + "]"
+
+        assert repr(ForwardRef("Row")) == "ForwardRef('Row')"
+        assert repr(ForwardRef("Row", module="m", is_class=True)) == (
+            "ForwardRef('Row', module='m', is_class=True)"
+        )
+        assert repr(ForwardRef("Row", owner=Owner)) == f"ForwardRef('Row', owner={Owner!r})"
+        assert repr(ForwardRef(text)) == f"ForwardRef({text!r})"
+
+    def test_subclassing_is_refused(self) -> None:
+        with pytest.raises(TypeError, match="Cannot subclass ForwardRef"):
+            type("Sub", (ForwardRef,), {})
+
+    def test_constructed_references_compare_and_hash_in_constant_space(self) -> None:
+        first = ForwardRef("a" * 2_000_000)
+        second = ForwardRef("a" * 2_000_000)
+        assert first.__forward_arg__ is not second.__forward_arg__
+        assert first == second, "warms the method and the strings' hashes before tracing"
+        assert hash(first) == hash(second)
+
+        gc.collect()
+        tracemalloc.start()
+        try:
+            assert first == second
+            assert hash(first) == hash(second)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+        assert peak < 64_000, f"2,000,000-character references peaked at {peak} bytes"
+
+    @staticmethod
+    def hash_peak(ref: Any) -> int:
+        gc.collect()
+        tracemalloc.start()
+        try:
+            hash(ref)
+            return tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+    def test_a_forwardref_result_builds_its_text_on_the_first_hash(self) -> None:
+        names = ", ".join(f"T{i}" for i in range(20_000))
+        ref = get_annotations(function_with(f"Missing[{names}]"), format=Format.FORWARDREF)["a0"]
+        assert object.__getattribute__(ref, "__arg__") is None, "the text is not built yet"
+
+        first = self.hash_peak(ref)
+        text = object.__getattribute__(ref, "__arg__")
+        second = self.hash_peak(ref)
+
+        assert text == f"Missing[{names}]"
+        assert first > len(text), f"first hash of {len(text)} characters peaked at {first} bytes"
+        assert second < 64_000, f"second hash peaked at {second} bytes"
+
+    def test_a_forwardref_result_allocates_with_its_resolved_names_on_every_hash(self) -> None:
+        """Each resolved name is held as an extra name, and every hash builds a
+        fresh tuple of them (sorted, per Lib/annotationlib.py): 2,000 against
+        10 names, x200, after a warm-up hash has built the text."""
+
+        def second_hash_peak(names: int) -> int:
+            annotation = "Missing[" + ", ".join(["int"] * names) + "]"
+            ref = get_annotations(function_with(annotation), format=Format.FORWARDREF)["a0"]
+            assert len(ref.__extra_names__) == names
+            hash(ref)
+            return self.hash_peak(ref)
+
+        small, large = second_hash_peak(10), second_hash_peak(2_000)
+
+        assert large > 20 * small, f"x200 in extra names peaked x{large / small:.1f}"
+
+
 @pytest.mark.timing
 class TestSizeTerms:
     """The g, m, r and n terms, each varied with the others held fixed."""
@@ -676,6 +922,26 @@ class TestSizeTerms:
         assert 3 < cached < 40, f"evaluate() on cached code x{cached:.1f} for x10 in e"
         assert 20 < eval_str < 2_000, f"eval_str x{eval_str:.1f} for x100 in e"
 
+    def test_equality_grows_with_the_source_text(self) -> None:
+        """Equal texts held as distinct strings, so the comparison reads them."""
+
+        def pair(length: int) -> tuple[Any, Any]:
+            return ForwardRef("a" * length), ForwardRef("a" * length)
+
+        small, large = pair(2_000), pair(20_000_000)
+        assert large[0].__forward_arg__ is not large[1].__forward_arg__
+
+        def compare(refs: tuple[Any, Any]) -> None:
+            for _ in range(20):
+                assert refs[0] == refs[1]
+
+        compare(small)
+        t_small = measure(lambda: compare(small))
+        t_large = measure(lambda: compare(large))
+        ratio = t_large / t_small
+
+        assert ratio > 100, f"x10,000 in e cost x{ratio:.1f} ({t_small:.2e}s to {t_large:.2e}s)"
+
     def test_type_repr_grows_with_the_result(self) -> None:
         small = tuple(range(10))
         large = tuple(range(100_000))
@@ -690,7 +956,10 @@ class TestSizeTerms:
 
 
 class TestPublicNamesAreDocumented:
-    """The Complexity Reference against the module's `__all__` and dir(ForwardRef)."""
+    """The Complexity Reference against the module's `__all__` and dir(ForwardRef).
+    The dunder rows are gated by the page-scoped audit; here they need only
+    name a dunder the class has, and the calls that spell them (`repr`,
+    `copy`, `ref == other`) are allowed through."""
 
     @staticmethod
     def documented_names() -> set[str]:
@@ -701,7 +970,8 @@ class TestPublicNamesAreDocumented:
         for line in text[start:end].splitlines():
             if not line.startswith("| `"):
                 continue
-            names.update(re.findall(r"`(?:Format\.|ForwardRef\.)?(\w+)", line.split("|")[1]))
+            operation = re.split(r"(?<!\\)\|", line)[1]
+            names.update(re.findall(r"`(?:Format\.|ForwardRef\.)?(\w+)", operation))
         return names
 
     @staticmethod
@@ -712,7 +982,8 @@ class TestPublicNamesAreDocumented:
         return public
 
     def test_the_extractor_sees_the_table(self) -> None:
-        assert {"get_annotations", "evaluate", "STRING", "type_repr"} <= self.documented_names()
+        expected = {"get_annotations", "evaluate", "STRING", "type_repr", "__or__", "__ror__"}
+        assert expected <= self.documented_names()
 
     def test_every_public_name_has_a_row(self) -> None:
         """The internal format has no row of its own; the Format row's note
@@ -724,7 +995,14 @@ class TestPublicNamesAreDocumented:
         assert not missing, f"public names without a row: {sorted(missing)}"
 
     def test_every_row_names_something_that_exists(self) -> None:
-        invented = self.documented_names() - self.public_names() - {"format"}
+        spellings = {"format", "repr", "dir", "copy", "pickle", "hash", "ref", "other", "class"}
+        documented = self.documented_names()
+        dunders = {
+            name
+            for name in documented
+            if name[:2] == "__" and (hasattr(Format, name) or hasattr(ForwardRef, name))
+        }
+        invented = documented - self.public_names() - dunders - spellings
 
         assert not invented, f"rows naming nothing that exists: {sorted(invented)}"
 

@@ -9,7 +9,7 @@ building or instantiating a plain class costs.
 `m` is the entries in a class body's namespace, `b` is the direct bases plus the abstract names
 they declare, `a` is the abstract methods a class is left with, and `g` is the registration and
 subclass links an ABC can reach: to its registered classes and its subclasses, followed recursively
-through every ABC among them. Attribute lookup, a plain class's MRO test, comparing and joining
+through every ABC among them. Attribute lookup, a class's MRO test, comparing and joining
 method names, and `__subclasshook__` are priced as O(1), as the default hook is.
 
 ## Complexity Reference
@@ -29,9 +29,9 @@ method names, and `__subclasshook__` are priced as O(1), as the default hook is.
 | `C.__abstractmethods__` | O(1) | O(1) | The frozenset stored at class creation, not recomputed |
 | Instantiating a concrete ABC subclass | O(1) | O(1) | Beyond `__init__`; the abstract methods are not looked at again |
 | Instantiating a class with abstract methods | O(a log a) | O(a) | `TypeError` naming every abstract method, sorted |
-| `isinstance(obj, C)`, `issubclass(cls, C)`: first check of a class | O(g) | O(g) | Walks registered classes and subclasses recursively, caching the answer in every ABC it visits unless the registry holds the class directly |
-| `isinstance(obj, C)`, `issubclass(cls, C)`: cached | O(1) | O(1) | A positive answer stays cached; a negative one only until any ABC registers a new virtual subclass. A class registered directly is found in the registry instead, also O(1) |
-| `ABCMeta.register(subclass)` | O(g) | O(g) | Checks `issubclass(subclass, C)` first, then the reverse to refuse a cycle, so `g` includes `subclass`'s links when it is an ABC; unless already a subclass, adds one weak reference and a new cache token. Returns `subclass` |
+| `isinstance(obj, C)`, `ABCMeta.__instancecheck__(instance)`, `issubclass(cls, C)`, `ABCMeta.__subclasscheck__(subclass)`: first check of a class | O(g) | O(g) | Walks registered classes and subclasses recursively, caching the answer in every ABC it visits unless the registry holds the class directly |
+| `isinstance(obj, C)`, `ABCMeta.__instancecheck__(instance)`, `issubclass(cls, C)`, `ABCMeta.__subclasscheck__(subclass)`: cached | O(1) | O(1) | A positive answer stays cached; a negative one only until any ABC registers a new virtual subclass. A class registered directly is found in the registry instead, also O(1) |
+| `ABCMeta.register(subclass)` | O(g + d) | O(g + d) | Checks `issubclass(subclass, C)` first, then the reverse to refuse a cycle, so `g` includes `subclass`'s links when it is an ABC; unless already a subclass, adds one weak reference and a new cache token. When `match` treats `C` as a sequence or mapping, as it does `collections.abc.Sequence`, `Mapping` and the ABCs derived from or registered with them, also marks the classes already derived from `subclass`, walking up to `d` subclass links; `d` is 0 otherwise, or when `subclass` is immutable, as builtin types are. Returns `subclass` |
 | `ABCMeta.__subclasshook__(subclass)` | O(1) | O(1) | Override as a classmethod; returning `True` or `False` answers an uncached check before registration and inheritance are consulted |
 
 ### ABC
@@ -217,7 +217,7 @@ assert visits == []
 `__subclasshook__` answers first. It checks
 nothing about the class's methods, and the registered class does not gain the ABC in its MRO.
 Each call starts with an `issubclass()` check, which walks the classes already registered,
-so registering k classes one at a time into one ABC is O(k²) in total.
+so registering k plain classes one at a time into one ABC is O(k²) in total, plus each call's `d`.
 
 ```python
 from abc import ABC, abstractmethod

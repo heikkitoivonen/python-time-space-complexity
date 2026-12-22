@@ -51,8 +51,11 @@ Measurement scope:
   peak grows more than 8x from 200 to 800 members (measured 15x; linear
   would be 4x).
 * Dispatching to one of 10,000 subcommands costs under 3x dispatching to one
-  of 10 (measured about 1x). The subparser's values are asserted copied onto
-  the parent's namespace.
+  of 10 (measured about 1x). A recording `parser_class` shows
+  `_SubParsersAction.__call__` running the subparser's `parse_known_args()`
+  once, on exactly the strings after the command name, into a namespace of
+  its own whose values are asserted copied onto the parent's, and `add_subparsers()` is
+  asserted to return a `_SubParsersAction`.
 * `format_help()` over 1,600 options costs between 6x and 60x the same over
   100 (measured about 17x; quadratic would be 256x), and two calls return
   equal strings that are distinct objects. A formatter-counting
@@ -61,9 +64,25 @@ Measurement scope:
   the usage line before 3.12.8 and 3.13.1 is read from those releases' source.
 * `parse_args()` peaks under 30x from 10,000 to 100,000 positional strings
   (measured about 10x; quadratic space would be 100x).
+* A counting `Action` subclass sees one `__call__` per occurrence of an option
+  and one per positional, a `nargs='*'` positional included when it matches
+  nothing, and none for an absent option; the base `Action.__call__` raises
+  `NotImplementedError`.
+* `repr()` of an action names exactly the parameters of `argparse.Action()`,
+  and contains the full repr of its 1,000-element `choices` list and of its
+  `default`; `repr()` of a namespace lists every attribute; `repr()` of
+  parsers declaring 0 and 1,000 options is the same string, naming its six
+  settings. `FileType`'s repr always shows the mode and leaves out the other
+  arguments left at their defaults. That these are O(h) is read from
+  `_AttributeHolder.__repr__` and `FileType.__repr__` in Lib/argparse.py, one
+  `repr()` per value and one join; the time is not measured.
+* `str(ArgumentError)` is asserted in both of its forms, with and without an
+  argument name.
 * `vars(namespace)` is the namespace's `__dict__` by identity; `in`,
-  equality, `Namespace(**kwargs)`, `FileType` opening at conversion,
-  `BooleanOptionalAction`'s `--no-` spelling, `Action.format_usage()`,
+  equality (and inequality with a `dict` of the same items, `__eq__`
+  returning `NotImplemented`), `Namespace(**kwargs)`, `FileType` opening at
+  conversion, `'-'` and an unopenable path, `BooleanOptionalAction`'s `--no-`
+  spelling and both values its `__call__` stores, `Action.format_usage()`,
   `register()`, `convert_arg_line_to_args()` once per argument-file line,
   `error()` and `exit()` raising `SystemExit`, and `parse_intermixed_args()`
   raising `TypeError` with subcommands are asserted by behaviour.
@@ -105,8 +124,15 @@ Not settled here:
   each block of text with textwrap. That bound assumes words shorter than a
   line: `textwrap` splits a longer word by slicing off one line at a time,
   copying the rest each time, and that case is not priced.
-* `error()`'s O(m) term for the message and `exit()` writing its message are
-  read from Lib/argparse.py; the message length is not varied.
+* `error()`'s O(m) term for the message, `exit()` writing its message,
+  `ArgumentError.__str__` formatting it and `FileType.__call__` formatting an
+  `OSError` into `ArgumentTypeError` are read from Lib/argparse.py; the
+  message length is not varied.
+* The O(h) of `repr()` assumes O(1)-per-character reprs of the values shown;
+  a value whose own `__repr__` does more is the caller's cost. Only a list in
+  `choices` was rendered; a `range` reprs in O(1) whatever its length.
+* `FileType.__call__` is O(1) under the cost model that prices `type`
+  conversion at O(1); the cost of `open()` itself is the operating system's.
 * A `range` in `choices` answers `in` arithmetically only for `int` values,
   so the page names a set, not a `range`, as the unscanned container.
 """
@@ -115,6 +141,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import inspect
 import io
 import pathlib
 import re
@@ -557,6 +584,32 @@ class TestSubcommands:
         assert namespace.command == "r" and namespace.fast is True
         assert not hasattr(namespace, "force")
 
+    def test_dispatch_parses_the_rest_with_the_chosen_subparser(self) -> None:
+        class Recording(argparse.ArgumentParser):
+            def parse_known_args(self, *args: Any, **kwargs: Any) -> Any:
+                handed.append(list(args[0]))
+                result = super().parse_known_args(*args, **kwargs)
+                returned.append(result[0])
+                return result
+
+        handed: list[list[str]] = []
+        returned: list[argparse.Namespace] = []
+        parser = argparse.ArgumentParser()
+        subcommands = parser.add_subparsers(dest="command", parser_class=Recording)
+        run = subcommands.add_parser("run")
+        run.add_argument("--fast", action="store_true")
+        run.add_argument("targets", nargs="*")
+        subcommands.add_parser("stop")
+
+        namespace = parser.parse_args(["run", "--fast", "a", "b"])
+
+        assert isinstance(subcommands, argparse._SubParsersAction)
+        assert handed == [["--fast", "a", "b"]]
+        assert len(returned) == 1 and returned[0] is not namespace
+        assert vars(returned[0]) == {"fast": True, "targets": ["a", "b"]}
+        assert namespace.command == "run" and namespace.fast is True
+        assert namespace.targets == ["a", "b"]
+
     def test_intermixed_parsing_rejects_subcommands(self) -> None:
         parser = argparse.ArgumentParser()
         parser.add_subparsers()
@@ -758,6 +811,116 @@ class TestActionsAndTypes:
         assert len(set(constants)) == len(constants)
 
 
+class TestActionProtocol:
+    """`Action.__call__()` | O(1), called once per occurrence of an option and once
+    per positional; `BooleanOptionalAction.__call__()` stores `False` for a
+    `--no-` spelling; `FileType.__call__()` is one `open()`."""
+
+    def test_the_base_action_refuses_to_be_called(self) -> None:
+        action = argparse.Action(["--x"], "x")
+
+        with pytest.raises(NotImplementedError, match="__call__"):
+            action(argparse.ArgumentParser(), argparse.Namespace(), None)
+
+    def test_parsing_calls_an_action_once_per_occurrence(self) -> None:
+        calls: list[tuple[Any, Any]] = []
+
+        class Counting(argparse.Action):
+            def __call__(
+                self, parser: Any, namespace: Any, values: Any, option_string: Any = None
+            ) -> None:
+                calls.append((values, option_string))
+                setattr(namespace, self.dest, values)
+
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--tag", action=Counting, default="unset")
+        parser.add_argument("rest", action=Counting, nargs="*")
+
+        absent = parser.parse_args([])
+        assert calls == [([], None)], "an absent option was called, or the positional was not"
+        assert absent.tag == "unset"
+
+        calls.clear()
+        parser.parse_args(["--tag", "a", "--tag", "b", "x", "y"])
+        assert calls == [("a", "--tag"), ("b", "--tag"), (["x", "y"], None)]
+
+    def test_boolean_optional_action_stores_both_values(self) -> None:
+        parser = argparse.ArgumentParser()
+        action = parser.add_argument("--color", action=argparse.BooleanOptionalAction)
+        namespace = argparse.Namespace()
+
+        action(parser, namespace, None, "--no-color")
+        assert namespace.color is False
+        action(parser, namespace, None, "--color")
+        assert namespace.color is True
+
+    def test_file_type_maps_a_dash_and_reports_an_unopenable_path(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            reading, writing = argparse.FileType("r"), argparse.FileType("w")
+
+        assert reading("-") is sys.stdin and writing("-") is sys.stdout
+        with pytest.raises(argparse.ArgumentTypeError, match="can't open"):
+            reading(str(tmp_path / "missing" / "file.txt"))
+
+
+class TestReprAndStr:
+    """`repr()` of an action, a namespace or a parser | O(h);
+    `repr(file_type)` | O(1); `str(error)` | O(m)."""
+
+    def test_an_action_repr_renders_its_choices_and_default_in_full(self) -> None:
+        choices = [f"choice{index}" for index in range(1_000)]
+        default = ["d"] * 1_000
+        parser = argparse.ArgumentParser()
+
+        action = parser.add_argument("--pick", choices=choices, default=default, help="pick")
+        text = repr(action)
+
+        keywords = list(inspect.signature(argparse.Action).parameters)
+        assert re.findall(r"(?:\(|, )(\w+)=", text) == keywords
+        assert text.startswith("_StoreAction(option_strings=['--pick'], dest='pick'")
+        assert f"choices={choices!r}" in text and f"default={default!r}" in text
+        assert len(text) > len(repr(choices)) + len(repr(default))
+
+    def test_a_namespace_repr_lists_every_attribute(self) -> None:
+        namespace = argparse.Namespace(**{f"a{index}": index for index in range(100)})
+
+        text = repr(namespace)
+
+        assert text == "Namespace(" + ", ".join(f"a{i}={i}" for i in range(100)) + ")"
+
+    def test_a_parser_repr_does_not_grow_with_its_arguments(self) -> None:
+        empty, full = parser_with_options(0), parser_with_options(1_000)
+
+        assert repr(empty) == repr(full)
+        assert repr(full) == (
+            "ArgumentParser(prog='tool', usage=None, description=None, "
+            "formatter_class=<class 'argparse.HelpFormatter'>, "
+            "conflict_handler='error', add_help=True)"
+        )
+
+    def test_a_file_type_repr_leaves_out_defaults(self) -> None:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            plain = argparse.FileType()
+            configured = argparse.FileType("wb", 0, encoding="utf-8", errors="strict")
+
+        assert repr(plain) == "FileType('r')"
+        assert repr(configured) == "FileType('wb', 0, encoding='utf-8', errors='strict')"
+
+    def test_an_argument_error_str_names_the_argument(self) -> None:
+        parser = argparse.ArgumentParser(exit_on_error=False)
+        parser.add_argument("--count", type=int)
+
+        with pytest.raises(argparse.ArgumentError) as raised:
+            parser.parse_args(["--count", "x"])
+
+        assert str(raised.value) == f"argument --count: {raised.value.message}"
+        assert str(argparse.ArgumentError(None, "plain message")) == "plain message"
+
+
 class TestNamespace:
     """`vars(namespace)` | O(1) is the live dict; `in` and `==` read it."""
 
@@ -776,6 +939,12 @@ class TestNamespace:
         assert "a" in namespace and "c" not in namespace
         assert namespace == argparse.Namespace(b=2, a=1)
         assert namespace != argparse.Namespace(a=1)
+
+    def test_a_dict_with_the_same_items_is_not_equal(self) -> None:
+        namespace = argparse.Namespace(a=1, b=2)
+
+        assert namespace != {"a": 1, "b": 2}
+        assert namespace.__eq__({"a": 1, "b": 2}) is NotImplemented
 
     def test_parse_args_fills_a_given_namespace(self) -> None:
         namespace = argparse.Namespace(extra=True)
