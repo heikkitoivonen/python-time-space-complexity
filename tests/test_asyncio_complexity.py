@@ -1,10 +1,13 @@
 """Tests for docs/stdlib/asyncio.md.
 
 docs/stdlib/asyncio.md prices the scheduling asyncio does around a coroutine,
-never the coroutine or the I/O it waits on. Nothing here opens a socket or
-spawns a process: streams are driven by feeding a `StreamReader` directly, and
-the loop's two schedules are observed through their own containers. Most rows
-are settled by counting or by identity rather than by a clock.
+never the coroutine or the I/O it waits on. No test reaches past the host or
+has asyncio spawn a child process (the example runner starts an interpreter per
+page block): streams are driven by feeding a `StreamReader` directly, the
+`loop.sock_*` rows run over `socket.socketpair()` and loopback peers in this
+process, and the loop's two schedules are observed through their own
+containers. Most rows are
+settled by counting or by identity rather than by a clock.
 
 Measurement scope:
 
@@ -91,19 +94,101 @@ Measurement scope:
   registration, the other watchers' `attach_loop()` and every `close()`
   are read from Lib/asyncio/unix_events.py, including 3.11's pidfd
   watcher, which closes its pidfds in both.
+* `TimerHandle` comparisons are counted with arguments that are distinct but
+  equal objects, whose `__eq__` records each call. 64 timers on one deadline
+  are pushed with no argument compared, since the heap uses `<` only; `==`,
+  `<=` and `>=` between two handles on a shared deadline each compare every
+  one of 5 and of 50 arguments once, `<` and `>` compare none, and handles on
+  different deadlines compare none.
+* `__await__()` and `__iter__()` build iterators of one type on a future and
+  on a task, and on a done future the first step stops with the result.
+* The `repr()` rows assert what each repr contains. A future with 3 and with
+  300 callbacks names its first and last, no middle one, and differs only in
+  the count's digits; reading 200,000 callbacks still peaks above 800 KB
+  under tracemalloc, the copied callback list, where 3 stay under 20 KB. A
+  million-character result is truncated and a 10,000-character exception is
+  not. The quadratic copying down a deep task chain is read from
+  Lib/asyncio/base_tasks.py; chains are run at depths 3 and 10 only. A task's repr holds one `wait_for=` per link of a chain of tasks each
+  awaiting the next, at depths 3 and 10. A queue's `repr()` and `str()`
+  contain all 500 queued integers. `Lock`, `Event` and `Condition` reprs read
+  a waiter collection whose iteration raises, at length 1,000; a semaphore's
+  calls `cancelled()` on each of 1,000 cancelled waiters. A `StreamReader`
+  holding a million bytes reprs in under 100 characters. A handle's
+  arguments are hidden outside debug mode from 3.13 and shown, truncated,
+  before it; both halves are asserted. A cancelled handle keeps its callback
+  in its repr only in debug mode. Debug mode, which the page's bounds
+  exclude, is asserted to store a stack per handle and a repr on cancel. A
+  `Server` repr shows each of its three descriptors.
+* The `__del__` rows are called directly. A future's exception left
+  unretrieved calls the loop's exception handler once, and not at all after
+  `result()`, `exception()` or a `cancel()` that returned `False`; a pending task calls it, a cancelled one does
+  not, nor does one with the report turned off: the task
+  `run_until_complete()` wraps a coroutine in has it off while it runs, and
+  the child `gather()` wraps a coroutine in has it off from creation. An unclosed loop and a `StreamWriter` with an open transport warn and
+  close; a writer whose loop is closed warns and leaves the transport open,
+  both on 3.11.7+ and 3.12.1+ only. The 3.11.5 and 3.11.6 writer that closes
+  without warning is read from source.
+  That a running loop warns without closing itself is read from
+  `BaseEventLoop.__del__` in Lib/asyncio/base_events.py.
+* The context managers: `Runner` creates its loop on entry and closes it on
+  exit; the four locks bind `None` and release; a barrier binds the arrival
+  index in arrival order; a `TaskGroup` and a `Timeout` refuse a second
+  entry; entering `timeout(10)` pushes one `TimerHandle`, `timeout(0)`,
+  already due, schedules a plain `Handle` instead, and `timeout(None)`
+  schedules nothing. An expired block raising a 1- and a
+  50-link `ValueError` chain gets `TimeoutError` inserted right before the
+  `CancelledError` on 3.13+, and keeps the chain unchanged on 3.11 and 3.12;
+  the `ExceptionGroup` walk, the condition that the task was not cancelled
+  again, and the extra `TimeoutError` objects are read from
+  Lib/asyncio/timeouts.py. Entering a
+  server does not start it, and exiting closes its sockets. The 3.11-3.13
+  child watchers: the abstract pair raises, the other four return
+  themselves, `FastChildWatcher` logs a stray only on the outermost exit,
+  `ThreadedChildWatcher.__del__()` warns only with a live thread, not with
+  none or with only a finished one, and a
+  subclass warns of deprecation on 3.12 and 3.13 but not on 3.11.
+* The socket rows: `sock_recv` and `sock_recvfrom` asked for 8 MiB and given
+  1 or 2 bytes peak at or above 8 MiB under tracemalloc, and the `_into`
+  forms stay under a quarter of that. `sock_sendall` pushes 8 MiB through
+  socket buffers set to 64 KiB on a socket whose `send` classifies its
+  argument: the first send is handed `data` itself and every later one, at
+  least one, a `memoryview` whose `.obj` is `data`, none a copy; the run
+  peaks under 2 MiB. `sock_connect` is
+  run on a socket whose `connect` records the address and refuses the first
+  one: a host name is looked up once, through a substituted `getaddrinfo`
+  returning two addresses, the refusal propagates, and the second address is
+  never tried; a numeric address is not looked up. These run on selector
+  loops; the proactor loop's mechanism is not exercised. `add_reader` twice cancels
+  the first handle, and a descriptor a transport owns is refused until the
+  transport is closing. The two
+  subprocess calls raise `ValueError` for each text-mode option with the
+  transport factory replaced by one that fails if reached, and reach it with
+  `text`, `universal_newlines`, `encoding` and `errors` at their defaults.
+* `Condition.acquire`, `release` and `locked` are the wrapped lock's bound
+  methods. `slow_callback_duration` is 0.1 by default, and set to 0 it logs
+  each of two named callbacks in debug mode and nothing outside it.
 * Dimensions these tests do *not* vary: the separator length and tuple size in
   the `readuntil` timing test, which uses a single one-byte separator; the
   number of done callbacks on a cancelled future; the transport behind
   `writelines`, which is only ever the default one here; and the item cost in
-  every queue test, which uses small integers throughout.
+  every queue test, which uses small integers throughout; the reprs of
+  results, exceptions and transports a repr embeds, beyond the sizes above;
+  and `Barrier`, `TaskGroup`, `Timeout` and loop reprs, which are checked for
+  content at one size each; replacing a writer, and the survival of a reader
+  across it, in `add_writer`; `ExceptionGroup` shapes in an expired
+  `timeout()` block; and a `Timeout`'s repr after exit.
 
 Claims execution cannot settle here, and why:
 
-* Every "+ round trip" row - `open_connection`, `start_server`,
-  `create_connection`, `getaddrinfo`, `drain`, `start_tls`, `sendfile` and the
-  subprocess spawns. Their local bound is reached only with a peer or a child
-  process on the other side; no test here supplies one, and the round trip the
-  page excludes is the part that dominates.
+* The wait in every "+ round trip" row, such as `open_connection`,
+  `create_connection`, `create_datagram_endpoint`, `getaddrinfo`, `drain`,
+  `start_tls`, `sendfile` and the `loop.sock_*` calls, and the spawn in every
+  "+ the spawn" row, `loop.subprocess_exec` and `loop.subprocess_shell`
+  included. The socket tests use peers in this process, which answer at once;
+  a remote peer, a real resolver or an asyncio child process is never
+  supplied, and waiting on one is the part the page excludes and the part
+  that dominates. Binding listeners in `create_server` and `start_server` is
+  read from source.
 * The transport and protocol tables. Transports are created by the loop against
   a real socket, pipe or subprocess, and protocol methods are callbacks whose
   cost belongs to the application. The rows state what asyncio does around each
@@ -115,11 +200,13 @@ Claims execution cannot settle here, and why:
   task and generator counts they walk, but the executor shutdown they wait on
   is the thread pool's, not asyncio's.
 * The Windows-only submodules `asyncio.windows_events` and
-  `asyncio.windows_utils` cannot be imported on this platform, so the page's
-  API audit reports two inspection errors here and its gate cannot pass on
-  Linux. The official API inventory lists no public names under either module,
-  so this is a platform limitation rather than a documentation gap: the page's
-  scoped audit reports zero missing names.
+  `asyncio.windows_utils` cannot be imported on Linux, so the page's API audit
+  lists them under import errors, which do not fail its gate. The official API
+  inventory lists no public names under either module, so this is a platform
+  limitation rather than a documentation gap: the page's scoped audit reports
+  zero missing names on 3.11 through 3.15.
+* Deallocation is not priced beyond what a `__del__` does when called: the
+  exception handler a finalizer reaches is priced on its own row.
 * `asyncio.EventLoop` being the platform's loop class is asserted only as a
   loop class, since which class it is differs by platform.
 """
@@ -127,17 +214,26 @@ Claims execution cannot settle here, and why:
 import asyncio
 import asyncio.base_events
 import asyncio.tasks
+import collections
 import contextlib
+import copy
+import gc
 import heapq
 import inspect
+import operator
 import pathlib
+import pickle
 import re
+import selectors
 import signal
+import socket
 import subprocess
 import sys
 import textwrap
 import threading
 import time
+import tracemalloc
+import types
 import warnings
 from typing import Any
 
@@ -2439,6 +2535,1104 @@ class TestCallGraphIntrospection:
             return after_add, after_discard
 
         assert asyncio.run(main()) == (1, 0)
+
+
+def set_internal(obj: Any, name: str, value: Any) -> None:
+    """Replace a private attribute or a method on one instance."""
+    setattr(obj, name, value)
+
+
+class EqCounter:
+    """Hands out distinct, equal arguments and counts the `==` calls between them."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        counter = self
+
+        class Argument:
+            def __eq__(self, other: object) -> bool:
+                counter.calls += 1
+                return isinstance(other, Argument)
+
+            __hash__ = object.__hash__
+
+        self.argument = Argument
+
+    def new(self) -> Any:
+        return self.argument()
+
+
+class Unwalkable:
+    """A waiter collection with a length that refuses to be iterated."""
+
+    def __init__(self, length: int) -> None:
+        self.length = length
+
+    def __len__(self) -> int:
+        return self.length
+
+    def __iter__(self) -> Any:
+        raise AssertionError("the repr walked the waiters")
+
+
+class FakeTransport:
+    """Just enough transport for a StreamWriter, without a socket."""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    def is_closing(self) -> bool:
+        return self.closed
+
+    def close(self) -> None:
+        self.closed = True
+
+    def __repr__(self) -> str:
+        return "<FakeTransport>"
+
+
+@contextlib.contextmanager
+def selector_loop() -> Any:
+    """A selector loop on every platform, since only it has the fd watchers."""
+    loop = asyncio.SelectorEventLoop()
+    try:
+        yield loop
+    finally:
+        loop.close()
+
+
+def noop(*args: Any) -> None:
+    """A callback with a source location for reprs to show."""
+
+
+class TestTimerHandleComparisons:
+    """`handle < other` | O(1); `handle == other` | O(i); `hash(handle)` | O(1)."""
+
+    def test_the_timer_heap_never_compares_arguments(self) -> None:
+        """64 timers share one deadline, so a heap that fell back to `==` would reach them."""
+        counter = EqCounter()
+        loop = asyncio.new_event_loop()
+        try:
+            when = loop.time() + 100
+            handles = [loop.call_at(when, noop, counter.new()) for _ in range(64)]
+            assert len(internal(loop, "_scheduled")) == 64
+            assert not handles[0] < handles[1]
+            assert counter.calls == 0, "scheduling compared the timers' arguments"
+            for handle in handles:
+                handle.cancel()
+        finally:
+            loop.close()
+
+    @pytest.mark.parametrize("arguments", [5, 50])
+    def test_equality_compares_every_argument_when_deadlines_tie(self, arguments: int) -> None:
+        counter = EqCounter()
+        loop = asyncio.new_event_loop()
+        try:
+            timer = asyncio.TimerHandle
+
+            def make(when: float) -> Any:
+                return timer(when, noop, tuple(counter.new() for _ in range(arguments)), loop)
+
+            first, second, later = make(10.0), make(10.0), make(20.0)
+
+            for compare in (operator.eq, operator.le, operator.ge):
+                counter.calls = 0
+                assert compare(first, second)
+                assert counter.calls == arguments, f"{compare.__name__} on a shared deadline"
+            for compare in (operator.lt, operator.gt):
+                counter.calls = 0
+                assert not compare(first, second)
+                assert counter.calls == 0, f"{compare.__name__} read the arguments"
+
+            counter.calls = 0
+            assert first != later and first < later and first <= later and later >= first
+            assert counter.calls == 0, "different deadlines decided without the arguments"
+        finally:
+            loop.close()
+
+    def test_the_hash_is_the_deadlines(self) -> None:
+        loop = asyncio.new_event_loop()
+        try:
+            handle = asyncio.TimerHandle(12.5, noop, (object(),), loop)
+            assert hash(handle) == hash(12.5)
+            assert "when=12.5" in repr(handle), "a timer's repr adds its deadline"
+        finally:
+            loop.close()
+
+
+class TestReprs:
+    """The `repr()` rows: what each shows, and what does not grow it."""
+
+    def test_a_future_shows_two_callbacks_however_many_it_holds(self) -> None:
+        def first_callback(future: Any) -> None:
+            pass
+
+        def last_callback(future: Any) -> None:
+            pass
+
+        loop = asyncio.new_event_loop()
+        try:
+            lengths = {}
+            for callbacks in (3, 300):
+                future = loop.create_future()
+                future.add_done_callback(first_callback)
+                for _ in range(callbacks - 2):
+                    future.add_done_callback(noop)
+                future.add_done_callback(last_callback)
+                text = repr(future)
+                assert f"<{callbacks - 2} more>" in text
+                assert "first_callback" in text and "last_callback" in text
+                assert "noop" not in text, "a middle callback was shown"
+                lengths[callbacks] = len(text)
+                future.cancel()
+            assert lengths[300] - lengths[3] <= 2, "only the count's digits may grow"
+        finally:
+            loop.close()
+
+    def test_a_future_copies_its_callback_list_to_read_it(self) -> None:
+        """The row's O(k): 200,000 callbacks cost a list of 200,000 entries."""
+        loop = asyncio.new_event_loop()
+        try:
+            peaks = {}
+            for callbacks in (3, 200_000):
+                future = loop.create_future()
+                for _ in range(callbacks):
+                    future.add_done_callback(noop)
+                _, peaks[callbacks] = traced_peak(lambda f=future: repr(f))
+                assert future.remove_done_callback(noop) == callbacks
+        finally:
+            loop.close()
+
+        assert peaks[200_000] > 200_000 * 4, f"peak {peaks[200_000]} for 200,000 callbacks"
+        assert peaks[3] < 20_000, f"peak {peaks[3]} for three callbacks"
+
+    def test_a_future_truncates_its_result_but_not_its_exception(self) -> None:
+        loop = asyncio.new_event_loop()
+        try:
+            done = loop.create_future()
+            done.set_result("r" * 1_000_000)
+            assert "rrr" in repr(done) and len(repr(done)) < 200
+
+            failed = loop.create_future()
+            failed.set_exception(ValueError("e" * 10_000))
+            assert "e" * 10_000 in repr(failed)
+            failed.exception()
+        finally:
+            loop.close()
+
+    @pytest.mark.parametrize("depth", [2, 9])
+    def test_a_task_repeats_the_chain_it_awaits(self, depth: int) -> None:
+        async def main() -> str:
+            gate = asyncio.get_running_loop().create_future()
+
+            async def link(remaining: int) -> None:
+                if remaining == 0:
+                    await gate
+                else:
+                    await asyncio.create_task(link(remaining - 1))
+
+            top = asyncio.create_task(link(depth))
+            for _ in range(depth + 5):
+                await asyncio.sleep(0)
+            text = repr(top)
+            gate.set_result(None)
+            await top
+            return text
+
+        assert asyncio.run(main()).count("wait_for=") == depth + 1
+
+    def test_a_queue_lists_every_item(self) -> None:
+        items = list(range(2_000, 2_500))
+        queue: asyncio.Queue[int] = asyncio.Queue()
+        for item in items:
+            queue.put_nowait(item)
+
+        shown, printed = repr(queue), str(queue)
+
+        assert str(items) in shown and str(items) in printed
+        assert "maxsize=0" in printed
+        assert hex(id(queue)) in shown and hex(id(queue)) not in printed
+
+    @pytest.mark.parametrize("name", ["Lock", "Event", "Condition"])
+    def test_lock_event_and_condition_count_waiters_without_walking_them(self, name: str) -> None:
+        primitive = getattr(asyncio, name)()
+        set_internal(primitive, "_waiters", Unwalkable(1_000))
+
+        assert "waiters:1000" in repr(primitive)
+
+    def test_a_semaphore_walks_its_waiters(self) -> None:
+        """`locked()` stops at the first live waiter, so every fake one is cancelled."""
+
+        class Waiter:
+            checks = 0
+
+            def cancelled(self) -> bool:
+                Waiter.checks += 1
+                return True
+
+        semaphore = asyncio.BoundedSemaphore(1)
+        set_internal(semaphore, "_waiters", collections.deque(Waiter() for _ in range(1_000)))
+
+        assert "unlocked, value:1, waiters:1000" in repr(semaphore)
+        assert Waiter.checks == 1_000
+
+    def test_a_barrier_shows_arrivals_out_of_parties(self) -> None:
+        assert "waiters:0/3" in repr(api("Barrier")(3))
+
+    def test_a_task_group_counts_its_tasks(self) -> None:
+        async def main() -> str:
+            async with api("TaskGroup")() as group:
+                for _ in range(3):
+                    group.create_task(asyncio.sleep(0))
+                return repr(group)
+
+        text = asyncio.run(main())
+        assert "tasks=3" in text and "entered" in text
+
+    def test_a_timeout_shows_its_deadline_only_while_entered(self) -> None:
+        async def main() -> tuple[str, str]:
+            timeout = api("timeout")(10)
+            before = repr(timeout)
+            async with timeout:
+                inside = repr(timeout)
+            return before, inside
+
+        before, inside = asyncio.run(main())
+        assert "when=" not in before
+        assert "when=" in inside
+
+    def test_a_loop_shows_three_flags(self) -> None:
+        loop = asyncio.new_event_loop()
+        try:
+            loop.set_debug(False)
+            assert "running=False closed=False debug=False" in repr(loop)
+        finally:
+            loop.close()
+
+    @pytest.mark.skipif(sys.version_info < (3, 13), reason="arguments hidden from 3.13")
+    def test_a_handle_shows_its_arguments_only_in_debug_mode(self) -> None:
+        loop = asyncio.new_event_loop()
+        try:
+            loop.set_debug(False)
+            handle = loop.call_soon(noop, "x" * 1_000)
+            assert "xxx" not in repr(handle)
+            assert "noop()" in repr(handle)
+            loop.set_debug(True)
+            shown = repr(handle)
+            assert "xxx" in shown and "x" * 1_000 not in shown, "truncated by reprlib"
+            handle.cancel()
+        finally:
+            loop.close()
+
+    def test_a_cancelled_handle_keeps_its_callback_only_in_debug_mode(self) -> None:
+        loop = asyncio.new_event_loop()
+        try:
+            for debug in (False, True):
+                loop.set_debug(debug)
+                handle = loop.call_soon(noop, "argument")
+                handle.cancel()
+                assert ("noop" in repr(handle)) is debug
+                assert "cancelled" in repr(handle)
+        finally:
+            loop.set_debug(False)
+            loop.close()
+
+    def test_debug_mode_captures_a_stack_and_formats_on_cancel(self) -> None:
+        """The scope sentence: the costs debug mode adds, which no bound includes."""
+        loop = asyncio.new_event_loop()
+        try:
+            for debug in (False, True):
+                loop.set_debug(debug)
+                handle = loop.call_soon(noop)
+                assert bool(internal(handle, "_source_traceback")) is debug
+                assert internal(handle, "_repr") is None
+                handle.cancel()
+                assert (internal(handle, "_repr") is not None) is debug
+        finally:
+            loop.set_debug(False)
+            loop.close()
+
+    @pytest.mark.skipif(sys.version_info >= (3, 13), reason="arguments hidden from 3.13")
+    def test_a_handle_shows_its_arguments_before_313(self) -> None:
+        loop = asyncio.new_event_loop()
+        try:
+            loop.set_debug(False)
+            handle = loop.call_soon(noop, "x" * 1_000)
+            shown = repr(handle)
+            assert "xxx" in shown and "x" * 1_000 not in shown, "truncated by reprlib"
+            handle.cancel()
+        finally:
+            loop.close()
+
+    def test_a_stream_reader_counts_its_buffer(self) -> None:
+        async def main() -> str:
+            reader = asyncio.StreamReader()
+            reader.feed_data(b"b" * 1_000_000)
+            return repr(reader)
+
+        text = asyncio.run(main())
+        assert "1000000 bytes" in text
+        assert len(text) < 100
+
+    def test_a_stream_writer_shows_its_transport_and_reader(self) -> None:
+        async def main() -> str:
+            transport = FakeTransport()
+            reader = asyncio.StreamReader()
+            writer = asyncio.StreamWriter(
+                transport,  # type: ignore[arg-type]
+                asyncio.StreamReaderProtocol(reader),
+                reader,
+                asyncio.get_running_loop(),
+            )
+            text = repr(writer)
+            transport.closed = True
+            return text
+
+        text = asyncio.run(main())
+        assert "transport=<FakeTransport>" in text and "reader=<StreamReader" in text
+
+    def test_a_server_shows_every_socket(self) -> None:
+        async def main() -> tuple[str, bool, tuple[Any, ...], list[int]]:
+            loop = asyncio.get_running_loop()
+            sockets = [socket.socket() for _ in range(3)]
+            server = asyncio.base_events.Server(loop, sockets, asyncio.Protocol, None, 100, None)
+            text = repr(server)
+            shown = sorted(int(fd) for fd in re.findall(r"fd=(\d+)", text))
+            assert shown == sorted(sock.fileno() for sock in sockets)
+            async with server as entered:
+                assert entered is server
+                serving = server.is_serving()
+            return text, serving, server.sockets, [sock.fileno() for sock in sockets]
+
+        text, serving, after, filenos = asyncio.run(main())
+        assert text.count("fd=") == 3
+        assert serving is False, "entering does not start serving"
+        assert after == ()
+        assert filenos == [-1, -1, -1], "exiting closes the listening sockets"
+
+
+# StreamWriter.__del__ warns, and leaves a closed loop's transport alone, from these patches.
+WRITER_WARNS = sys.version_info >= (3, 12, 1) or (3, 11, 7) <= sys.version_info < (3, 12)
+
+
+class TestFinalizers:
+    """The `__del__` rows, called directly so no collection has to be awaited."""
+
+    @staticmethod
+    def recording_loop() -> tuple[Any, list[str]]:
+        loop = asyncio.new_event_loop()
+        messages: list[str] = []
+        loop.set_exception_handler(lambda _, context: messages.append(context["message"]))
+        return loop, messages
+
+    def test_an_unretrieved_exception_calls_the_handler_once(self) -> None:
+        loop, messages = self.recording_loop()
+        try:
+            future = loop.create_future()
+            future.set_exception(ValueError("lost"))
+            future.__del__()
+            future.__del__()
+            assert messages == ["Future exception was never retrieved"]
+
+            for retrieve in ("result", "exception"):
+                messages.clear()
+                future = loop.create_future()
+                future.set_exception(ValueError("seen"))
+                with contextlib.suppress(ValueError):
+                    getattr(future, retrieve)()
+                future.__del__()
+                assert messages == [], f"{retrieve}() retrieved it"
+        finally:
+            loop.close()
+
+    def test_a_pending_task_calls_the_handler(self) -> None:
+        loop, messages = self.recording_loop()
+        try:
+            task = loop.create_task(asyncio.sleep(10))
+            task.__del__()
+            assert messages == ["Task was destroyed but it is pending!"]
+
+            task.cancel()
+            loop.run_until_complete(asyncio.sleep(0))
+            assert task.cancelled()
+            messages.clear()
+            task.__del__()
+            assert messages == []
+        finally:
+            loop.close()
+
+    def test_gather_and_run_until_complete_turn_the_report_off(self) -> None:
+        loop, messages = self.recording_loop()
+        try:
+
+            async def main() -> tuple[bool, list[bool]]:
+                running = internal(asyncio.current_task(), "_log_destroy_pending")
+                gathered = asyncio.gather(asyncio.sleep(10))
+                children = internal(gathered, "_children")
+                flags = [internal(child, "_log_destroy_pending") for child in children]
+                gathered.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await gathered
+                return running, flags
+
+            assert loop.run_until_complete(main()) == (False, [False])
+
+            pending = loop.create_task(asyncio.sleep(10))
+            set_internal(pending, "_log_destroy_pending", False)
+            pending.__del__()
+            assert messages == []
+            pending.cancel()
+            loop.run_until_complete(asyncio.sleep(0))
+        finally:
+            loop.close()
+
+    def test_a_failed_cancel_clears_the_report(self) -> None:
+        loop, messages = self.recording_loop()
+        try:
+            future = loop.create_future()
+            future.set_exception(ValueError("lost"))
+            assert future.cancel() is False
+            future.__del__()
+            assert messages == []
+        finally:
+            loop.close()
+
+    def test_an_unclosed_loop_warns_and_closes_itself(self) -> None:
+        loop: Any = asyncio.new_event_loop()
+        with pytest.warns(ResourceWarning, match="unclosed event loop"):
+            loop.__del__()
+        assert loop.is_closed()
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            loop.__del__()
+
+    @pytest.mark.skipif(not WRITER_WARNS, reason="warns from 3.11.7 and 3.12.1")
+    def test_an_unclosed_stream_writer_closes_its_transport(self) -> None:
+        async def main() -> tuple[Any, FakeTransport]:
+            transport = FakeTransport()
+            reader = asyncio.StreamReader()
+            writer = asyncio.StreamWriter(
+                transport,  # type: ignore[arg-type]
+                asyncio.StreamReaderProtocol(reader),
+                reader,
+                asyncio.get_running_loop(),
+            )
+            with pytest.warns(ResourceWarning, match="unclosed"):
+                writer.__del__()
+            return writer, transport
+
+        _, transport = asyncio.run(main())
+        assert transport.closed
+
+    @pytest.mark.skipif(not WRITER_WARNS, reason="warns from 3.11.7 and 3.12.1")
+    def test_a_writer_on_a_closed_loop_only_warns(self) -> None:
+        loop = asyncio.new_event_loop()
+        transport = FakeTransport()
+        reader = asyncio.StreamReader(loop=loop)
+        writer = asyncio.StreamWriter(
+            transport,  # type: ignore[arg-type]
+            asyncio.StreamReaderProtocol(reader, loop=loop),
+            reader,
+            loop,
+        )
+        loop.close()
+        with pytest.warns(ResourceWarning, match="loop is closed"):
+            writer.__del__()
+        assert not transport.closed
+        transport.closed = True
+
+
+class TestContextManagers:
+    """The `with` and `async with` rows."""
+
+    def test_entering_a_runner_creates_its_loop_and_exiting_closes_it(self) -> None:
+        runner = api("Runner")()
+        assert internal(runner, "_loop") is None
+        with runner as entered:
+            assert entered is runner
+            loop = internal(runner, "_loop")
+            assert loop is not None and not loop.is_closed()
+            assert runner.get_loop() is loop
+        assert loop.is_closed()
+
+    def test_the_locks_bind_none_and_release_on_exit(self) -> None:
+        async def main() -> None:
+            for primitive in (
+                asyncio.Lock(),
+                asyncio.Semaphore(1),
+                asyncio.BoundedSemaphore(1),
+                asyncio.Condition(),
+            ):
+                async with primitive as bound:
+                    assert bound is None
+                    assert primitive.locked()
+                assert not primitive.locked()
+
+        asyncio.run(main())
+
+    def test_a_barrier_binds_the_arrival_index(self) -> None:
+        async def main() -> list[int]:
+            barrier = api("Barrier")(2)
+
+            async def arrive() -> int:
+                async with barrier as index:
+                    return index
+
+            first = asyncio.create_task(arrive())
+            for _ in range(100):
+                if barrier.n_waiting == 1:
+                    break
+                await asyncio.sleep(0)
+            else:
+                raise AssertionError("the first participant never arrived")
+            second = asyncio.create_task(arrive())
+            return [await first, await second]
+
+        assert asyncio.run(main()) == [0, 1]
+
+    def test_a_task_group_refuses_a_second_entry(self) -> None:
+        async def main() -> None:
+            group = api("TaskGroup")()
+            async with group:
+                pass
+            with pytest.raises(RuntimeError, match="already been entered"):
+                async with group:
+                    pass
+
+        asyncio.run(main())
+
+    def test_entering_a_timeout_pushes_one_timer_and_none_for_none(self) -> None:
+        async def main() -> list[int]:
+            pushes = []
+            for delay in (10, 0, None):
+                with counting_heappush() as counter:
+                    async with api("timeout")(delay) as timeout:
+                        pushes.append(counter.pushes)
+                        handler = internal(timeout, "_timeout_handler")
+                        kinds.append(None if handler is None else type(handler).__name__)
+            return pushes
+
+        kinds: list[str | None] = []
+        assert asyncio.run(main()) == [1, 0, 0]
+        assert kinds == ["TimerHandle", "Handle", None], "a due deadline goes through call_soon"
+
+    def test_a_timeout_refuses_a_second_entry(self) -> None:
+        async def main() -> None:
+            timeout = api("timeout")(10)
+            async with timeout:
+                pass
+            with pytest.raises(RuntimeError, match="already been entered"):
+                async with timeout:
+                    pass
+
+        asyncio.run(main())
+
+    @staticmethod
+    def expired_block_raising(links: int) -> list[type[BaseException]]:
+        """The `__context__` chain of a `links`-long ValueError chain an expired block raised."""
+
+        def raise_chain(remaining: int) -> None:
+            if remaining == 1:
+                raise ValueError(1)
+            try:
+                raise_chain(remaining - 1)
+            except ValueError:
+                raise ValueError(remaining)  # noqa: B904 - implicit chaining is the subject
+
+        async def main() -> BaseException:
+            try:
+                async with api("timeout")(0.001):
+                    try:
+                        await asyncio.sleep(10)
+                    except asyncio.CancelledError:
+                        raise_chain(links)
+            except ValueError as error:
+                return error
+            raise AssertionError("the block did not raise")
+
+        chain: list[type[BaseException]] = []
+        error: BaseException | None = asyncio.run(main())
+        while error is not None:
+            chain.append(type(error))
+            error = error.__context__
+        return chain
+
+    @pytest.mark.skipif(sys.version_info < (3, 13), reason="inserted from 3.13")
+    @pytest.mark.parametrize("links", [1, 50])
+    def test_an_expired_block_walks_the_chain_to_insert_timeout_error(self, links: int) -> None:
+        chain = self.expired_block_raising(links)
+
+        assert chain == [ValueError] * links + [TimeoutError, asyncio.CancelledError]
+
+    @pytest.mark.skipif(sys.version_info >= (3, 13), reason="inserted from 3.13")
+    @pytest.mark.parametrize("links", [1, 50])
+    def test_an_expired_block_leaves_the_chain_alone_before_313(self, links: int) -> None:
+        chain = self.expired_block_raising(links)
+
+        assert chain == [ValueError] * links + [asyncio.CancelledError]
+
+    def test_a_stream_reader_is_its_own_async_iterator(self) -> None:
+        async def main() -> tuple[bool, bytes, bool]:
+            reader = asyncio.StreamReader()
+            reader.feed_data(b"line\n")
+            reader.feed_eof()
+            same = reader.__aiter__() is reader
+            line = await reader.__anext__()
+            try:
+                await reader.__anext__()
+            except StopAsyncIteration:
+                return same, line, True
+            return same, line, False
+
+        assert asyncio.run(main()) == (True, b"line\n", True)
+
+
+class TestGenericAliases:
+    """`asyncio.Future[int]`, `asyncio.Task[int]`, `asyncio.Queue[int]` | O(1)."""
+
+    @pytest.mark.parametrize("cls", [asyncio.Future, asyncio.Task, asyncio.Queue])
+    def test_it_is_a_generic_alias_of_the_class(self, cls: type) -> None:
+        alias = cls[int]  # type: ignore[index]
+
+        assert isinstance(alias, types.GenericAlias)
+        assert alias.__origin__ is cls
+        assert alias.__args__ == (int,)
+
+
+class TestAwaitingFuturesAndTasks:
+    """`await future`, `Future.__await__()`, `Future.__iter__()` | O(1)."""
+
+    def test_both_spellings_build_the_same_iterator_type(self) -> None:
+        loop = asyncio.new_event_loop()
+        try:
+            future = loop.create_future()
+            task = loop.create_task(asyncio.sleep(0))
+            kinds = set()
+            for awaitable in (future, task):
+                awaiting, iterating = awaitable.__await__(), awaitable.__iter__()
+                kinds.update((type(awaiting), type(iterating)))
+                assert awaiting is not awaitable
+            assert len(kinds) == 1, kinds
+            loop.run_until_complete(task)
+        finally:
+            loop.close()
+
+    def test_a_done_future_returns_without_suspending(self) -> None:
+        loop = asyncio.new_event_loop()
+        try:
+            future = loop.create_future()
+            future.set_result("ready")
+            with pytest.raises(StopIteration) as stopped:
+                next(future.__await__())
+            assert stopped.value.value == "ready"
+        finally:
+            loop.close()
+
+
+class TestStreamErrorsPickle:
+    """`IncompleteReadError.__reduce__()`, `LimitOverrunError.__reduce__()` | O(1)."""
+
+    @pytest.mark.parametrize("attempt", [copy.copy, lambda e: pickle.loads(pickle.dumps(e))])
+    def test_the_attributes_survive(self, attempt: Any) -> None:
+        incomplete = attempt(asyncio.IncompleteReadError(b"abc", 10))
+        overrun = attempt(asyncio.LimitOverrunError("too long", 7))
+
+        assert (incomplete.partial, incomplete.expected) == (b"abc", 10)
+        assert (overrun.args, overrun.consumed) == (("too long",), 7)
+
+    def test_they_reduce_to_their_constructor_arguments(self) -> None:
+        partial = b"abc"
+        incomplete = asyncio.IncompleteReadError(partial, None)
+
+        reduced = incomplete.__reduce__()
+        assert reduced == (asyncio.IncompleteReadError, (partial, None))
+        assert reduced[1][0] is partial, "the bytes are shared, not copied"
+        assert asyncio.LimitOverrunError("m", 5).__reduce__() == (
+            asyncio.LimitOverrunError,
+            ("m", 5),
+        )
+
+
+class TestFileDescriptorWatchers:
+    """`loop.add_reader()` and the rest | O(1), on a socketpair and a selector loop."""
+
+    def test_adding_again_replaces_and_cancels_the_earlier_callback(self) -> None:
+        a, b = socket.socketpair()
+        with a, b, selector_loop() as loop:
+            fd = a.fileno()
+            selector_map = internal(loop, "_selector").get_map()
+
+            loop.add_reader(fd, noop)
+            first = selector_map[fd].data[0]
+            loop.add_reader(fd, noop)
+            second = selector_map[fd].data[0]
+            assert first.cancelled() and not second.cancelled()
+
+            loop.add_writer(fd, noop)
+            assert selector_map[fd].events == selectors.EVENT_READ | selectors.EVENT_WRITE
+
+            assert loop.remove_reader(fd) is True
+            assert loop.remove_reader(fd) is False
+            assert loop.remove_writer(fd) is True
+            assert loop.remove_writer(fd) is False
+            assert fd not in selector_map
+
+    def test_a_descriptor_a_transport_owns_is_refused(self) -> None:
+        a, b = socket.socketpair()
+        with a, b, selector_loop() as loop:
+            transports = internal(loop, "_transports")
+            owner = FakeTransport()  # the registry holds transports weakly
+            transports[a.fileno()] = owner
+            try:
+                for watch in (loop.add_reader, loop.add_writer):
+                    with pytest.raises(RuntimeError, match="is used by transport"):
+                        watch(a.fileno(), noop)
+                owner.closed = True
+                loop.add_reader(a.fileno(), noop)
+                assert loop.remove_reader(a.fileno()) is True, "a closing transport's fd"
+            finally:
+                del transports[a.fileno()]
+
+
+NBYTES = 8 * 1024 * 1024
+
+
+def traced_peak(run: Any) -> tuple[Any, int]:
+    """Call `run()`, returning its result and the peak traced above the starting level.
+
+    A tracer already running is reset to its current level and left running.
+    """
+    gc.collect()
+    already = tracemalloc.is_tracing()
+    if not already:
+        tracemalloc.start()
+    tracemalloc.reset_peak()
+    baseline = tracemalloc.get_traced_memory()[0]
+    try:
+        result = run()
+        return result, tracemalloc.get_traced_memory()[1] - baseline
+    finally:
+        if not already:
+            tracemalloc.stop()
+
+
+@contextlib.contextmanager
+def loopback_datagram_pair() -> Any:
+    receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    with receiver, sender:
+        receiver.bind(("127.0.0.1", 0))
+        sender.bind(("127.0.0.1", 0))
+        receiver.setblocking(False)
+        sender.setblocking(False)
+        yield receiver, sender
+
+
+class TestSocketCalls:
+    """The `loop.sock_*` rows, over a socketpair or loopback; nothing leaves the host."""
+
+    def test_sock_recv_allocates_the_whole_buffer_it_was_asked_for(self) -> None:
+        a, b = socket.socketpair()
+        with a, b, selector_loop() as loop:
+            a.setblocking(False)
+            b.send(b"x")
+            data, peak = traced_peak(lambda: loop.run_until_complete(loop.sock_recv(a, NBYTES)))
+
+        assert data == b"x"
+        assert peak >= NBYTES, f"peak {peak} for an {NBYTES}-byte request"
+
+    def test_sock_recv_into_reuses_the_callers_buffer(self) -> None:
+        a, b = socket.socketpair()
+        buffer = bytearray(NBYTES)
+        with a, b, selector_loop() as loop:
+            a.setblocking(False)
+            b.send(b"x")
+            received, peak = traced_peak(
+                lambda: loop.run_until_complete(loop.sock_recv_into(a, buffer))
+            )
+
+        assert received == 1 and buffer[:1] == b"x"
+        assert peak < NBYTES // 4, f"peak {peak} reading into a supplied buffer"
+
+    def test_sock_recvfrom_allocates_the_whole_buffer_and_the_into_form_does_not(self) -> None:
+        buffer = bytearray(NBYTES)
+        with loopback_datagram_pair() as (receiver, sender), selector_loop() as loop:
+            address = receiver.getsockname()
+
+            sent = loop.run_until_complete(loop.sock_sendto(sender, b"ab", address))
+            (data, source), allocating = traced_peak(
+                lambda: loop.run_until_complete(loop.sock_recvfrom(receiver, NBYTES))
+            )
+            loop.run_until_complete(loop.sock_sendto(sender, b"cd", address))
+            (count, _), reusing = traced_peak(
+                lambda: loop.run_until_complete(loop.sock_recvfrom_into(receiver, buffer))
+            )
+
+            assert source == sender.getsockname()
+        assert sent == 2 and data == b"ab"
+        assert count == 2 and buffer[:2] == b"cd"
+        assert allocating >= NBYTES
+        assert reusing < NBYTES // 4
+
+    def test_sock_sendall_resumes_through_a_view_without_copying(self) -> None:
+        data = bytes(NBYTES)
+        sent = {"whole": 0, "views": 0, "other": 0}
+        order: list[str] = []
+
+        class SendRecordingSocket(socket.socket):
+            """Classifies what each `send()` was handed, then sends it."""
+
+            def send(self, payload: Any, flags: int = 0) -> int:
+                if payload is data:
+                    kind = "whole"
+                elif isinstance(payload, memoryview) and payload.obj is data:
+                    kind = "views"
+                else:
+                    kind = "other"
+                sent[kind] += 1
+                if not order or order[-1] != kind:
+                    order.append(kind)
+                return super().send(payload, flags)
+
+        pair_a, b = socket.socketpair()
+        a = SendRecordingSocket(pair_a.family, pair_a.type, pair_a.proto, pair_a.detach())
+        with a, b, selector_loop() as loop:
+            for sock in (a, b):
+                sock.setblocking(False)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65_536)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65_536)
+
+            async def main() -> int:
+                async def drain() -> int:
+                    chunk = bytearray(65_536)
+                    total = 0
+                    while total < NBYTES:
+                        total += await loop.sock_recv_into(b, chunk)
+                    return total
+
+                reader = loop.create_task(drain())
+                await loop.sock_sendall(a, data)
+                return await reader
+
+            total, peak = traced_peak(lambda: loop.run_until_complete(main()))
+
+        assert total == NBYTES
+        assert sent["whole"] == 1
+        assert order == ["whole", "views"], f"sends in the order {order}"
+        assert sent["views"] >= 1, "the socket took everything at once; nothing was resumed"
+        assert sent["other"] == 0, "a resumed send was handed a copy"
+        assert peak < NBYTES // 4, f"peak {peak} sending {NBYTES} bytes"
+
+    def test_sock_connect_resolves_and_uses_the_first_address_only(self) -> None:
+        class RecordingSocket(socket.socket):
+            """Records the address instead of connecting, so nothing is reached."""
+
+            addresses: list[Any]
+
+            def connect(self, address: Any) -> None:
+                self.addresses.append(address)
+                if address[0] == "192.0.2.1":
+                    raise ConnectionRefusedError("refused by the test")
+
+        resolved = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.1", 80)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.2", 80)),
+        ]
+        lookups: list[str] = []
+
+        async def getaddrinfo(host: str, port: int, **kwargs: Any) -> list[Any]:
+            lookups.append(host)
+            return resolved
+
+        with selector_loop() as loop, RecordingSocket(socket.AF_INET) as sock:
+            sock.addresses = []
+            sock.setblocking(False)
+            set_internal(loop, "getaddrinfo", getaddrinfo)
+
+            with pytest.raises(ConnectionRefusedError):
+                loop.run_until_complete(loop.sock_connect(sock, ("example.invalid", 80)))
+            loop.run_until_complete(loop.sock_connect(sock, ("192.0.2.9", 80)))
+
+            assert lookups == ["example.invalid"], "a numeric address is not looked up"
+            assert sock.addresses == [("192.0.2.1", 80), ("192.0.2.9", 80)], (
+                "a refused first address was not followed by the second"
+            )
+
+    def test_sock_accept_returns_the_connection_and_its_address(self) -> None:
+        listener = socket.socket()
+        client = socket.socket()
+        with listener, client, selector_loop() as loop:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.setblocking(False)
+            client.setblocking(False)
+
+            async def main() -> Any:
+                accepted, _ = await asyncio.gather(
+                    loop.sock_accept(listener),
+                    loop.sock_connect(client, listener.getsockname()),
+                )
+                return accepted
+
+            conn, address = loop.run_until_complete(main())
+            with conn:
+                assert address == client.getsockname()
+
+    @pytest.mark.parametrize(
+        "option",
+        [
+            {"text": True},
+            {"universal_newlines": True},
+            {"encoding": "utf-8"},
+            {"errors": "strict"},
+            {"bufsize": 1},
+        ],
+    )
+    def test_subprocess_calls_refuse_text_mode_before_spawning(self, option: Any) -> None:
+        def refuse(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("a process was spawned")
+
+        with selector_loop() as loop:
+            set_internal(loop, "_make_subprocess_transport", refuse)
+            calls = (
+                loop.subprocess_exec(asyncio.SubprocessProtocol, sys.executable, **option),
+                loop.subprocess_shell(asyncio.SubprocessProtocol, "exit 0", **option),
+            )
+            for call in calls:
+                with pytest.raises(ValueError, match="must be"):
+                    loop.run_until_complete(call)
+
+    def test_subprocess_calls_accept_the_default_spellings(self) -> None:
+        def refuse(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("reached the spawn")
+
+        defaults = {"text": False, "universal_newlines": False, "encoding": None, "errors": None}
+        with selector_loop() as loop:
+            set_internal(loop, "_make_subprocess_transport", refuse)
+            calls = (
+                loop.subprocess_exec(asyncio.SubprocessProtocol, sys.executable, **defaults),
+                loop.subprocess_shell(asyncio.SubprocessProtocol, "exit 0", **defaults),
+            )
+            for call in calls:
+                with pytest.raises(AssertionError, match="reached the spawn"):
+                    loop.run_until_complete(call)
+
+
+@pytest.mark.skipif(sys.version_info >= (3, 14), reason="child watchers removed in 3.14")
+@pytest.mark.skipif(sys.platform == "win32", reason="child watchers wait on Unix SIGCHLD")
+class TestChildWatcherContexts:
+    """The child watcher `__enter__`, `__exit__`, `__del__` and `__init_subclass__` rows."""
+
+    @staticmethod
+    def watcher(name: str) -> Any:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            return api(name)()
+
+    def test_the_abstract_pair_raises(self) -> None:
+        watcher = self.watcher("AbstractChildWatcher")
+        with pytest.raises(NotImplementedError):
+            watcher.__enter__()
+        with pytest.raises(NotImplementedError):
+            watcher.__exit__(None, None, None)
+
+    @pytest.mark.parametrize(
+        "name",
+        ["ThreadedChildWatcher", "PidfdChildWatcher", "SafeChildWatcher", "MultiLoopChildWatcher"],
+    )
+    def test_the_others_return_themselves(self, name: str) -> None:
+        watcher = self.watcher(name)
+        with watcher as entered:
+            assert entered is watcher
+
+    def test_the_fast_watcher_logs_strays_on_the_last_exit_only(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        watcher = self.watcher("FastChildWatcher")
+        zombies = internal(watcher, "_zombies")
+        with watcher:
+            with watcher:
+                zombies[424_242] = 7
+            assert zombies == {424_242: 7}, "an inner exit left the strays alone"
+            assert "424242" not in caplog.text
+        assert zombies == {}
+        assert "424242" in caplog.text
+
+    def test_the_threaded_watcher_warns_while_a_child_thread_is_alive(self) -> None:
+        class Alive:
+            def is_alive(self) -> bool:
+                return True
+
+        class Finished:
+            def is_alive(self) -> bool:
+                return False
+
+        watcher = self.watcher("ThreadedChildWatcher")
+        for threads in ({}, {1: Finished()}):
+            set_internal(watcher, "_threads", threads)
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                watcher.__del__()
+
+        set_internal(watcher, "_threads", {1: Alive()})
+        with pytest.warns(ResourceWarning, match="not finished"):
+            watcher.__del__()
+        set_internal(watcher, "_threads", {})
+
+    @pytest.mark.skipif(sys.version_info < (3, 12), reason="deprecated from 3.12")
+    def test_subclassing_outside_asyncio_is_deprecated(self) -> None:
+        base = api("AbstractChildWatcher")
+        with pytest.warns(DeprecationWarning, match="AbstractChildWatcher"):
+            type("Subclass", (base,), {})
+
+    @pytest.mark.skipif(sys.version_info >= (3, 12), reason="deprecated from 3.12")
+    def test_subclassing_is_silent_on_311(self) -> None:
+        base = api("AbstractChildWatcher")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            type("Subclass", (base,), {})
+
+
+class TestInstanceAttributes:
+    """Rows for names asyncio binds in `__init__`, which the class does not define."""
+
+    def test_a_condition_binds_its_locks_methods(self) -> None:
+        condition = asyncio.Condition()
+        lock = internal(condition, "_lock")
+
+        for name in ("acquire", "release", "locked"):
+            assert getattr(condition, name).__self__ is lock
+            assert getattr(condition, name).__func__ is getattr(asyncio.Lock, name)
+
+    def test_slow_callbacks_are_logged_in_debug_mode_only(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        def first_slow() -> None:
+            pass
+
+        def second_slow() -> None:
+            pass
+
+        loop = asyncio.new_event_loop()
+        try:
+            assert loop.slow_callback_duration == 0.1
+            loop.slow_callback_duration = 0
+            for debug in (False, True):
+                caplog.clear()
+                loop.set_debug(debug)
+                loop.call_soon(first_slow)
+                loop.call_soon(second_slow)
+                with caplog.at_level("WARNING", logger="asyncio"):
+                    loop.run_until_complete(asyncio.sleep(0))
+                slow = [r.getMessage() for r in caplog.records if "Executing" in r.getMessage()]
+                for name in ("first_slow", "second_slow"):
+                    assert any(name in message for message in slow) is debug
+                if not debug:
+                    assert slow == []
+        finally:
+            loop.set_debug(False)
+            loop.close()
 
 
 def _blocks() -> list[tuple[int, str]]:

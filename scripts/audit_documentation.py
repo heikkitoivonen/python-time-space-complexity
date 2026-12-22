@@ -234,6 +234,10 @@ DUNDER_MODULES = {
     "annotationlib",
     "antigravity",
     "argparse",
+    "array",
+    "ast",
+    "asynchat",
+    "asyncio",
     "csv",
     "builtins",
 }
@@ -249,6 +253,7 @@ RETURNED_TYPES = {
     "csv.csvwriter.dialect": ("_csv.Dialect", "dialect"),
     "__future__._Feature": ("__future__._Feature", "_Feature"),
     "argparse._SubParsersAction": ("argparse._SubParsersAction", "_SubParsersAction"),
+    "asyncio.loop": ("asyncio.SelectorEventLoop", "loop"),
 }
 # POSIX start methods read os.WNOHANG at import, so on Windows they raise
 # AttributeError rather than ImportError; they are unavailable there, not broken.

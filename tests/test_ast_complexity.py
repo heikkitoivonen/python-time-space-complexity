@@ -13,6 +13,22 @@ Most of them can be settled by observation:
   accepted) warns on 3.13 and 3.14 and raises `TypeError`
   from 3.15, and instantiating `ast.AST` or `ast.expr` warns from 3.15; on
   3.11 and 3.12 an omitted `Module.body` or `Name.ctx` is simply absent;
+* the `AST` dunders are each settled by identity or exact text, and no node
+  class overrides one of them. Field assignment and deletion are the generic object
+  slots, so nothing is checked until `compile()`, which raises `TypeError`
+  for an int identifier and for a deleted one.
+  `__reduce__()` returns the node's own `__dict__` and, from 3.13, a `None`
+  per leading field present, stopping at the first absent one; `copy.copy()`
+  shares `body`, `copy.deepcopy()` builds one new node per distinct node
+  `walk()` yields, and a pickle of 4,000
+  statements is x3.5 to x4.5 the bytes of one of 1,000. From 3.14,
+  `__repr__()` gives the same text for 1 and 10,000 statements between an
+  identical first and last, and for a unary chain 3 and 5,000 deep; it
+  expands nodes to three levels and lists to their two ends, and an
+  unescaped 100,000-character string or identifier it shows in place of a
+  10-character one lengthens the text by exactly 99,990 characters.
+  `copy.replace()` shares a 10,000-statement body and the `ctx` and positions
+  it was not given, and raises `TypeError` for an unknown keyword;
 * the page's grouping of the node classes is checked against the runtime class
   hierarchy: every class a row lists is a subclass of the abstract group its
   Notes name;
@@ -133,10 +149,10 @@ A node constructor also accepts arbitrary extra keyword attributes and sets
 each one, which costs what the caller passes on 3.11 and 3.12; that path
 warns on 3.13 and 3.14, raises from 3.15, and is not priced here.
 
-Not varied: node kinds, and the length of string fields. The wide trees are
+Not varied in the growth tests: node kinds, and the length of string fields. The wide trees are
 assignment statements and the deep trees unary operators; the bounds do not
 depend on the kind, but no test covers a tree mixing many kinds at scale, and
-every `Constant` here holds a small int and every identifier is short, so the
+every `Constant` there holds a small int and every identifier is short, so the
 length a long string or identifier adds to `parse`, `dump`, `unparse` and
 `compare` is stated from the page's definition rather than measured.
 """
@@ -144,7 +160,9 @@ length a long string or identifier adds to `parse`, `dump`, `unparse` and
 import ast
 import builtins
 import collections
+import copy
 import pathlib
+import pickle
 import re
 import subprocess
 import sys
@@ -1226,6 +1244,158 @@ class TestNodeObjects:
         assert index is value
         assert isinstance(extended, ast.Tuple)
         assert extended.elts == dims and extended.elts is not dims
+
+
+def bracketed(middle: int) -> ast.Module:
+    """`middle` statements between two identical ones, so the first and last
+    entries of the body are the same whatever the size."""
+    return ast.parse("a = 1\n" + "b = 2\n" * middle + "a = 1\n")
+
+
+class TestNodeDunders:
+    """The AST dunder rows: what each one copies, shares or refuses."""
+
+    def test_setting_or_deleting_a_field_checks_nothing(self) -> None:
+        wrong_type = ast.parse("x", mode="eval")
+        missing = ast.parse("x", mode="eval")
+
+        wrong_type.body.id = 5  # type: ignore[attr-defined]
+        del missing.body.id  # type: ignore[attr-defined]
+
+        assert wrong_type.body.id == 5  # type: ignore[attr-defined]
+        assert not hasattr(missing.body, "id")
+        with pytest.raises(TypeError, match="must be of type str"):
+            compile(wrong_type, "<ast>", "eval")
+        with pytest.raises(TypeError, match='required field "id" missing'):
+            compile(missing, "<ast>", "eval")
+
+    @pytest.mark.skipif(sys.version_info >= (3, 14), reason="both arrived in 3.14")
+    def test_repr_and_replace_are_absent_before_314(self) -> None:
+        assert "__repr__" not in vars(ast.AST) and "__replace__" not in vars(ast.AST)
+        assert repr(ast.Pass()).startswith("<ast.Pass object at ")
+
+    @pytest.mark.skipif(sys.version_info < (3, 14), reason="AST.__repr__ arrived in 3.14")
+    def test_repr_shows_two_levels_below_and_the_ends_of_a_list(self) -> None:
+        tree = ast.parse("x = f(a, [1, 2, 3], g(h))")
+
+        assert repr(tree) == (
+            "Module(body=[Assign(targets=[Name(id='x', ctx=Store(...))], value=Call("
+            "func=Name(...), args=[Name(...), ..., Call(...)], keywords=[]), "
+            "type_comment=None)], type_ignores=[])"
+        )
+        assert (
+            repr(ast.Constant(value=cast(Any, tuple(range(10)))))
+            == "Constant(value=(0, ..., 9), kind=None)"
+        )
+
+    @pytest.mark.skipif(sys.version_info < (3, 14), reason="AST.__repr__ arrived in 3.14")
+    def test_repr_renders_each_value_it_shows_in_full(self) -> None:
+        """An unescaped 100,000-character string or identifier in place of a
+        10-character one lengthens the text by exactly 99,990 characters and
+        appears in it whole, while 9,999 more statements add none."""
+        long, short = "y" * 100_000, "y" * 10
+
+        def lengthened(make: Callable[[str], ast.AST]) -> int:
+            return len(repr(make(long))) - len(repr(make(short)))
+
+        assert lengthened(lambda text: ast.Constant(value=text)) == 100_000 - 10
+        assert lengthened(lambda text: ast.Name(id=text, ctx=ast.Load())) == 100_000 - 10
+        assert long in repr(ast.Constant(value=long))
+        assert long in repr(ast.Name(id=long, ctx=ast.Load()))
+
+        def framed(middle: int) -> ast.Module:
+            return ast.parse(f"{long} = 1\n" + "b = 2\n" * middle + f"{long} = 1\n")
+
+        assert repr(framed(1)) == repr(framed(10_000))
+        assert len(repr(framed(1))) > 2 * 100_000
+
+    @pytest.mark.skipif(sys.version_info < (3, 14), reason="AST.__repr__ arrived in 3.14")
+    def test_repr_does_not_grow_with_the_tree(self) -> None:
+        """The same text for 1 and 10,000 middle statements, and for a chain
+        3 and 5,000 deep."""
+        assert repr(bracketed(1)) == repr(bracketed(10_000))
+        assert repr(deep_chain(3)) == repr(deep_chain(5_000))
+        assert repr(deep_chain(3)) == (
+            "Expression(body=UnaryOp(op=USub(), operand=UnaryOp(op=USub(...), "
+            "operand=UnaryOp(...))))"
+        )
+
+    @pytest.mark.skipif(sys.version_info < (3, 14), reason="AST.__replace__ arrived in 3.14")
+    def test_replace_shares_what_it_is_not_given(self) -> None:
+        replace = getattr(copy, "replace")  # noqa: B009 - absent from typeshed before 3.13
+        name = cast(ast.Name, ast.parse("value", mode="eval").body)
+        tree = wide_tree(10_000)
+
+        renamed = replace(name, id="other")
+        module = replace(tree)
+
+        assert type(renamed) is ast.Name and renamed.id == "other" and name.id == "value"
+        assert renamed.ctx is name.ctx
+        positions = ("lineno", "col_offset", "end_lineno", "end_col_offset")
+        assert [getattr(renamed, key) for key in positions] == [1, 0, 1, 5]
+        assert [getattr(name, key) for key in positions] == [1, 0, 1, 5]
+        assert module is not tree and module.body is tree.body
+
+    @pytest.mark.skipif(sys.version_info < (3, 14), reason="AST.__replace__ arrived in 3.14")
+    def test_replace_refuses_an_unknown_keyword(self) -> None:
+        replace = getattr(copy, "replace")  # noqa: B009 - absent from typeshed before 3.13
+        name = ast.Name(id="x", ctx=ast.Load())
+
+        with pytest.raises(TypeError, match="unexpected keyword argument 'bogus'"):
+            replace(name, bogus=1)
+
+    def test_reduce_hands_over_the_nodes_own_dict(self) -> None:
+        tree = wide_tree(1_000)
+
+        cls, args, state = tree.__reduce__()  # type: ignore[misc]
+
+        assert cls is ast.Module and state is tree.__dict__
+        assert args == ((None, None) if sys.version_info >= (3, 13) else ())
+
+    def test_reduce_stops_its_placeholders_at_the_first_absent_field(self) -> None:
+        """From 3.13, one None per leading field present; before, none."""
+        without_id, without_ctx = ast.Name(id="x", ctx=ast.Load()), ast.Name(id="x", ctx=ast.Load())
+        del without_id.id, without_ctx.ctx
+
+        placeholders = [node.__reduce__()[1] for node in (without_id, without_ctx)]  # type: ignore[index]
+
+        assert placeholders == ([(), (None,)] if sys.version_info >= (3, 13) else [(), ()])
+
+    def test_a_shallow_copy_shares_the_children(self) -> None:
+        tree = wide_tree(1_000)
+
+        shallow = copy.copy(tree)
+
+        assert shallow is not tree and shallow.body is tree.body
+
+    def test_a_deep_copy_copies_every_node(self) -> None:
+        """The memo maps each original's id to its copy, and the copied tree is
+        made of exactly those copies, none of them an original. Parsed trees
+        share their `Store` and `Add` nodes, so distinct nodes are counted."""
+        tree = wide_tree(1_000)
+        memo: dict[int, Any] = {}
+
+        copied = copy.deepcopy(tree, memo)
+
+        originals = list({id(node): node for node in ast.walk(tree)}.values())
+        copies = {id(node) for node in ast.walk(copied)}
+        assert {id(memo[id(node)]) for node in originals} == copies
+        assert len(copies) == len(originals)
+        assert copies.isdisjoint(id(node) for node in originals)
+        assert ast.dump(copied, include_attributes=True) == ast.dump(tree, include_attributes=True)
+
+    def test_a_pickle_grows_with_the_tree(self) -> None:
+        """4x the statements gives 4x the bytes (x4.06 on 3.11 to 3.15), and the
+        tree comes back whole."""
+        small, large = wide_tree(1_000), wide_tree(4_000)
+
+        growth = len(pickle.dumps(large)) / len(pickle.dumps(small))
+
+        assert 3.5 < growth < 4.5, f"x{growth:.2f} for 4x the statements"
+        restored = pickle.loads(pickle.dumps(large))
+        assert ast.dump(restored, include_attributes=True) == ast.dump(
+            large, include_attributes=True
+        )
 
 
 class TestNodeClassGroups:

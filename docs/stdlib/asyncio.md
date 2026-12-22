@@ -14,13 +14,16 @@ a fresh container of everything the loop is tracking.
 
 No bound here prices the coroutine's own work, or the I/O it waits on. An
 `await` that resolves after a network round trip costs a round trip; what
-`asyncio` contributes is the scheduling around it.
+`asyncio` contributes is the scheduling around it. The bounds assume debug
+mode is off; in debug mode the loop also captures a stack trace for every
+callback it schedules and formats a handle's repr when the handle is
+cancelled.
 
 ## Complexity Reference
 
-Size variables: n = awaitables passed to one call; t = unfinished tasks alive
-in the process and still registered, which is the population a task snapshot
-filters; g = live async generators the loop is tracking; r = callbacks already
+Size variables: n = awaitables passed to one call; t = tasks in the
+process-wide registry a task snapshot filters - the unfinished ones and, before
+Python 3.14, finished ones something still references; g = live async generators the loop is tracking; r = callbacks already
 in the ready queue; s = timers on the loop's heap; u = timers that come due in
 one iteration; x = cancelled timers sitting at the head of the heap; k = done
 callbacks on one future; w = tasks waiting on one synchronization primitive; q =
@@ -29,7 +32,13 @@ items in a queue; b = bytes read or written; d = the longest separator
 exposes; f = frames and awaited tasks in a captured call graph; e = entries in
 one `writelines` iterable; a = addresses a host name resolved to; v = argument
 and environment bytes handed to a child process; h = child processes a child
-watcher holds a handler for.
+watcher holds a handler for; i = positional arguments one timer handle was
+scheduled with, each compared at O(1); y = exceptions visited along the `__context__` chains of what
+an expired `timeout()` block raises, and of each direct member of an
+`BaseExceptionGroup` it raises; z = characters of text a `repr()` or a log message
+produces, including the reprs of the objects it embeds. Building an embedded
+object's repr costs what that object's repr costs, `reprlib`'s included where
+asyncio truncates one.
 
 Bounds marked "+ round trip" do local work in the stated bound and then wait
 for a peer, the operating system, or the clock. The wait is not priced.
@@ -40,6 +49,8 @@ for a peer, the operating system, or the clock. The wait is not priced.
 |-----------|------|-------|-------|
 | `asyncio.run(coro)` | O(t + g + r + s) + the coroutine | O(t + g) | Creates a loop and runs `coro`; everything but the coroutine is the shutdown, which cancels every unfinished task, closes the g live async generators, and clears the ready queue and the timer heap |
 | `asyncio.Runner(...)` | O(1) | O(1) | Python 3.11+; defers loop creation to the first `run()` |
+| `with asyncio.Runner() as runner`, `Runner.__enter__()` | O(1) | O(1) | Creates the loop, as `get_loop()` does, and returns the runner |
+| `Runner.__exit__(exc_type, exc_val, exc_tb)` | as `close()` | as `close()` | `close()` |
 | `asyncio.Runner.run(coro)` | O(1) + the coroutine | O(t + s) | As `run()` without the shutdown, which `close()` does once for the runner's whole lifetime |
 | `asyncio.Runner.get_loop()` | O(1) | O(1) | Creates the loop if this is the first call, then returns the stored one |
 | `asyncio.Runner.close()` | O(t + g + r + s) | O(t + g) | Snapshots the unfinished tasks into a set and cancels them, snapshots and closes the generators, waits for the default executor, and clears both schedules |
@@ -61,6 +72,8 @@ for a peer, the operating system, or the clock. The wait is not priced.
 | `asyncio.EventLoop` | O(1) | O(1) | Python 3.13+; the platform's loop class, `SelectorEventLoop` on Unix |
 | `asyncio.AbstractEventLoop` | - | - | The interface the loop classes implement; defines no bounds of its own |
 | `asyncio.BaseEventLoop` | - | - | The partial implementation of `AbstractEventLoop` that every loop class asyncio ships derives from, and a base for a custom loop. The scheduling, task and executor rows below price its methods; the platform subclass supplies the socket reads and writes, and a selector loop the file-descriptor watchers |
+| `repr(loop)`, `BaseEventLoop.__repr__()` | O(1) | O(1) | The `running`, `closed` and `debug` flags |
+| `BaseEventLoop.__del__()` | O(1), O(r + s) unclosed | O(1) | A loop collected without `close()` issues a `ResourceWarning`, and closes itself unless it is running |
 
 ### AbstractEventLoop scheduling
 
@@ -93,6 +106,7 @@ difference between the two rows below.
 | `loop.shutdown_default_executor()` | O(1) + the pool | O(1) | Waits for the pool's threads to finish |
 | `loop.shutdown_asyncgens()` | O(g) | O(g) | Snapshots the live async generators and closes each |
 | `loop.get_debug()`, `loop.set_debug(enabled)` | O(1) | O(1) | Flag access |
+| `loop.slow_callback_duration` | O(1) | O(1) | Seconds, 0.1 by default; in debug mode a callback that runs at least this long is logged |
 | `loop.set_exception_handler(handler)`, `loop.get_exception_handler()` | O(1) | O(1) | Stores or reads one callable |
 | `loop.call_exception_handler(context)`, `loop.default_exception_handler(context)` | O(k log k) | O(k) | The default handler sorts the context dict's keys before formatting each into the log message |
 
@@ -113,6 +127,14 @@ operating system. The local bound is what is stated; the wait is not.
 | `loop.start_tls(transport, protocol, context)` | O(1) + round trip | O(1) | Handshake over an open transport |
 | `loop.sendfile(transport, file)`, `loop.sock_sendfile(sock, file)` | O(b) + round trip | O(1) | Uses the kernel's `sendfile` where available, so the bytes need not pass through Python |
 | `loop.add_signal_handler(sig, cb)`, `loop.remove_signal_handler(sig)` | O(1) | O(1) | Unix builds only |
+| `loop.add_reader(fd, callback, *args)`, `loop.add_writer(fd, callback, *args)` | O(1) | O(1) | Selector loops; registers `fd` with the selector, or modifies its registration, replacing and cancelling an earlier reader or writer for it. Raises `RuntimeError` while a transport that is not closing owns `fd` |
+| `loop.remove_reader(fd)`, `loop.remove_writer(fd)` | O(1) | O(1) | Selector loops; returns whether a callback was registered |
+| `loop.sock_recv(sock, nbytes)`, `loop.sock_recvfrom(sock, bufsize)` | O(b) + round trip | O(nbytes) | Each call allocates the whole `nbytes` or `bufsize` buffer before trimming it to the b bytes received. A selector loop tries the socket at once and waits for readability only if nothing is there |
+| `loop.sock_recv_into(sock, buf)`, `loop.sock_recvfrom_into(sock, buf, nbytes=0)` | O(b) + round trip | O(1) | Reads into the caller's buffer, so one buffer serves every call |
+| `loop.sock_sendall(sock, data)` | O(b) + round trip | O(1) | A selector loop sends what the socket accepts at once, then resumes through a `memoryview` of `data` each time it is writable, so the bytes are not copied |
+| `loop.sock_sendto(sock, data, address)` | O(b) + round trip | O(1) | One datagram |
+| `loop.sock_connect(sock, address)` | O(1) + round trip | O(a) | An IPv4 or IPv6 socket resolves a host name first, as `getaddrinfo()` does, and connects to the first address only; `create_connection()` is the call that tries each |
+| `loop.sock_accept(sock)` | O(1) + round trip | O(1) | Waits for a connection on a listening socket and returns `(conn, address)` |
 
 ### Handle and TimerHandle
 
@@ -123,6 +145,10 @@ operating system. The local bound is what is stated; the wait is not.
 | `Handle.get_context()` | O(1) | O(1) | Python 3.12+; the `contextvars.Context` captured at scheduling time |
 | `TimerHandle.when()` | O(1) | O(1) | The stored deadline |
 | `TimerHandle.cancel()` | O(1) | O(1) | As `Handle.cancel()`, and increments the loop's cancelled-timer count |
+| `repr(handle)`, `Handle.__repr__()` | O(z) | O(z) | A handle not yet cancelled shows the callback's name, its source location where it has one, and its arguments, each truncated by `reprlib` - in debug mode only from Python 3.13, always before. A `TimerHandle` adds its deadline |
+| `handle < other`, `handle > other`, `TimerHandle.__lt__(other)`, `TimerHandle.__gt__(other)` | O(1) | O(1) | Compare the deadlines alone. The timer heap orders by `<` only, so scheduling never compares callbacks or arguments |
+| `handle == other`, `handle <= other`, `handle >= other`, `TimerHandle.__eq__(other)`, `TimerHandle.__le__(other)`, `TimerHandle.__ge__(other)` | O(i) | O(1) | Equal deadlines go on to compare the callbacks, the i arguments and the cancelled flags; `<=` and `>=` fall back to `==` when `<` or `>` is false |
+| `hash(handle)`, `TimerHandle.__hash__()` | O(1) | O(1) | Hashes the deadline alone |
 
 ### Future
 
@@ -136,7 +162,10 @@ operating system. The local bound is what is stated; the wait is not.
 | `Future.add_done_callback(cb)` | O(1) | O(1) | Appends; on an already-done future, schedules `cb` instead |
 | `Future.remove_done_callback(cb)` | O(k) | O(k) | Rebuilds the callback list without `cb` |
 | `Future.get_loop()` | O(1) | O(1) | The stored loop |
-| `await future` | O(1) | O(1) | Suspends the awaiting task and registers one done callback |
+| `await future`, `Future.__await__()`, `Future.__iter__()` | O(1) | O(1) | On a pending future, suspends the awaiting task and registers one done callback; on a done one, returns the result or raises. `__iter__()` returns the same kind of iterator, for `yield from` |
+| `repr(future)`, `Future.__repr__()` | O(k + z) | O(k + z) | The state, the result truncated by `reprlib`, the exception's full repr, and the first and last of the k done callbacks with a count of the rest, so a long result does not grow the text and k grows only the count's digits; the callback list is still copied to read it |
+| `asyncio.Future[int]`, `Future.__class_getitem__()` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
+| `Future.__del__()` | O(1), plus the handler | O(1) | A future collected holding an exception makes one `loop.call_exception_handler()` call, "exception was never retrieved", unless `result()`, `exception()` or a `cancel()` attempt cleared that report |
 
 ### Task
 
@@ -156,6 +185,10 @@ coroutine. Every other `Future` row applies. These are the additions.
 | `Task.print_stack(limit=None, file=None)` | O(c) | O(c) | Formats the same frames |
 | `Task.result()`, `Task.exception()`, `Task.cancelled()` | O(1) | O(1) | `Future`'s, unchanged |
 | `Task.add_done_callback(cb)`, `Task.remove_done_callback(cb)` | O(1), O(k) | O(1), O(k) | `Future`'s, unchanged |
+| `await task`, `Task.__await__()`, `Task.__iter__()` | O(1) | O(1) | As `await future` |
+| `repr(task)`, `Task.__repr__()` | O(k + z) per task in the chain | O(k + z) | The `Future` fields, the name and the coroutine, and while the task is suspended the repr of the future it awaits - so a chain of tasks each awaiting the next repeats the whole chain, each link copying the text below it |
+| `asyncio.Task[int]`, `Task.__class_getitem__()` | O(1) | O(1) | A `types.GenericAlias` |
+| `Task.__del__()` | O(1), plus the handler | O(1) | A task collected while still pending makes one `loop.call_exception_handler()` call, "Task was destroyed but it is pending!", unless asyncio turned the report off, as it does for the tasks `gather()` and `run_until_complete()` wrap coroutines in; then it does what `Future.__del__()` does |
 
 ### Extending Task and Future
 
@@ -195,12 +228,17 @@ part of ordinary use.
 | `asyncio.TaskGroup()` | O(1) | O(1) | Python 3.11+ |
 | `TaskGroup.create_task(coro)` | O(1) | O(1) | Adds the task to the group's set |
 | `TaskGroup.cancel()` | O(n) | O(n) | Python 3.15+. Cancels every task in the group not yet done and the body; a task suspended on a pending future queues a wakeup on the loop, which is the O(n) space. The group then exits without raising `CancelledError`; called before the group is entered it cancels on entry, and calling it again does nothing |
-| `async with TaskGroup()` exit | O(n) | O(n) | n = tasks created in the group; waits for all, and on failure cancels the rest and collects an `ExceptionGroup` |
+| `async with TaskGroup()` entry, `TaskGroup.__aenter__()` | O(1) | O(1) | A second entry raises `RuntimeError` |
+| `async with TaskGroup()` exit, `TaskGroup.__aexit__(et, exc, tb)` | O(n) | O(n) | n = tasks created in the group; waits for all, and on failure cancels the rest, each as `Task.cancel()` prices it, and collects an `ExceptionGroup` |
+| `repr(task_group)`, `TaskGroup.__repr__()` | O(1) | O(1) | Counts of tasks and errors, and the state |
 | `asyncio.shield(aw)` | O(1) | O(1) | One outer future; cancelling it leaves the inner awaitable running |
 | `asyncio.wait_for(aw, timeout)` | O(log s) | O(1) | One timer around one awaitable |
-| `asyncio.timeout(delay)`, `asyncio.timeout_at(when)` | O(1) | O(1) | Python 3.11+; the context manager object. Entering it schedules one timer |
+| `asyncio.timeout(delay)`, `asyncio.timeout_at(when)` | O(1) | O(1) | Python 3.11+; the context manager object |
 | `Timeout.when()`, `Timeout.expired()` | O(1) | O(1) | Stored deadline and flag |
-| `Timeout.reschedule(when)` | O(log s) | O(1) | Cancels the pending timer and pushes a new one |
+| `Timeout.reschedule(when)` | O(log s) | O(1) | Cancels the pending timer and pushes a new one; a deadline already due is scheduled with `call_soon()` instead, and `None` schedules nothing |
+| `async with asyncio.timeout(delay)` entry, `Timeout.__aenter__()` | O(log s) | O(1) | `reschedule()` with the deadline: a timer for a future one; a second entry raises `RuntimeError` |
+| `Timeout.__aexit__(exc_type, exc_val, exc_tb)` | O(1), O(y) after expiry | O(1), O(y) after expiry | Cancels the timer. After expiry, unless the task was cancelled again meanwhile, it turns the `CancelledError` into `TimeoutError`; from Python 3.13 an expired block that raises another exception instead has a `TimeoutError` inserted before the `CancelledError` in that exception's `__context__` chain, and in each direct member's for a `BaseExceptionGroup` |
+| `repr(timeout)`, `Timeout.__repr__()` | O(1) | O(1) | The state, and the deadline while entered |
 | `asyncio.to_thread(fn, *args)` | O(1) + `fn` | O(1) | Runs `fn` on the default thread pool with the caller's context copied |
 | `asyncio.run_coroutine_threadsafe(coro, loop)` | O(1) | O(1) | Schedules the coroutine on another thread's loop; returns a `concurrent.futures.Future` |
 | `asyncio.wrap_future(future, loop=None)` | O(1) | O(1) | Bridges a `concurrent.futures.Future` to an `asyncio.Future` |
@@ -234,6 +272,8 @@ stack, and a heap.
 | `Queue.join()` | O(1) | O(1) | Returns at once when nothing is unfinished |
 | `Queue.shutdown(immediate=False)` | O(w); immediate adds O(q), or O(q log q) for `PriorityQueue` | O(w) | Python 3.13+; wakes every waiter blocked in `get()` or `put()` so each raises `QueueShutDown`. With `immediate`, also drains the q queued items one at a time through the queue's own `get` - a heap pop for `PriorityQueue` - and releases the `join()` waiters; without it they keep waiting until `task_done()` balances the outstanding work |
 | `asyncio.LifoQueue`, `asyncio.PriorityQueue` | as above | O(q) | Last-in-first-out over a list, and lowest-first over a heap |
+| `repr(queue)`, `str(queue)`, `Queue.__repr__()`, `Queue.__str__()` | O(z) | O(z) | Both list the repr of every one of the q queued items, after `maxsize` and before the waiter counts; `repr()` adds the object's address |
+| `asyncio.Queue[int]`, `Queue.__class_getitem__()` | O(1) | O(1) | A `types.GenericAlias` |
 
 ### Lock, Semaphore, BoundedSemaphore, Event, Condition and Barrier
 
@@ -248,19 +288,25 @@ constant-time wait is not.
 | `Lock.acquire()` | O(1), O(w) past cancelled waiters | O(1) | Uncontended with no queue, sets a flag. Contended, appends one future and waits. The uncontended path scans the queue when one exists, to check that every waiter in it was cancelled |
 | `Lock.release()` | O(1) | O(1) | Clears the flag and wakes the first queued waiter, unless that waiter is already done |
 | `Lock.locked()` | O(1) | O(1) | Flag read |
+| `async with lock`, `Lock.__aenter__()`, `Lock.__aexit__(exc_type, exc, tb)`, `Semaphore.__aenter__()`, `Semaphore.__aexit__(exc_type, exc, tb)`, `BoundedSemaphore.__aenter__()`, `BoundedSemaphore.__aexit__(exc_type, exc, tb)`, `Condition.__aenter__()`, `Condition.__aexit__(exc_type, exc, tb)` | as `acquire()`, then `release()` | O(1) | `__aenter__()` acquires and binds `None` to the `as` target; `__aexit__()` releases. A `Condition` acquires and releases its lock |
+| `repr(lock)`, `Lock.__repr__()`, `Event.__repr__()`, `Condition.__repr__()` | O(1) | O(1) | The state and the number of waiters, which is a length, not a walk |
 | `Semaphore(value)`, `Semaphore.acquire()`, `Semaphore.release()` | O(1), O(w) past done waiters | O(1) | A counter and the same waiter deque. `release()` scans from the front for the first waiter that is not already done |
 | `Semaphore.locked()` | O(w) | O(1) | True when the counter is exhausted, and also while any queued waiter is uncancelled, which FIFO order requires it to scan for |
+| `repr(semaphore)`, `Semaphore.__repr__()` | O(w) | O(1) | Calls `locked()`, so it scans the waiters as that does; `BoundedSemaphore` inherits it |
 | `BoundedSemaphore(value)` | O(1) | O(1) | As `Semaphore`, but `release()` past the initial value raises `ValueError` |
 | `Event.set()` | O(w) | O(w) | Resolves every waiter's future, which queues w callbacks on the loop |
 | `Event.clear()`, `Event.is_set()` | O(1) | O(1) | Flag access |
 | `Event.wait()` | O(1) | O(1) | Returns immediately when the flag is set |
 | `Condition(lock=None)` | O(1) | O(1) | Wraps a `Lock` |
+| `Condition.acquire()`, `Condition.release()`, `Condition.locked()` | as `Lock`'s | O(1) | The wrapped lock's own bound methods, stored on the condition when it is built |
 | `Condition.wait()` | O(1) | O(1) | Releases the lock, waits, then reacquires it |
 | `Condition.wait_for(predicate)` | O(p) per wake | O(1) | p = the predicate's own cost; re-evaluated after each notification until it is true |
 | `Condition.notify(n=1)` | O(w) | O(n) | Walks the waiter deque until n of them have been woken, skipping any already done, so it is O(n) only when the front of the queue is live |
 | `Condition.notify_all()` | O(w) | O(w) | `notify(len(waiters))` |
 | `Barrier(parties)` | O(1) | O(1) | Python 3.11+ |
 | `Barrier.wait()` | O(1), O(w) twice a cycle | O(1), O(w) twice a cycle | The arrival that fills the barrier wakes every participant, and the last of them to leave wakes whoever is queued for the next cycle. Both are broadcasts; every other arrival and departure is constant |
+| `async with barrier`, `Barrier.__aenter__()`, `Barrier.__aexit__(*args)` | as `Barrier.wait()` | as `Barrier.wait()` | `__aenter__()` is `wait()` and binds its arrival index to the `as` target; `__aexit__()` does nothing |
+| `repr(barrier)`, `Barrier.__repr__()` | O(1) | O(1) | The state and, unless broken, `n_waiting` out of `parties` |
 | `Barrier.parties`, `Barrier.n_waiting`, `Barrier.broken` | O(1) | O(1) | Counter and flag reads |
 | `Barrier.reset()`, `Barrier.abort()` | O(w) | O(w) | Both wake every waiter; `abort()` leaves the barrier broken so later arrivals raise `BrokenBarrierError` |
 
@@ -283,7 +329,10 @@ constant-time wait is not.
 | `StreamReader.readexactly(n)` | O(n) | O(n) | Raises `IncompleteReadError` if EOF arrives first |
 | `StreamReader.at_eof()` | O(1) | O(1) | True once the buffer is empty and EOF was fed |
 | `StreamReader.feed_eof()` | O(1) | O(1) | Marks the end and wakes a waiting read |
-| `async for line in reader` | O(b + d) per line | O(b) | `readline()` until it returns empty |
+| `async for line in reader`, `StreamReader.__aiter__()`, `StreamReader.__anext__()` | O(b + d) per line | O(b) | `__aiter__()` returns the reader itself; `__anext__()` is `readline()`, raising `StopAsyncIteration` when that returns empty |
+| `repr(reader)`, `StreamReader.__repr__()` | O(z) | O(z) | Gives the buffer as a byte count, so b adds only its digits, and embeds the reprs of the pending waiter, the exception and the transport |
+| `repr(writer)`, `StreamWriter.__repr__()` | O(z) | O(z) | The transport's repr and the reader's |
+| `StreamWriter.__del__()` | O(z) | O(z) | Python 3.11.5+; a writer collected with its transport still open closes it. From 3.11.7 and 3.12.1 it also issues a `ResourceWarning` naming the writer's repr, and with the loop already closed it only warns |
 | `StreamWriter.write(data)` | O(b + e) | O(b) | Buffers on the transport without waiting for the socket, then checks whether to pause writing - which sums the e chunks already buffered |
 | `StreamWriter.writelines(data)` | O(b + e) | O(b) | e = items in the iterable. The transport's default implementation concatenates them and writes the result; the socket transport overrides it to buffer one `memoryview` per item instead, making it O(e) with no copy of the bytes |
 | `StreamWriter.drain()` | O(1) + round trip | O(1) | Returns at once unless the transport's buffer is over its high-water mark |
@@ -306,6 +355,9 @@ constant-time wait is not.
 | `Server.close_clients()`, `Server.abort_clients()` | O(m) | O(m) | Python 3.13+; m = open connections; both copy the connection set before closing them gracefully or at once |
 | `Server.wait_closed()` | O(1) + the connections | O(1) | Waits for the sockets and the remaining handlers |
 | `Server.get_loop()` | O(1) | O(1) | The stored loop |
+| `repr(server)`, `Server.__repr__()` | O(k) | O(k) | Builds `sockets` and shows each socket's repr |
+| `async with server`, `Server.__aenter__()` | O(1) | O(1) | Returns the server; it does not start serving |
+| `Server.__aexit__(*exc)` | O(k) + the connections | O(1) | `close()`, then `wait_closed()` |
 | `asyncio.AbstractServer` | - | - | The interface `Server` implements |
 
 ### Subprocesses
@@ -314,6 +366,7 @@ constant-time wait is not.
 |-----------|------|-------|-------|
 | `asyncio.create_subprocess_exec(program, *args)` | O(v) + the spawn | O(v) | v = the argument list and the environment passed to the child, both copied on the way to `fork` and `exec` |
 | `asyncio.create_subprocess_shell(cmd)` | O(v) + the spawn | O(v) | v is the command string and the environment; a shell is spawned to parse `cmd` |
+| `loop.subprocess_exec(protocol_factory, program, *args, ...)`, `loop.subprocess_shell(protocol_factory, cmd, ...)` | O(v) + the spawn | O(v) | The transport-and-protocol calls the two functions above are built on. Before spawning, they raise `ValueError` for a true `text` or `universal_newlines`, an `encoding` or `errors` other than `None`, or a nonzero `bufsize`: pipes carry bytes only |
 | `Process.pid`, `Process.returncode` | O(1) | O(1) | Stored values; `returncode` is `None` until exit |
 | `Process.stdin`, `Process.stdout`, `Process.stderr` | O(1) | O(1) | The stream objects, or `None` for a pipe that was not requested |
 | `Process.wait()` | O(1) + the child | O(1) | Waits for exit. Deadlocks if the child fills a pipe nobody is draining |
@@ -326,6 +379,10 @@ constant-time wait is not.
 | A child exiting | O(h) | O(h) | `SafeChildWatcher` and `MultiLoopChildWatcher` poll every registered child on each SIGCHLD, so h children exiting cost O(h²) between them; `FastChildWatcher` reaps with `waitpid(-1)` at O(1) per exited child, including children it did not start; the other two wait on that child alone, O(1) |
 | `AbstractChildWatcher.attach_loop(loop)` | O(h) | O(h) | `SafeChildWatcher` and `FastChildWatcher` move the SIGCHLD handler to the loop and poll as on a signal; `MultiLoopChildWatcher` installs its handler once; `ThreadedChildWatcher` does nothing, nor does `PidfdChildWatcher` from 3.12, while on 3.11 it unregisters and closes its h pidfds |
 | `AbstractChildWatcher.remove_child_handler(pid)`, `AbstractChildWatcher.is_active()` | O(1) | O(1) | |
+| `with watcher`, `AbstractChildWatcher.__enter__()`, `AbstractChildWatcher.__exit__(a, b, c)` | O(1) | O(1) | Python 3.13 and earlier; the abstract pair raises `NotImplementedError`. `ThreadedChildWatcher.__enter__()`, `PidfdChildWatcher.__enter__()`, `SafeChildWatcher.__enter__()` and `MultiLoopChildWatcher.__enter__()` return the watcher, and their `ThreadedChildWatcher.__exit__()`, `PidfdChildWatcher.__exit__()`, `SafeChildWatcher.__exit__()` and `MultiLoopChildWatcher.__exit__()` do nothing |
+| `FastChildWatcher.__enter__()`, `FastChildWatcher.__exit__(a, b, c)` | O(1), O(z) on the last exit | O(1), O(z) on the last exit | Python 3.13 and earlier; counts the spawns in progress, and the exit that brings the count to zero forgets, and logs, any exit statuses it reaped from pids it was never given |
+| `ThreadedChildWatcher.__del__()` | O(h) | O(h) | Python 3.13 and earlier; lists its threads still waiting on a child and issues a `ResourceWarning` if there are any |
+| `AbstractChildWatcher.__init_subclass__()` | O(1) | O(1) | Python 3.12 and 3.13; a subclass defined outside asyncio issues a `DeprecationWarning` |
 | `AbstractChildWatcher.close()` | O(h) | O(1) | `SafeChildWatcher`, `FastChildWatcher` and `MultiLoopChildWatcher` clear their handlers, and on 3.11 `PidfdChildWatcher` closes its pidfds; `ThreadedChildWatcher` does nothing |
 
 ### Transports
@@ -373,7 +430,9 @@ application's. The bounds below are what `asyncio` does around each call.
 | `asyncio.TimeoutError` | O(1) | O(1) | The builtin `TimeoutError` from Python 3.11 on; a distinct class before that |
 | `asyncio.InvalidStateError` | O(1) | O(1) | Result or exception set on a done future, or read from a pending one |
 | `asyncio.IncompleteReadError` | O(1) | O(1) | `IncompleteReadError.partial` holds the bytes read, `IncompleteReadError.expected` the number wanted |
+| `copy.copy(error)`, `IncompleteReadError.__reduce__()` | O(1) | O(1) | Reduces to the class and `(partial, expected)`, so a copy or an unpickled error keeps both attributes; `pickle.dumps()` adds O(b) to serialise `partial` |
 | `asyncio.LimitOverrunError` | O(1) | O(1) | `LimitOverrunError.consumed` says how far the scan got; the data stays in the buffer |
+| `copy.copy(error)`, `LimitOverrunError.__reduce__()` | O(1) | O(1) | Reduces to the class, the message and `consumed` |
 | `asyncio.QueueEmpty`, `asyncio.QueueFull`, `asyncio.QueueShutDown` | O(1) | O(1) | `QueueShutDown` is Python 3.13+ |
 | `asyncio.BrokenBarrierError` | O(1) | O(1) | Python 3.11+ |
 | `asyncio.SendfileNotAvailableError` | O(1) | O(1) | The platform has no usable `sendfile` for this pair |
