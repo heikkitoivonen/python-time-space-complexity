@@ -18,6 +18,10 @@ Measurement scope:
   absent from `b2j`. `set_seq1()` keeps the same `b2j` object and drops the
   cached blocks; `set_seq2()` with the object already set keeps `b2j`, and a new
   one replaces it.
+* `SequenceMatcher[str]` is a `types.GenericAlias` whose origin is
+  `SequenceMatcher` and whose arguments are `(str,)`, on every supported
+  version; `__class_getitem__` is `types.GenericAlias` itself, bound as a
+  classmethod, in Lib/difflib.py from 3.11 through 3.15.
 * `get_matching_blocks()` and `get_opcodes()` return the same list object on a
   second call, and `ratio()` after the blocks are cached makes no
   `find_longest_match()` call. `get_grouped_opcodes()` is observed to trim a
@@ -109,6 +113,7 @@ import sys
 import textwrap
 import time
 import tracemalloc
+import types
 from collections.abc import Callable, Hashable, Iterator, Sequence
 from difflib import (
     IS_CHARACTER_JUNK,
@@ -531,6 +536,24 @@ class TestQuickRatios:
 
         assert matcher.quick_ratio() == 2 * 2 / 6
         assert matcher.fullbcount is counts  # type: ignore[attr-defined]
+
+
+class TestSubscriptingSequenceMatcher:
+    """`SequenceMatcher[str]` | O(1) | O(1): a `types.GenericAlias` on every
+    supported version."""
+
+    def test_it_is_a_generic_alias_of_the_class(self) -> None:
+        alias = SequenceMatcher[str]
+
+        assert isinstance(alias, types.GenericAlias)
+        assert alias.__origin__ is SequenceMatcher
+        assert alias.__args__ == (str,)
+
+    def test_class_getitem_is_generic_alias_itself(self) -> None:
+        method = vars(SequenceMatcher)["__class_getitem__"]
+
+        assert isinstance(method, classmethod)
+        assert method.__func__ is types.GenericAlias
 
 
 class _RecordingMatcher(SequenceMatcher[Any]):

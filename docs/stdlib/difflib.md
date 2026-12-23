@@ -32,13 +32,14 @@ inside them.
 | `SequenceMatcher.set_seq1(a)` | O(1) | O(1) | Keeps the index of `b`; only the cached results are dropped |
 | `SequenceMatcher.set_seq2(b)` | O(B) | O(B) | Rebuilds the index; O(1) if `b` is the object already set |
 | `SequenceMatcher.find_longest_match(alo=0, ahi=None, blo=0, bhi=None)` | O(A·B) worst | O(B) | Each position of `a` walks the index entries of its element in `b`; O(A) when no element of `b` repeats |
-| `SequenceMatcher.get_matching_blocks()` | O(A + B) best, O(A·B·min(A, B)) worst | O(B) | One `find_longest_match` per block found; see [Input Shape Sets the Cost](#input-shape-sets-the-cost). Cached: later calls return the same list in O(1) |
+| `SequenceMatcher.get_matching_blocks()` | O(A + B) best, O(A·B·min(A, B)) worst | O(B) | See [Input Shape Sets the Cost](#input-shape-sets-the-cost). Cached: later calls return the same list in O(1) |
 | `SequenceMatcher.get_opcodes()` | As `get_matching_blocks()`, then O(k) | O(B) | Cached: later calls return the same list in O(1) |
 | `SequenceMatcher.get_grouped_opcodes(n=3)` | As `get_opcodes()`, then O(k) | O(B) | A generator. Trims a leading and a trailing `equal` entry of the cached `get_opcodes()` list in place |
 | `SequenceMatcher.ratio()` | As `get_matching_blocks()` | O(B) | O(k) once the blocks are cached |
 | `SequenceMatcher.quick_ratio()` | O(A + B) | O(A + B) | An upper bound on `ratio()` from element counts; the count of `b` is cached, so a new `a` costs O(A) |
 | `SequenceMatcher.real_quick_ratio()` | O(1) | O(1) | An upper bound on `quick_ratio()` from the two lengths |
 | `SequenceMatcher.bjunk`, `SequenceMatcher.bpopular`, `SequenceMatcher.b2j` | O(1) | O(1) | The junk set, the popular set and the index of `b`, rebuilt by `set_seq2()` |
+| `difflib.SequenceMatcher[str]`, `SequenceMatcher.__class_getitem__()` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
 
 ### Differ
 

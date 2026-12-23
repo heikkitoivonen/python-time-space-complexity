@@ -289,6 +289,7 @@ DUNDER_MODULES = {
     "dbm.ndbm",
     "dbm.sqlite3",
     "decimal",
+    "difflib",
     "builtins",
 }
 # A class's own row prices its construction, and __annotate__ is annotation metadata.
