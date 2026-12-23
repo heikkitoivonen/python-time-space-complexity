@@ -256,6 +256,7 @@ DUNDER_MODULES = {
     "code",
     "codecs",
     "codeop",
+    "collections.abc",
     "colorsys",
     "compileall",
     "compression",

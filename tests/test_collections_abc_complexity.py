@@ -21,17 +21,38 @@ Measurement scope:
   hooks are asserted on classes with and without the required methods, a
   method inherited from a base included, and `Hashable` on a class with
   `__hash__ = None`. `register()` bumps `abc.get_cache_token()` for a new
-  class and leaves it alone for one that already is a subclass. `Callable`
-  subscription is asserted to flatten `[int, str], float` into three
-  arguments. `Buffer` recognises `bytes`, `bytearray` and `memoryview` on
-  3.12+; `ByteString` warns on `isinstance()` and on subclassing from 3.12
-  and not before, and, in a fresh process from 3.15, once on the first import
+  class and leaves it alone for one that already is a subclass. The ABCs
+  whose own namespace holds a `__subclasshook__` are asserted to be the
+  fifteen the page lists (fourteen before 3.12, without `Buffer`); the hook
+  `Iterable` defines answers `True` for a class with `__iter__`, the one a
+  subclass of it inherits answers `NotImplemented`, so that subclass is not
+  structural, and the ten mixin ABCs define no hook and return
+  `NotImplemented` for a class with `__getitem__`, `__iter__` and `__len__`.
+  Registering a class with 62 classes derived below it into an ABC derived
+  from `Sequence` makes every one of the 63 match a sequence pattern, into
+  one derived from `Mapping` a mapping pattern, into an ABC registered with
+  the `Sequence` one a sequence pattern again, and into a plain ABC neither.
+  With `Base -> Middle -> Leaf`, `Middle` registered as a sequence and `Leaf`
+  as a mapping, registering `Base` as a sequence leaves `Leaf` a mapping.
+  Registering an ABC whose subclass has a counting `__subclasshook__` reaches
+  that hook once, through the cycle check. Subscription of the six ABCs that
+  define `__class_getitem__`, and of five that inherit one, is a
+  `types.GenericAlias`; `Callable`'s is an instance of a subclass of it, and
+  is asserted to flatten `[int, str], float` into three arguments. The ten
+  ABCs with one required method of their own (eleven from 3.12, with
+  `Buffer`) are asserted to list it as abstract, to refuse instantiating a
+  subclass that defines every other abstract method but that one, and to
+  call the subclass's own definition once it is given. `Buffer` recognises
+  `bytes`, `bytearray` and `memoryview` on 3.12+; `ByteString` warns on
+  `isinstance()` and on subclassing from 3.12 and does neither before, and,
+  in a fresh process from 3.15, once on the first import
   of the name with no further warning on a later attribute read, with the name
   gone from `__all__`; its `index` is `Sequence.index`.
 * `Iterator.__iter__` and `AsyncIterator.__aiter__` return the instance.
   `next()` on a `Generator` subclass is one `send(None)`, `close()` one
   `throw(GeneratorExit)`, and `RuntimeError` when `throw()` yields instead of
-  raising; the same through `Coroutine.close()`; `__anext__` and `aclose()`
+  raising; `Coroutine.close()` likewise, both outcomes; `__anext__` and
+  `aclose()`
   on an `AsyncGenerator` subclass are one `asend(None)` and one
   `athrow(GeneratorExit)`. The eight protocol-only ABCs are asserted to define
   no public non-dunder methods.
@@ -52,8 +73,13 @@ Measurement scope:
   `__contains__` when the sizes already decide; `>=` is one `s.__contains__`
   per element of `other`; `&` one `s.__contains__` per element of `other`;
   `|` no `__contains__` at all; `-` one `other.__contains__` per element of
-  `s`, and one `_from_iterable()` call first when `other` is a list; `^`
-  three `_from_iterable()` calls; `isdisjoint()` stops at the first shared
+  `s`, and one `_from_iterable()` call first when `other` is a list;
+  `[0, 1, 2] & s` is one `s.__contains__` per list element, and `&` with an
+  object iterable only through `__getitem__` raises `TypeError`; `__rand__`,
+  `__ror__` and `__rxor__` are the same functions as `__and__`, `__or__`
+  and `__xor__`; `<=` against a list raises `TypeError` and `==` is
+  `False` with no `__len__` or `__contains__` call; `^` of two sets three
+  `_from_iterable()` calls; `isdisjoint()` stops at the first shared
   element; `_hash()` equals `hash(frozenset(s))` and hashes each element
   once; a class whose constructor takes no iterable raises `TypeError` from
   `&` until `_from_iterable()` is overridden. `MutableSet`: `remove()` is one
@@ -66,17 +92,24 @@ Measurement scope:
   elements above 20x its cost on 4,000, where linear growth would give 8x.
 * `Mapping`: `get()` and `in` are one `__getitem__`; `keys()`, `items()` and
   `values()` make no calls; `==` against a dict makes one `__getitem__` per
-  key and peaks above 1 MB for 100,000 keys; `reversed()` raises `TypeError`.
-  Views: `len()` is one `__len__`; iterating a `KeysView` is one `__iter__`
-  and no `__getitem__`, an `ItemsView` or `ValuesView` one `__getitem__` per
-  key; `in` on a `KeysView` is one `__contains__`, on an `ItemsView` one
-  `__getitem__`, on a `ValuesView` one `__getitem__` per key until the match;
+  key, against a second recording mapping one per key on each side, and for
+  100,000 keys peaks above 1.3x the peak of building one copy, where two
+  copies alive at once measure near 1.7x; `reversed()` raises `TypeError`.
+  Views: building any of the four stores the mapping and calls nothing;
+  `len()` is one `__len__`; `repr()` is one `repr()` of the mapping,
+  `object`'s when the subclass defines none, and no other call; iterating a
+  `KeysView` is one `__iter__` and no `__getitem__`, an `ItemsView` or
+  `ValuesView` one `__getitem__` per key; `in` on a `KeysView` is one
+  `__contains__`, on an `ItemsView` one `__getitem__`, also for a missing
+  key, on a `ValuesView` one `__getitem__` per key until the match; a value
+  identical to the stored one is matched by both with no `__eq__` call, and
+  a distinct one costs one `__eq__` in each;
   `keys() & other` is a `set`. `MutableMapping`: `pop()` is one `__getitem__`
   and one `__delitem__`; `popitem()` one `__iter__`, one `__getitem__` and
   one `__delitem__`, removing the first key; `clear()` on three keys four
   `__iter__`; `update()` one `__setitem__` per item from a mapping, a
   `keys()` object, pairs and keywords, plus one `other[key]` per key for the
-  first two; `setdefault()` one `__getitem__` and, on a miss, one
+  first two, each counted; `setdefault()` one `__getitem__` and, on a miss, one
   `__setitem__`. A timing test puts `clear()` over a dict-backed store of
   32,000 keys above 20x its cost on 4,000.
 * Every fenced Python block on the page runs in its own subprocess, and a
@@ -90,10 +123,34 @@ Not settled here:
   cached. The order MRO, registry, subclasses, and the negative cache's
   version check, are read from `_abc__abc_subclasscheck_impl` in
   Modules/_abc.c; the tests show each of the three sources is consulted and
-  that the negative cache is dropped by an unrelated `register()`.
+  that the negative cache is dropped by an unrelated `register()`. `R`
+  reaches through registered ABCs into their own registries, read from the
+  same function's recursive `issubclass()` on each registry entry. `S`
+  counts subclass links, each `__subclasses__()` entry being visited, so a
+  class inheriting from two subclasses counts twice; the measured trees have
+  one link per class, and multiple inheritance is not varied.
 * `register()` is priced at two `issubclass()` checks, read from
-  `_abc__abc_register_impl`; the tests show its effect on the token and that
-  the second check reaches the registered class's hook, not the first check.
+  `_abc__abc_register_impl`; the tests show its effect on the token and
+  that the second check, the cycle test, reaches the registered class's own
+  hook and, for an ABC being registered, the hooks of its subclasses, whose
+  registry and subclass counts the page's bound leaves out. That its `c`
+  walk follows each subclass link below the registered class at most once,
+  stopping at a class already marked or immutable, is read from
+  Modules/_abc.c `set_collection_flag_recursive` (3.11, 3.12) and
+  Objects/typeobject.c `set_flags_recursive` (3.13+); the test shows every
+  class of a 62-class binary tree is reached, not the time it takes, and
+  multiple inheritance below the registered class is not varied.
+* `MappingView.__repr__` is priced by the length of the mapping's `repr()`
+  from its format string in Lib/_collections_abc.py, with the mapping's own
+  `__repr__` priced at that length by the page's cost model; neither is
+  varied.
+* `Set.__xor__` converts an `Iterable` operand that is not a `Set` through
+  `_from_iterable()` before either subtraction, as read from
+  Lib/_collections_abc.py; the test uses two sets, and a list operand, with
+  or without repeated elements, is not varied.
+* Which builtin or statement reaches each abstract dunder (`len()` for
+  `__len__`, `in` for `__contains__`) is the data model's, priced on the
+  builtin pages; the tests call the dunders directly.
 * Subscription is priced in type arguments by the length of `__args__`, not
   by a counter on the alias machinery.
 * Each abstract method is counted as O(1); the pages of the concrete
@@ -120,6 +177,7 @@ import sys
 import textwrap
 import time
 import tracemalloc
+import types
 import warnings
 from collections.abc import (
     AsyncGenerator,
@@ -347,6 +405,183 @@ class TestRuntimeChecks:
         abcs.Mapping.register(AlreadyOne)
         assert abc.get_cache_token() == after
 
+    def test_the_structural_abcs_are_the_ones_defining_a_hook(self) -> None:
+        defining = [
+            name
+            for name in sorted(_collections_abc.__all__)
+            if "__subclasshook__" in vars(getattr(abcs, name))
+        ]
+        expected = [
+            "AsyncGenerator",
+            "AsyncIterable",
+            "AsyncIterator",
+            "Awaitable",
+            "Callable",
+            "Collection",
+            "Container",
+            "Coroutine",
+            "Generator",
+            "Hashable",
+            "Iterable",
+            "Iterator",
+            "Reversible",
+            "Sized",
+        ]
+        if sys.version_info >= (3, 12):
+            expected.append("Buffer")
+
+        assert defining == sorted(expected)
+
+    def test_a_hook_answers_only_for_the_abc_that_defines_it(self) -> None:
+        class HasIter:
+            def __iter__(self) -> Iterator[int]:
+                return iter(())
+
+        class OwnIterable(Iterable[int]):
+            def __iter__(self) -> Iterator[int]:
+                return iter(())
+
+        hook: Any = Iterable.__subclasshook__
+        assert hook(HasIter) is True
+        own_hook: Any = OwnIterable.__subclasshook__
+        assert own_hook(HasIter) is NotImplemented
+        assert isinstance(HasIter(), Iterable)
+        assert not isinstance(HasIter(), OwnIterable)
+
+        mixin_abcs: list[Any] = [Set, MutableSet, Mapping, MutableMapping, Sequence]
+        mixin_abcs += [MutableSequence, abcs.MappingView, KeysView, ItemsView, ValuesView]
+        for mixin_abc in mixin_abcs:
+            assert "__subclasshook__" not in vars(mixin_abc)
+            assert mixin_abc.__subclasshook__(DuckMapping) is NotImplemented, mixin_abc
+
+    def test_registering_into_a_sequence_or_mapping_abc_marks_every_derived_class(
+        self,
+    ) -> None:
+        """The `c` term of `register()`: each of the 62 classes below the
+        registered one is marked, so each was visited; a plain ABC marks none."""
+
+        def tree() -> tuple[type, list[type]]:
+            class Base:
+                def __len__(self) -> int:
+                    return 1
+
+                def __getitem__(self, index: Any) -> int:
+                    if index:
+                        raise IndexError(index)
+                    return 7
+
+            level, below = [Base], []
+            for depth in range(5):
+                level = [
+                    type(f"C{depth}_{index}_{side}", (parent,), {})
+                    for index, parent in enumerate(level)
+                    for side in (0, 1)
+                ]
+                below += level
+            return Base, below
+
+        def matches(obj: object) -> str:
+            match obj:
+                case {}:
+                    return "mapping"
+                case [_]:
+                    return "sequence"
+                case _:
+                    return "neither"
+
+        ordered: Any = abc.ABCMeta("Ordered", (Sequence,), {})
+        keyed: Any = abc.ABCMeta("Keyed", (Mapping,), {})
+
+        class Plain(metaclass=abc.ABCMeta):  # noqa: B024
+            pass
+
+        base, below = tree()
+        assert len(below) == 62
+        Plain.register(base)
+        assert {matches(cls()) for cls in [base, *below]} == {"neither"}
+
+        base, below = tree()
+        ordered.register(base)
+        assert {matches(cls()) for cls in [base, *below]} == {"sequence"}
+
+        base, below = tree()
+        keyed.register(base)
+        assert {matches(cls()) for cls in [base, *below]} == {"mapping"}
+
+        virtual: Any = abc.ABCMeta("Virtual", (abc.ABC,), {})
+        ordered.register(virtual)
+        base, below = tree()
+        virtual.register(base)
+        assert {matches(cls()) for cls in [base, *below]} == {"sequence"}
+
+    def test_marking_skips_the_branch_below_a_class_already_marked(self) -> None:
+        class Base:
+            def __len__(self) -> int:
+                return 0
+
+            def __getitem__(self, index: Any) -> int:
+                raise IndexError(index)
+
+        class Middle(Base):
+            pass
+
+        class Leaf(Middle):
+            pass
+
+        def matches(obj: object) -> str:
+            match obj:
+                case {}:
+                    return "mapping"
+                case []:
+                    return "sequence"
+                case _:
+                    return "neither"
+
+        ordered: Any = abc.ABCMeta("Ordered", (Sequence,), {})
+        keyed: Any = abc.ABCMeta("Keyed", (Mapping,), {})
+        ordered.register(Middle)
+        keyed.register(Leaf)
+        ordered.register(Base)
+
+        assert [matches(cls()) for cls in (Base, Middle, Leaf)] == [
+            "sequence",
+            "sequence",
+            "mapping",
+        ]
+
+    def test_registering_an_abc_also_walks_its_own_subclasses(self) -> None:
+        asked: list[type] = []
+
+        class Candidate(abc.ABC):  # noqa: B024
+            pass
+
+        class Probe(Candidate):
+            @classmethod
+            def __subclasshook__(cls, candidate: type) -> Any:
+                asked.append(candidate)
+                return NotImplemented
+
+        target: Any = abc.ABCMeta("Target", (abc.ABC,), {})
+        target.register(Candidate)
+
+        assert asked == [target], "the cycle check asks issubclass(Target, Candidate)"
+
+    def test_subscription_builds_a_generic_alias(self) -> None:
+        defining: list[Any] = [Awaitable, abcs.AsyncIterable, Iterable, Container]
+        defining.append(abcs.MappingView)
+        for owner in defining:
+            assert "__class_getitem__" in vars(owner)
+            assert type(owner[int]) is types.GenericAlias
+
+        inherited: list[Any] = [Mapping, Sequence, Set, KeysView, abcs.AsyncGenerator]
+        for owner in inherited:
+            assert "__class_getitem__" not in vars(owner)
+            assert type(owner[int]) is types.GenericAlias
+
+        callable_alias: Any = Callable[[int, str], float]
+        assert isinstance(callable_alias, types.GenericAlias)
+        assert type(callable_alias) is not types.GenericAlias
+
     def test_subscription_flattens_callable_arguments(self) -> None:
         def type_args(alias: Any) -> tuple[Any, ...]:
             return alias.__args__
@@ -413,6 +648,9 @@ class TestRuntimeChecks:
             warnings.simplefilter("error")
             assert isinstance(b"", abcs.ByteString)
 
+            class Sub(abcs.ByteString):  # pyright: ignore[reportUnusedClass]
+                pass
+
 
 class TestIteratorAndGeneratorMixins:
     """`Iterator.__iter__` | self; `Generator.__next__` | one `send(None)`;
@@ -435,11 +673,11 @@ class TestIteratorAndGeneratorMixins:
     def _generator(calls: Calls, stops_on_exit: bool = True) -> Generator[int, Any, None]:
         class Gen(Generator[int, Any, None]):
             def send(self, value: Any) -> int:
-                calls.hit("send")
+                calls.hit(f"send({value!r})")
                 return 42
 
             def throw(self, typ: Any, val: Any = None, tb: Any = None) -> int:
-                calls.hit("throw")
+                calls.hit(f"throw({typ.__name__})")
                 if stops_on_exit:
                     raise typ if val is None else val
                 return 0
@@ -451,22 +689,26 @@ class TestIteratorAndGeneratorMixins:
         gen = self._generator(calls)
 
         assert next(gen) == 42
-        assert calls.counts == {"send": 1}
+        assert calls.counts == {"send(None)": 1}
 
     def test_close_is_one_throw(self) -> None:
         calls = Calls()
         gen = self._generator(calls)
 
         gen.close()
-        assert calls.counts == {"throw": 1}
+        assert calls.counts == {"throw(GeneratorExit)": 1}
 
+        calls.reset()
         with pytest.raises(RuntimeError, match="ignored GeneratorExit"):
             self._generator(calls, stops_on_exit=False).close()
+        assert calls.counts == {"throw(GeneratorExit)": 1}
 
     def test_coroutine_close_is_one_throw(self) -> None:
         calls = Calls()
 
         class Coro(Coroutine[int, Any, None]):
+            stops_on_exit = True
+
             def __await__(self) -> Generator[Any, None, None]:
                 yield
 
@@ -475,22 +717,31 @@ class TestIteratorAndGeneratorMixins:
                 return 0
 
             def throw(self, typ: Any, val: Any = None, tb: Any = None) -> int:
-                calls.hit("throw")
-                raise typ if val is None else val
+                calls.hit(f"throw({typ.__name__})")
+                if self.stops_on_exit:
+                    raise typ if val is None else val
+                return 0
 
         Coro().close()  # pyright: ignore[reportAbstractUsage]
-        assert calls.counts == {"throw": 1}
+        assert calls.counts == {"throw(GeneratorExit)": 1}
+
+        stubborn = Coro()  # pyright: ignore[reportAbstractUsage]
+        stubborn.stops_on_exit = False
+        calls.reset()
+        with pytest.raises(RuntimeError, match="ignored GeneratorExit"):
+            stubborn.close()
+        assert calls.counts == {"throw(GeneratorExit)": 1}
 
     def test_anext_is_one_asend_and_aclose_one_athrow(self) -> None:
         calls = Calls()
 
         class AsyncGen(AsyncGenerator[int, Any]):
             async def asend(self, value: Any) -> int:
-                calls.hit("asend")
+                calls.hit(f"asend({value!r})")
                 return 7
 
             async def athrow(self, typ: Any, val: Any = None, tb: Any = None) -> int:
-                calls.hit("athrow")
+                calls.hit(f"athrow({typ.__name__})")
                 raise typ if val is None else val
 
         async def drive() -> int:
@@ -500,7 +751,42 @@ class TestIteratorAndGeneratorMixins:
             return value
 
         assert asyncio.run(drive()) == 7
-        assert calls.counts == {"asend": 1, "athrow": 1}
+        assert calls.counts == {"asend(None)": 1, "athrow(GeneratorExit)": 1}
+
+    def test_the_one_method_abcs_refuse_a_subclass_until_it_defines_the_method(self) -> None:
+        required: dict[Any, str] = {
+            Hashable: "__hash__",
+            Sized: "__len__",
+            Container: "__contains__",
+            Iterable: "__iter__",
+            Reversible: "__reversed__",
+            Iterator: "__next__",
+            Callable: "__call__",
+            Awaitable: "__await__",
+            abcs.AsyncIterable: "__aiter__",
+            AsyncIterator: "__anext__",
+        }
+        if sys.version_info >= (3, 12):
+            required[abcs.Buffer] = "__buffer__"
+
+        for owner, name in required.items():
+            assert name in vars(owner)
+            assert name in owner.__abstractmethods__
+            calls = Calls()
+
+            def defined(
+                self: object, *args: object, _name: str = name, _calls: Calls = calls
+            ) -> Any:
+                _calls.hit(_name)
+
+            others = dict.fromkeys(owner.__abstractmethods__ - {name}, defined)
+            missing = abc.ABCMeta("Missing", (owner,), others)
+            with pytest.raises(TypeError, match=name):
+                missing()
+
+            concrete = abc.ABCMeta("Concrete", (owner,), {**others, name: defined})
+            getattr(concrete(), name)()
+            assert calls.counts == {name: 1}
 
     def test_protocol_only_abcs_add_no_methods(self) -> None:
         protocols: list[Any] = [Hashable, Awaitable, Iterable, Reversible, Sized, Container]
@@ -614,8 +900,9 @@ class TestMutableSequenceMixins:
         assert seq._items == [1, 2, 3, 4, 5, 1, 2, 3, 4, 5]
         assert seq.calls["insert"] == 5
 
+        before = seq
         seq += [6]
-        assert seq._items[-1] == 6
+        assert seq is before and seq._items[-1] == 6
 
     def test_pop_is_one_read_and_one_delete(self) -> None:
         seq = RecordingSequence([1, 2, 3])
@@ -741,6 +1028,28 @@ class TestSetMixins:
 
         assert right.calls["contains"] == 1
 
+    def test_comparisons_need_a_set_on_the_other_side(self) -> None:
+        store = RecordingSet({1, 2})
+
+        with pytest.raises(TypeError):
+            _ = store <= [1, 2]  # pyright: ignore[reportOperatorIssue]
+        assert (store == [1, 2]) is False  # pyright: ignore[reportUnnecessaryComparison]
+        assert store.calls.counts == {}, "refused before any __len__ or __contains__"
+
+        assert store <= {1, 2, 3}, "a builtin set is a registered Set"
+
+    def test_reflected_operators_are_the_same_methods(self) -> None:
+        untyped: Any = Set
+        assert untyped.__rand__ is untyped.__and__
+        assert untyped.__ror__ is untyped.__or__
+        assert untyped.__rxor__ is untyped.__xor__
+        assert untyped.__rsub__ is not untyped.__sub__
+
+        evens = RecordingSet({0, 2, 4})
+        both = [0, 1, 2] & evens  # pyright: ignore[reportOperatorIssue]
+        assert type(both) is RecordingSet and set(both) == {0, 2}
+        assert evens.calls["contains"] == 3, "one evens.__contains__ per element of the list"
+
     def test_superset_tests_membership_in_self(self) -> None:
         small, large = RecordingSet({1, 2}), RecordingSet({1, 2, 3, 4})
 
@@ -757,7 +1066,17 @@ class TestSetMixins:
         assert evens.calls["contains"] == 4 and small.calls["contains"] == 0
         assert RecordingSet.constructions == 1
 
-        assert set(evens & [1, 2]) == {2}, "any iterable will do"  # pyright: ignore[reportOperatorIssue]
+        assert set(evens & [1, 2]) == {2}, "a list is an Iterable"  # pyright: ignore[reportOperatorIssue]
+
+        class IndexedOnly:
+            def __getitem__(self, index: int) -> int:
+                if index > 2:
+                    raise IndexError(index)
+                return index
+
+        assert list(IndexedOnly()) == [0, 1, 2]  # pyright: ignore[reportArgumentType]
+        with pytest.raises(TypeError):
+            _ = evens & IndexedOnly()  # pyright: ignore[reportOperatorIssue]
 
     def test_or_tests_nothing(self) -> None:
         left, right = RecordingSet({1, 2}), RecordingSet({2, 3})
@@ -902,9 +1221,10 @@ class TestMutableSetMixins:
     def test_inplace_or_adds_each_element(self) -> None:
         store = RecordingSet({1})
 
+        before = store
         store |= [2, 3]  # pyright: ignore[reportOperatorIssue]
 
-        assert store._items == {1, 2, 3}
+        assert store is before and store._items == {1, 2, 3}
         assert store.calls.counts == {"add": 2}
 
     def test_inplace_and_tests_self_against_the_other_and_discards(self) -> None:
@@ -1002,10 +1322,37 @@ class TestMappingMixins:
         assert store == {"a": 1, "b": 2, "c": 3}
         assert store.calls["getitem"] == 3
 
+        twin = RecordingMapping({"c": 3, "b": 2, "a": 1})
+        store.calls.reset()
+        assert store == twin
+        assert store.calls["getitem"] == 3 and twin.calls["getitem"] == 3
+
         big = RecordingMapping({str(index): index for index in range(100_000)})
         other = dict(big._data)
+        one_copy = peak_bytes(lambda: dict(big.items()))
         peak = peak_bytes(lambda: big == other)
-        assert peak > 1_000_000, f"Mapping == dict allocated only {peak} bytes"
+        assert peak > one_copy * 1.3, (
+            f"Mapping == dict peaked at {peak} bytes, one copy at {one_copy}; "
+            "two copies alive at once would be near 1.7x"
+        )
+
+    def test_view_repr_is_one_repr_of_the_mapping(self) -> None:
+        store = RecordingMapping({"a": 1})
+        assert repr(store.keys()) == f"KeysView({object.__repr__(store)})"
+        assert store.calls.counts == {}
+
+        reprs = Calls()
+
+        class Shown(RecordingMapping):
+            def __repr__(self) -> str:
+                reprs.hit("repr")
+                return "Shown(a=1)"
+
+        shown = Shown({"a": 1})
+        assert repr(shown.items()) == "ItemsView(Shown(a=1))"
+        assert repr(shown.values()) == "ValuesView(Shown(a=1))"
+        assert reprs.counts == {"repr": 2}
+        assert shown.calls.counts == {}
 
     def test_reversed_raises(self) -> None:
         with pytest.raises(TypeError):
@@ -1048,7 +1395,8 @@ class TestMappingViews:
         store.calls.reset()
         assert ("b", 2) in store.items()
         assert ("b", 3) not in store.items()
-        assert store.calls.counts == {"getitem": 2}
+        assert ("z", 3) not in store.items()
+        assert store.calls.counts == {"getitem": 3}
 
         store.calls.reset()
         assert 2 in store.values()
@@ -1057,6 +1405,39 @@ class TestMappingViews:
         store.calls.reset()
         assert 9 not in store.values()
         assert store.calls.counts == {"iter": 1, "getitem": 3}
+
+    def test_an_identical_value_skips_the_equality_test(self) -> None:
+        compared = Calls()
+
+        class Value:
+            def __eq__(self, other: object) -> bool:
+                compared.hit("eq")
+                return False
+
+            __hash__ = object.__hash__
+
+        value = Value()
+        store: Any = RecordingMapping()
+        store._data["a"] = value
+
+        assert ("a", value) in store.items()
+        assert value in store.values()
+        assert compared.counts == {}
+
+        assert ("a", Value()) not in store.items()
+        assert compared.counts == {"eq": 1}
+
+        compared.reset()
+        assert Value() not in store.values()
+        assert compared.counts == {"eq": 1}
+
+    def test_building_a_view_stores_the_mapping_and_calls_nothing(self) -> None:
+        store = RecordingMapping({"a": 1})
+
+        for view_class in (KeysView, ItemsView, ValuesView, abcs.MappingView):
+            view: Any = view_class(store)
+            assert view._mapping is store
+        assert store.calls.counts == {}
 
     def test_set_operators_build_plain_sets(self) -> None:
         store = RecordingMapping({"a": 1, "b": 2})
@@ -1124,16 +1505,20 @@ class TestMutableMappingMixins:
         assert store.calls.counts == {"setitem": 2}
         assert other.calls.counts == {"iter": 1, "getitem": 2}
 
+        reads = Calls()
+
         class HasKeys:
             def keys(self) -> list[str]:
                 return ["c", "d"]
 
             def __getitem__(self, key: str) -> int:
+                reads.hit(key)
                 return 0
 
         store.calls.reset()
         store.update(HasKeys())  # pyright: ignore[reportArgumentType, reportCallIssue]
         assert store.calls.counts == {"setitem": 2}
+        assert reads.counts == {"c": 1, "d": 1}
 
         store.calls.reset()
         store.update([("e", 5)], f=6)
