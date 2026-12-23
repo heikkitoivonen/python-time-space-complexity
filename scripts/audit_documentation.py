@@ -403,6 +403,7 @@ DUNDER_MODULES = {
     "mimetypes",
     "mmap",
     "modulefinder",
+    "netrc",
     "nntplib",
     "ntpath",
     "nturl2path",

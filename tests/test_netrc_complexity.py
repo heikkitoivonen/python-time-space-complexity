@@ -29,20 +29,39 @@ Measurement scope:
   back to `default` two and one, and a miss without `default` two and none. It
   returns the tuple stored in `hosts`, by identity. A host listed twice keeps
   the last entry.
-* `repr()` is timed on 1,000, 10,000 and 100,000 entries under the same 30x
-  bound per 10x step, and its text is asserted exactly for one entry, with an
-  empty account omitted and a comment dropped. A password with a space,
-  quoted in the file, is written unquoted and does not parse back.
+* `repr()` is timed on 1,000, 10,000 and 100,000 entries, and on one macro of
+  as many lines, under the same 30x bound per 10x step, and its text is
+  asserted exactly for one entry, with an empty account omitted and a comment
+  dropped. `__repr__` appends each piece to a local string, which CPython
+  can extend in place; a copy per append would be quadratic in r. `str()`,
+  `format()` and a log record's message give the same text, passwords
+  included.
+* The text of `repr()` is parsed back for entries set directly in `hosts`, each
+  ahead of a second entry. With login `u` and password `p` unless named, a
+  login or password of `two words`, an empty login, and an empty password
+  raise; the passwords `"p"`, `p\\x` and `p` with a trailing space, and an
+  empty login and password together, parse into different credentials; a `#`
+  first or last in a field, `p"x`, an empty account, an empty password in the
+  last entry and macro lines survive. An empty password ahead of `macdef m`
+  raises.
 * The `~/.netrc` check (POSIX): a 0o644 file is rejected by `netrc()` and
   accepted by path; a 0o600 file is accepted; a patched `os.getuid` that does
   not match the owner is rejected; the `anonymous` login is exempt.
   With no `~/.netrc`, `netrc()` raises `FileNotFoundError`.
 * Quoted and escaped tokens, an entry without a password, `''` for missing
   fields, a `macdef` without its terminating blank line raising, and the
-  comment rule: a multi-word comment on the line after an entry is skipped,
-  while after a blank line a one-word comment is skipped and a multi-word one
-  raises.
+  comment rule: a multi-word comment after an entry, on the same line or the
+  next, is skipped, while after an entry and a blank line, a closing quote or
+  a trailing space `#work` is skipped, `# the work account` raises, and
+  `# login v` changes the entry's login.
 * `NetrcParseError` carries `msg`, `filename` and `lineno` for a syntax error.
+  `lineno` is 2 for a bad token alone on line 1, and 2 for one on line 7
+  after five comment lines, or after a macro of four lines and the blank one
+  that ends it.
+  `str()` is asserted exactly with and without a location, and an instance
+  goes through pickle at every protocol, `copy.copy()` and `copy.deepcopy()`
+  with all three attributes. The second word of an unquoted password appears
+  in the message.
 * Every fenced Python block runs in its own subprocess with `HOME` pointed at
   a temporary directory, and a mutated assertion in one of them is asserted to
   fail.
@@ -58,13 +77,20 @@ Not settled here:
 * `macdef` bodies are read a line at a time with `readline()`; that loop's
   cost is read from Lib/netrc.py, and files of many or long macros are not
   timed.
+* `NetrcParseError.__str__` is one `%` format, so its bound in the message and
+  file name lengths is read from Lib/netrc.py rather than timed. The digits
+  of `lineno` are left out of the bound: the parser's count has at most as
+  many as the file's length does.
 """
 
 from __future__ import annotations
 
+import copy
+import logging
 import netrc
 import os
 import pathlib
+import pickle
 import re
 import subprocess
 import sys
@@ -263,8 +289,10 @@ class TestAuthenticatorsIsADictLookup:
 
 
 class TestReprRebuildsTheText:
-    """`repr(netrc)` | O(r) | O(r): text rebuilt from `hosts` and `macros`,
-    tokens unquoted."""
+    """`repr(rc)`, `netrc.__repr__()` | O(r) | O(r): text rebuilt from `hosts`
+    and `macros`, passwords included and fields unquoted."""
+
+    OTHER = ("v", "", "q")
 
     def test_the_text_for_one_entry(self, tmp_path: pathlib.Path) -> None:
         rc = parse(tmp_path, "# personal\nmachine example.com login alice password s3cret\n")
@@ -276,6 +304,87 @@ class TestReprRebuildsTheText:
 
         assert repr(rc) == "machine h\n\tlogin u\n\taccount a\n\tpassword p\nmacdef m\nline\n\n"
 
+    def test_printing_and_formatting_show_the_password(self, tmp_path: pathlib.Path) -> None:
+        rc = parse(tmp_path, "machine h login u password s3cret\n")
+
+        assert "s3cret" in repr(rc)
+        record = logging.LogRecord("name", logging.INFO, "path", 1, "%s", (rc,), None)
+        assert str(rc) == format(rc) == record.getMessage() == repr(rc)
+        assert list(rc.hosts) == ["h"]
+
+    def rebuilt(
+        self, directory: pathlib.Path, entry: tuple[str, str, str], *, last: bool = False
+    ) -> dict[str, Any]:
+        """The hosts parsed from the repr of `entry`, with another entry after it."""
+        rc = parse(directory, "")
+        rc.hosts = {"h": entry} if last else {"h": entry, "z": self.OTHER}
+        return parse(directory, repr(rc)).hosts
+
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            ("u", "a", "p"),
+            ("u", "", "p"),
+            ("#u", "#a", "#p"),
+            ("u#", "a#", "p#x"),
+            ("u", "", 'p"x'),
+        ],
+    )
+    def test_these_fields_parse_back(
+        self, entry: tuple[str, str, str], tmp_path: pathlib.Path
+    ) -> None:
+        assert self.rebuilt(tmp_path, entry) == {"h": entry, "z": self.OTHER}
+
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            ("u", "", "two words"),
+            ("u", "", "two\twords"),
+            ("u", "", "two\nwords"),
+            ("two words", "", "p"),
+            ("", "", "p"),
+            ("", "a", "p"),
+            ("u", "", ""),
+        ],
+    )
+    def test_these_fields_raise(self, entry: tuple[str, str, str], tmp_path: pathlib.Path) -> None:
+        with pytest.raises(netrc.NetrcParseError, match="bad follower token"):
+            self.rebuilt(tmp_path, entry)
+
+    @pytest.mark.parametrize(
+        ("entry", "parsed"),
+        [
+            (("u", "", '"p"'), ("u", "", "p")),
+            (("u", "", "p\\x"), ("u", "", "px")),
+            (("u", "", "p "), ("u", "", "p")),
+            (("", "", ""), ("password", "", "")),
+        ],
+    )
+    def test_these_fields_change_without_an_error(
+        self,
+        entry: tuple[str, str, str],
+        parsed: tuple[str, str, str],
+        tmp_path: pathlib.Path,
+    ) -> None:
+        assert self.rebuilt(tmp_path, entry) == {"h": parsed, "z": self.OTHER}
+
+    def test_an_empty_password_survives_only_at_the_end(self, tmp_path: pathlib.Path) -> None:
+        entry = ("u", "", "")
+        assert self.rebuilt(tmp_path, entry, last=True) == {"h": entry}
+
+        rc = parse(tmp_path, "macdef m\nline\n\nmachine h login u\n")
+        assert rc.hosts == {"h": entry}
+        with pytest.raises(netrc.NetrcParseError, match="bad follower token 'm'"):
+            parse(tmp_path, repr(rc))
+
+    def test_macro_lines_parse_back(self, tmp_path: pathlib.Path) -> None:
+        rc = parse(tmp_path, 'machine h login u password p\nmacdef m\na "b\n# c\\\n\n')
+        assert rc.macros == {"m": ['a "b\n', "# c\\\n"]}
+
+        again = parse(tmp_path, repr(rc))
+
+        assert (again.hosts, again.macros) == (rc.hosts, rc.macros)
+
     def test_a_token_with_whitespace_does_not_round_trip(self, tmp_path: pathlib.Path) -> None:
         rc = parse(tmp_path, 'machine h login u password "two words"\n')
         assert rc.hosts["h"][2] == "two words"
@@ -284,11 +393,17 @@ class TestReprRebuildsTheText:
             parse(tmp_path, repr(rc))
 
     @pytest.mark.timing
-    def test_ten_times_the_entries_cost_about_ten_times(self, tmp_path: pathlib.Path) -> None:
+    @pytest.mark.parametrize("shape", ["entries", "macro lines"])
+    def test_ten_times_the_text_costs_about_ten_times(
+        self, shape: str, tmp_path: pathlib.Path
+    ) -> None:
         objects = []
         for count in (1_000, 10_000, 100_000):
             rc = parse(tmp_path, "")
-            rc.hosts = {f"host{index}": ("user", "", "password") for index in range(count)}
+            if shape == "entries":
+                rc.hosts = {f"host{index}": ("user", "", "password") for index in range(count)}
+            else:
+                rc.macros = {"m": ["cd /pub/some/directory/of/files/to/fetch\n"] * count}
             objects.append(rc)
         lengths = [len(repr(rc)) for rc in objects]
         durations = [best_ns(lambda r=rc: repr(r)) for rc in objects]  # type: ignore[misc]
@@ -296,7 +411,7 @@ class TestReprRebuildsTheText:
 
         assert lengths[2] > lengths[1] * 9 > lengths[0] * 81
         assert all(2 < ratio < 30 for ratio in ratios), (
-            f"10x the entries cost x{ratios[0]:.1f} and x{ratios[1]:.1f} ({durations} ns)"
+            f"{shape}: 10x the text cost x{ratios[0]:.1f} and x{ratios[1]:.1f} ({durations} ns)"
         )
 
 
@@ -318,8 +433,9 @@ class TestTheHomeNetrcCheck:
         path = write(home, self.ENTRY, ".netrc")
         path.chmod(0o644)
 
-        with pytest.raises(netrc.NetrcParseError, match="too permissive"):
+        with pytest.raises(netrc.NetrcParseError, match="too permissive") as caught:
             netrc.netrc()
+        assert str(caught.value).endswith("(None, line None)")
         assert netrc.netrc(str(path)).authenticators("example.com") is not None
 
     def test_a_missing_file_raises_file_not_found(self, home: pathlib.Path) -> None:
@@ -375,14 +491,29 @@ class TestVersionedSyntax:
 
         assert sorted(rc.hosts) == ["a", "b"]
 
-    def test_after_a_blank_line_only_the_first_word_is_skipped(
-        self, tmp_path: pathlib.Path
+    def test_a_comment_on_the_entry_line_is_skipped(self, tmp_path: pathlib.Path) -> None:
+        for password in ("p", '"p"'):
+            rc = parse(tmp_path, f"machine a login u password {password} # work account\n")
+
+            assert rc.hosts == {"a": ("u", "", "p")}
+
+    @pytest.mark.parametrize("ending", ["p\n\n", '"p"\n', "p \n"])
+    def test_after_these_line_endings_only_the_first_word_is_skipped(
+        self, ending: str, tmp_path: pathlib.Path
     ) -> None:
-        entry = "machine a login u password p\n\n"
+        entry = f"machine a login u password {ending}"
 
         assert parse(tmp_path, entry + "#work\n").hosts == {"a": ("u", "", "p")}
         with pytest.raises(netrc.NetrcParseError, match="bad follower token 'the'"):
             parse(tmp_path, entry + "# the work account\n")
+        assert parse(tmp_path, entry + "# login v\n").hosts == {"a": ("v", "", "p")}
+
+    def test_an_escaped_trailing_space_belongs_to_the_password(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        rc = parse(tmp_path, "machine a login u password p\\ \n# login v\n")
+
+        assert rc.hosts == {"a": ("u", "", "p ")}
 
 
 class TestNetrcParseError:
@@ -398,7 +529,47 @@ class TestNetrcParseError:
         assert caught.value.filename == str(path)
         assert caught.value.lineno == 2
         assert "bad follower token 'host'" in caught.value.msg
-        assert str(path) in str(caught.value)
+        assert str(caught.value) == f"bad follower token 'host' ({path}, line 2)"
+
+    @pytest.mark.parametrize(
+        ("text", "line", "reported"),
+        [
+            ("bad token\n", 1, 1),
+            ("bad\n", 1, 2),
+            ("machine h login u\n" + "# two words\n" * 5 + "bad token\n", 7, 2),
+            ("macdef m\n" + "line\n" * 4 + "\n" + "bad token\n", 7, 2),
+        ],
+    )
+    def test_the_line_number_is_approximate(
+        self, text: str, line: int, reported: int, tmp_path: pathlib.Path
+    ) -> None:
+        assert text.splitlines()[line - 1].startswith("bad")
+
+        with pytest.raises(netrc.NetrcParseError, match="token 'bad'") as caught:
+            parse(tmp_path, text)
+
+        assert caught.value.lineno == reported
+
+    def test_the_text_without_a_location(self) -> None:
+        assert str(netrc.NetrcParseError("m")) == "m (None, line None)"
+
+    def test_the_message_can_quote_part_of_a_password(self, tmp_path: pathlib.Path) -> None:
+        with pytest.raises(netrc.NetrcParseError) as caught:
+            parse(tmp_path, "machine h login u password correct horse\n")
+
+        assert caught.value.msg == "bad follower token 'horse'"
+
+    def test_pickling_and_copying_keep_the_location(self) -> None:
+        error = netrc.NetrcParseError("m", "file", 3)
+        copies = [
+            pickle.loads(pickle.dumps(error, protocol))
+            for protocol in range(pickle.HIGHEST_PROTOCOL + 1)
+        ]
+        copies += [copy.copy(error), copy.deepcopy(error)]
+
+        for other in copies:
+            assert (other.msg, other.filename, other.lineno) == ("m", "file", 3)
+            assert str(other) == str(error) == "m (file, line 3)"
 
 
 def _blocks() -> list[tuple[int, str]]:
