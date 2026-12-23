@@ -430,6 +430,7 @@ DUNDER_MODULES = {
     "ntpath",
     "nturl2path",
     "numbers",
+    "optparse",
     "builtins",
 }
 # A class's own row prices its construction, and __annotate__ is annotation metadata.
