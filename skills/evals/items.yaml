@@ -189,7 +189,7 @@
   case: worst
   time: {key: "O(n)"}
   space: {key: "O(1)"}
-  source: {page: docs/stdlib/deque.md, row: "| `d[i]` / `d[i] = x` | O(min(i, n - i)) | O(1) |"}
+  source: {page: docs/stdlib/deque.md, row: "| `d[i]`, `deque.__getitem__(i)`, `d[i] = x`, `deque.__setitem__(i, x)` | O(min(i, n - i)) | O(1) |"}
 
 - id: str-hash-first-call
   stratum: tail

@@ -18,24 +18,28 @@ other operand. Bounds count each item comparison as O(1).
 | `deque(iterable, maxlen)` | O(k) | O(k) | k = items in the iterable; a bounded deque never holds more than `maxlen` of them, yet still consumes every one |
 | `d.append(x)` / `d.appendleft(x)` | O(1) | O(1) | On a full bounded deque the item at the opposite end is discarded |
 | `d.pop()` / `d.popleft()` | O(1) | O(1) | `IndexError` when empty |
-| `d[i]` / `d[i] = x` | O(min(i, n - i)) | O(1) | O(1) at the ends; the middle walks blocks from the nearer end, so it is O(n). No slicing |
-| `del d[i]` / `d.insert(i, x)` | O(min(i, n - i)) | O(1) | Rotates the position to an end and back. `insert()` on a full bounded deque raises `IndexError` rather than discarding |
+| `d[i]`, `deque.__getitem__(i)`, `d[i] = x`, `deque.__setitem__(i, x)` | O(min(i, n - i)) | O(1) | O(1) at the ends; the middle walks blocks from the nearer end, so it is O(n). No slicing |
+| `del d[i]`, `deque.__delitem__(i)`, `d.insert(i, x)` | O(min(i, n - i)) | O(1) | Rotates the position to an end and back. `insert()` on a full bounded deque raises `IndexError` rather than discarding |
 | `d.remove(x)` | O(n) | O(1) | Scans from the left, then deletes as `del d[i]` does |
 | `d.extend(iterable)` / `d.extendleft(iterable)` | O(k) | O(k) | k = items in the iterable; `extendleft()` reverses their order. A bounded deque keeps the last `maxlen` and still consumes every item |
-| `d += iterable` | O(k) | O(k) | The same as `extend()` |
+| `d += iterable`, `deque.__iadd__(iterable)` | O(k) | O(k) | The same as `extend()` |
 | `d.rotate(steps)` | O(k) | O(1) | k = min(steps mod n, n - steps mod n): rotating by 1, -1 or nearly the whole length is O(1) |
 | `d.reverse()` | O(n) | O(1) | In place |
 | `d.clear()` | O(n) | O(1) | Releases every item |
-| `d.copy()` / `copy.copy(d)` | O(n) | O(n) | Shallow; keeps `maxlen` |
-| `pickle.dumps(d)` / `copy.deepcopy(d)` | O(n) + item cost | O(n) + item cost | Each item is pickled or deep-copied in turn; keeps `maxlen` |
+| `d.copy()`, `copy.copy(d)`, `deque.__copy__()` | O(n) | O(n) | Shallow; keeps `maxlen`. A subclass is rebuilt by calling `type(d)(d)`, or `type(d)(d, maxlen)` when bounded, as `+` and `*` also do |
+| `pickle.dumps(d)`, `copy.deepcopy(d)` | O(n) + item cost | O(n) + item cost | Each item is pickled or deep-copied in turn; keeps `maxlen` |
+| `deque.__reduce__()` | O(1) | O(1) | The reduction tuple carries an iterator over the items, not a copy of them; `pickle` and `copy.deepcopy()` consume it |
 | `d.count(x)` | O(n) | O(1) | Compares every item |
-| `x in d` | O(n) | O(1) | Stops at the first match |
+| `x in d`, `deque.__contains__(x)` | O(n) | O(1) | Stops at the first match |
 | `d.index(x, start, stop)` | O(stop) | O(1) | Skips to `start`, then compares until the first match or `stop` |
-| `len(d)` / `d.maxlen` | O(1) | O(1) | `maxlen` is read-only; `None` when unbounded |
-| `iter(d)` / `reversed(d)` | O(1) to create, O(n) to exhaust | O(1) | Adding, removing or rotating items during iteration raises `RuntimeError`; `d[i] = x` and `reverse()` do not |
-| `d == e` / `d < e` | O(min(n, m)) | O(1) | Only against another deque, so `deque([1]) == [1]` is `False`; `==` on unequal lengths returns at once. Deques are unhashable |
-| `d + e` | O(n + m) | O(n + m) | A new deque with `d`'s `maxlen`; `e` must be a deque |
-| `d * k` / `d *= k` | O(n * k) | O(n * k) | k = repeat count. A bound caps both at O(n + maxlen). For k <= 0 both cost O(n): `d *= k` empties `d`, `d * k` copies it first |
+| `len(d)`, `deque.__len__()`, `d.maxlen`, `deque.__getattribute__(name)` | O(1) | O(1) | `maxlen` is read-only; `None` when unbounded. `__getattribute__()` is the generic attribute lookup |
+| `iter(d)`, `deque.__iter__()`, `reversed(d)`, `deque.__reversed__()` | O(1) to create, O(n) to exhaust | O(1) | Adding, removing or rotating items during iteration raises `RuntimeError`; `d[i] = x` and `reverse()` do not |
+| `d == e`, `deque.__eq__(e)`, `d != e`, `deque.__ne__(e)`, `d < e`, `deque.__lt__(e)`, `d <= e`, `deque.__le__(e)`, `d > e`, `deque.__gt__(e)`, `d >= e`, `deque.__ge__(e)` | O(min(n, m)) | O(1) | Only against another deque, so `deque([1]) == [1]` is `False`; `==` and `!=` on unequal lengths return at once. Deques are unhashable |
+| `d + e`, `deque.__add__(e)` | O(n + m) | O(n + m) | A new deque with `d`'s `maxlen`; `e` must be a deque |
+| `d * k`, `deque.__mul__(k)`, `k * d`, `deque.__rmul__(k)`, `d *= k`, `deque.__imul__(k)` | O(n * k) | O(n * k) | k = repeat count. A bound caps the cost at O(n + maxlen). For k <= 0 each costs O(n): `d *= k` empties `d`, `d * k` and `k * d` copy it first |
+| `repr(d)`, `str(d)`, `deque.__repr__()` | O(n) + item cost | O(n) + item cost | Each item's `repr()` in turn; shows `maxlen=` when bounded, and a deque that contains itself as `[...]` |
+| `sys.getsizeof(d)`, `deque.__sizeof__()` | O(1) | O(1) | Counts the deque and the blocks holding its item references, not the items |
+| `deque[int]`, `deque.__class_getitem__(item)` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
 
 ## Basic Usage
 
