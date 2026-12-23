@@ -266,6 +266,7 @@ DUNDER_MODULES = {
     "compression",
     "compression.zstd",
     "concurrent.futures",
+    "configparser",
     "csv",
     "builtins",
 }

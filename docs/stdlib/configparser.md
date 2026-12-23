@@ -46,25 +46,28 @@ that binds one getter per registered converter; the three built-in converters ma
 | `ConfigParser.clear()` | O(s) | O(s) | Removes the sections of one `sections()` list; before 3.14.11 and 3.15.3, one `popitem()` per section, O(s²). DEFAULT's options stay |
 | `ConfigParser.readfp(fp, filename=None)` | O(c + t) | O(c) | Python 3.11 only; use `read_file()` |
 | `configparser.SafeConfigParser(...)` | O(d) | O(d) | Python 3.11 only; a deprecated alias of `ConfigParser` |
+| `configparser.ConfigParser[str]`, `RawConfigParser.__class_getitem__(item)` | O(1) | O(1) | Inherited from `Iterable`; a `types.GenericAlias` |
+| `RawConfigParser.__subclasshook__(C)` | O(1) | O(1) | Inherited from `Collection`; returns `NotImplemented`, so `issubclass()` accepts only real and registered subclasses |
 
 ### Mapping Access and SectionProxy
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `parser[section]` | O(1) | O(1) | The same `SectionProxy` every time; `KeyError` if the section is missing |
-| `parser[section] = mapping` | O(o + c) | O(c) | Empties an existing section, then `read_dict()` |
-| `del parser[section]` | O(1) | O(1) | `ValueError` for DEFAULT |
-| `section in parser`, `len(parser)` | O(1) | O(1) | Both count DEFAULT |
-| Iterating a parser | O(s) | O(1) | DEFAULT first, then the sections, lazily |
+| `parser[section]`, `RawConfigParser.__getitem__(section)` | O(1) | O(1) | The same `SectionProxy` every time, DEFAULT's included; `KeyError` if the section is missing |
+| `parser[section] = mapping`, `RawConfigParser.__setitem__(section, mapping)` | O(o + c) | O(c) | Empties an existing section, DEFAULT included, then `read_dict()`. A `SectionProxy` source is read through `get()`, adding one expansion per option: copied into another named section, its values arrive expanded and DEFAULT's names come with them. Assigning a section its own proxy changes nothing |
+| `del parser[section]`, `RawConfigParser.__delitem__(section)` | O(1) | O(1) | `ValueError` for DEFAULT, `KeyError` if the section is missing |
+| `section in parser`, `RawConfigParser.__contains__(section)`, `len(parser)`, `RawConfigParser.__len__()` | O(1) | O(1) | Both count DEFAULT |
+| Iterating a parser, `RawConfigParser.__iter__()` | O(s) | O(1) | DEFAULT first, then the sections, lazily |
+| `parser == other`, `RawConfigParser.__eq__(other)` | O(t + s·d) + one expansion and one value comparison per option | O(s + o + d) + the expansions of one section | Inherited from `Mapping`, priced against another parser: both are flattened into dictionaries of proxies, then each pair of proxies in turn, every value expanded and DEFAULT's names in every section. Stops at the first section that differs; a value that cannot be expanded raises |
 | `configparser.SectionProxy` | O(1) | O(1) | Built by the parser once per section and reused; not constructed directly |
 | `SectionProxy.name`, `SectionProxy.parser` | O(1) | O(1) | Read-only |
 | `SectionProxy.get(option, fallback=None, *, raw=False, vars=None, **kwargs)` | As `ConfigParser.get()` | As `ConfigParser.get()` | Returns `None` for a missing option unless given another `fallback` |
 | `SectionProxy.getint(option, ...)`, `SectionProxy.getfloat(...)`, `SectionProxy.getboolean(...)` | As the parser's | As the parser's | One per converter, including those added later |
-| `proxy[option]` | As `ConfigParser.get()` | As `ConfigParser.get()` | `KeyError` if missing from the section and DEFAULT |
-| `proxy[option] = value` | O(v) | O(v) | `ConfigParser.set()`; a non-string value is a `TypeError` on either parser, except `None` under `allow_no_value=True` |
-| `del proxy[option]` | O(1) | O(1) | `KeyError` for a name only DEFAULT supplies |
-| `option in proxy` | O(1) | O(1) | `has_option()` |
-| `len(proxy)`, iterating a `SectionProxy` | O(o + d) | O(o + d) | Builds `options()` first; the DEFAULT proxy iterates its dictionary directly |
+| `proxy[option]`, `SectionProxy.__getitem__(option)` | As `ConfigParser.get()` | As `ConfigParser.get()` | `KeyError` if missing from the section and DEFAULT |
+| `proxy[option] = value`, `SectionProxy.__setitem__(option, value)` | O(v) | O(v) | `ConfigParser.set()`; a non-string value is a `TypeError` on either parser, except `None` under `allow_no_value=True` |
+| `del proxy[option]`, `SectionProxy.__delitem__(option)` | O(1) | O(1) | `KeyError` for a name only DEFAULT supplies |
+| `option in proxy`, `SectionProxy.__contains__(option)` | O(1) | O(1) | `has_option()` |
+| `len(proxy)`, `SectionProxy.__len__()`, iterating a `SectionProxy`, `SectionProxy.__iter__()` | O(o + d) | O(o + d) | Builds `options()` first; the DEFAULT proxy iterates its dictionary directly |
 | `proxy.clear()` | O(o + d) | O(o + d) | One `options()` list, then each option is removed without its value being read. Before 3.14.11 and 3.15.3, O((o + 1)·(o + d)) + one expansion per option: one `options()` list per option removed, each value fetched, so expanded, first, and an expansion error stops it. Names only DEFAULT supplies stay |
 
 ### Interpolation
@@ -97,6 +100,7 @@ that binds one getter per registered converter; the three built-in converters ma
 | `configparser.MAX_INTERPOLATION_DEPTH` | O(1) | O(1) | 10; a reference chain nested deeper raises `InterpolationDepthError` |
 | `configparser.UNNAMED_SECTION` | O(1) | O(1) | Python 3.13+; holds the options before the first header when `allow_unnamed_section=True` |
 | `configparser.Error` | O(1) | O(1) | Base class of every exception below |
+| `repr(error)`, `Error.__repr__()`, `str(error)`, `Error.__str__()` | O(1) | O(1) | Both return the exception's `message` itself, on every class below, so neither shows the class name |
 | `configparser.NoSectionError`, `configparser.NoOptionError` | O(1) | O(1) | Raised by a lookup given no `fallback` |
 | `configparser.DuplicateSectionError`, `configparser.DuplicateOptionError` | O(1) | O(1) | A strict parser, the default, raises them when one source repeats a section or option |
 | `configparser.ParsingError` | O(1) | O(1) | Raised once the whole input is parsed, listing every bad line in `errors`; the good lines are kept |
@@ -379,6 +383,7 @@ assert config['build'].getlist('Targets') == ['x86_64', 'arm64']  # proxies get 
 - `len()` or iteration on a `SectionProxy` inside a loop - each builds the option list again
 - Thousands of references in one interpolated value - expansion copies the value per reference
 - Nested `${section:option}` chains into large sections under `ExtendedInterpolation`
+- Comparing parsers with `==` to detect a change - an unchanged pair expands every value of both
 
 ## Version Notes
 

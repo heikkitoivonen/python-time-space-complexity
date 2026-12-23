@@ -63,6 +63,29 @@ Measurement scope:
   character file; the output, dropped comments and unexpanded references are
   asserted on the text. On 3.14, keys `a=b` and `[x]` are refused and `[x` is
   written.
+* The parser-level `__getitem__`, `__contains__` and `__len__`, and a
+  `__delitem__` followed by `add_section()`, stay under 2 KB of traced peak
+  with 20,000 sections. `parser[section] = parser[section]` makes no
+  `before_get` call and keeps every option; assigning another section's
+  proxy stores its expanded values and DEFAULT's names in the new section,
+  observed through `raw=True` and by removing the DEFAULT option afterwards.
+* `parser == other` is `Mapping.__eq__`, as is a proxy's. Between two equal
+  parsers of 20 sections of 5 options with 3 DEFAULT options, a counting
+  `before_get` sees 20·(5 + 3) + 3 calls on each side; changing an option in
+  the first section cuts that to 3 + (5 + 3). Two parsers holding the same
+  unexpandable value raise `InterpolationSyntaxError`. The traced peak over
+  200 sections grows less than 10x from 2 to 200 options per section, where
+  holding every flattened section at once would grow it about 40x, from
+  1,003 to 40,603 visible options. Equality compares expanded values: a
+  section with `y = %(x)s` equals one with `y = 1` when `x = 1`.
+  Assigning a proxy to DEFAULT is not claimed to bring DEFAULT's names,
+  which `__setitem__` clears before reading the source.
+* `ConfigParser[str]` is a `types.GenericAlias` built by `Iterable`'s
+  method; `RawConfigParser.__subclasshook__` returns `NotImplemented` for a
+  class with every `Collection` method, which becomes a subclass of a
+  `RawConfigParser` subclass only once registered. Every `Error` subclass
+  uses `Error.__repr__` for both `repr()` and `str()`, and four raised
+  errors return their `message` object itself.
 * `parser.converters[name] = func` is observed to add the getter to every
   existing proxy. Identity is asserted for `parser[section]`, `defaults()` and
   `converters`. The version-specific names are asserted present or absent on
@@ -95,6 +118,29 @@ Not settled here:
 * `ParsingError.append()` and `ParsingError.combine()` are undocumented
   helpers the page does not price; the time to build a `ParsingError` message
   over many bad lines differs between patch releases and is not varied.
+* The expansion and value-comparison terms of `parser == other`, and the
+  expansion a `SectionProxy` source adds to `parser[section] = proxy`, are
+  the `get()` expansion bounds measured above and the values' equality.
+  The expansions are counted through `before_get` (11 for a proxy of 10
+  options and one DEFAULT option copied into a new section); their cost and
+  the value comparisons are not timed here.
+* Iterating a parser and `parser == other` are priced by the sections held.
+  A section table left sparse by removals is iterated as any `dict` is, which
+  the dict page prices; only `popitem()`, which restarts that scan on every
+  call, carries it in its row.
+* Copying a proxy stores each expanded value through `set()`, so under
+  `BasicInterpolation` a source value `100%%` expands to `100%` and is
+  refused at the destination, after the destination was emptied. The page
+  does not carry this; it is a validation outcome, not a cost.
+* `parser == other` is priced against another parser only. Comparing a
+  parser with itself is settled by the dictionary comparison's identity
+  check and expands nothing; parsers whose section counts differ are
+  unequal before any proxy is compared. Neither shortcut is priced.
+* `SectionProxy` and `ConverterMapping` are not in the official API
+  inventory, so the audit does not gate their dunders; the proxy's item
+  protocol is priced through its existing rows, its inherited `__eq__` only
+  inside `parser == other`, and its `__repr__` and the `ConverterMapping`
+  protocol not at all.
 * `dict_type`, `delimiters`, `comment_prefixes` and
   `inline_comment_prefixes` are left at their defaults in the timing tests.
 """
@@ -110,6 +156,8 @@ import sys
 import textwrap
 import time
 import tracemalloc
+import types
+from collections import abc
 from collections.abc import Callable
 from typing import Any
 
@@ -677,6 +725,232 @@ class TestMappingAccess:
             strict.add_section("s")
             with pytest.raises(TypeError):
                 strict["s"]["flag"] = None  # type: ignore[assignment]
+
+
+class TestParserMappingDunders:
+    """`RawConfigParser.__getitem__`, `__setitem__`, `__delitem__`,
+    `__contains__` and `__len__` | O(1), assignment O(o + c): the parser-level
+    protocol is hash lookups on the section table, and assignment goes through
+    `read_dict()`, which reads a `SectionProxy` through `get()`."""
+
+    def test_lookups_allocate_nothing_among_many_sections(self) -> None:
+        parser = parser_with_sections(20_000)
+
+        def delete_and_restore() -> None:
+            del parser["s10000"]
+            parser.add_section("s10000")
+
+        peaks = [
+            peak_bytes(lambda: parser["s19999"]),
+            peak_bytes(lambda: parser["DEFAULT"]),
+            peak_bytes(lambda: "s19999" in parser),
+            peak_bytes(lambda: "DEFAULT" in parser),
+            peak_bytes(lambda: len(parser)),
+            peak_bytes(delete_and_restore),
+        ]
+
+        assert max(peaks) < 2_000, f"O(1) protocol calls over 20,000 sections peaked at {peaks}"
+        assert len(parser) == 20_001
+
+    def test_default_has_a_stored_proxy_and_cannot_be_deleted(self) -> None:
+        parser = configparser.ConfigParser(defaults={"d": "1"})
+
+        assert parser["DEFAULT"] is parser["DEFAULT"]
+        assert dict(parser["DEFAULT"]) == {"d": "1"}
+        with pytest.raises(ValueError, match="default section"):
+            del parser["DEFAULT"]
+        with pytest.raises(KeyError):
+            del parser["missing"]
+
+    def test_assigning_default_replaces_it(self) -> None:
+        parser = configparser.ConfigParser(defaults={"old": "1"})
+
+        parser["DEFAULT"] = {"new": "2"}
+
+        assert parser.defaults() == {"new": "2"}
+        assert parser.sections() == []
+
+    def test_assigning_a_section_its_own_proxy_reads_nothing(self) -> None:
+        hook = CountingReads()
+        parser = configparser.ConfigParser(defaults={"d": "1"}, interpolation=hook)
+        parser.read_dict({"s": {f"k{i}": "v" for i in range(10)}})
+        hook.gets = 0
+
+        parser["s"] = parser["s"]
+
+        assert hook.gets == 0
+        assert parser.options("s") == [*(f"k{i}" for i in range(10)), "d"]
+        assert parser.get("s", "k0") == "v"
+
+    def test_assigning_another_proxy_reads_each_option_once(self) -> None:
+        hook = CountingReads()
+        parser = configparser.ConfigParser(defaults={"d": "1"}, interpolation=hook)
+        parser.read_dict({"s": {f"k{i}": "v" for i in range(10)}})
+        hook.gets = 0
+
+        parser["copy"] = parser["s"]
+
+        # Ten own options and DEFAULT's one, each read through get() once.
+        assert hook.gets == 11
+
+    def test_assigning_another_proxy_copies_expanded_values_and_default(self) -> None:
+        parser = configparser.ConfigParser(defaults={"d": "from default"})
+        parser.read_string("[a]\nx = 1\ny = %(x)s\n")
+
+        parser["b"] = parser["a"]
+        parser.remove_option("DEFAULT", "d")
+
+        assert parser.get("b", "y", raw=True) == "1"
+        assert parser.get("a", "y", raw=True) == "%(x)s"
+        assert parser.get("b", "d") == "from default"
+        assert not parser.has_option("a", "d")
+
+
+class TestComparingParsers:
+    """`parser == other`, `RawConfigParser.__eq__` | O(t + s·d) + one
+    expansion and one value comparison per option | O(s + o + d) + the
+    expansions of one section:
+    `Mapping.__eq__` flattens both parsers into dicts of proxies, and the
+    proxies, which inherit it too, are each flattened through `get()`."""
+
+    @staticmethod
+    def build(sections: int, options: int, hook: configparser.Interpolation) -> Any:
+        parser = configparser.ConfigParser(
+            defaults={f"d{i}": "v" for i in range(3)}, interpolation=hook
+        )
+        parser.read_dict({f"s{i}": {f"k{j}": "v" for j in range(options)} for i in range(sections)})
+        return parser
+
+    def test_it_is_the_mapping_method(self) -> None:
+        assert configparser.RawConfigParser.__eq__ is abc.Mapping.__eq__
+        assert configparser.SectionProxy.__eq__ is abc.Mapping.__eq__
+
+    def test_equal_parsers_expand_every_option_of_every_section(self) -> None:
+        left_hook, right_hook = CountingReads(), CountingReads()
+        left = self.build(20, 5, left_hook)
+        right = self.build(20, 5, right_hook)
+
+        assert left == right
+
+        # 20 sections of 5 own and 3 DEFAULT options, then DEFAULT's own 3.
+        assert left_hook.gets == right_hook.gets == 20 * (5 + 3) + 3
+
+    def test_comparison_stops_at_the_first_differing_section(self) -> None:
+        left_hook, right_hook = CountingReads(), CountingReads()
+        left = self.build(20, 5, left_hook)
+        right = self.build(20, 5, right_hook)
+        right.set("s0", "k0", "changed")
+
+        assert left != right
+
+        # DEFAULT, then s0 only.
+        assert left_hook.gets == right_hook.gets == 3 + (5 + 3)
+
+    def test_values_are_compared_after_expansion(self) -> None:
+        left, right = configparser.ConfigParser(), configparser.ConfigParser()
+        left.read_string("[s]\nx = 1\ny = %(x)s\n")
+        right.read_string("[s]\nx = 1\ny = 1\n")
+
+        assert left.get("s", "y", raw=True) != right.get("s", "y", raw=True)
+        assert left == right
+
+    def test_a_value_that_cannot_be_expanded_raises(self) -> None:
+        left, right = configparser.ConfigParser(), configparser.ConfigParser()
+        for parser in (left, right):
+            parser.read_string("[s]\nbroken = 100%\n")
+
+        with pytest.raises(configparser.InterpolationSyntaxError):
+            _ = left == right
+
+    def test_the_peak_holds_one_section_not_the_parser(self) -> None:
+        def pair(options: int) -> tuple[Any, Any]:
+            return (
+                self.build(200, options, configparser.Interpolation()),
+                self.build(200, options, configparser.Interpolation()),
+            )
+
+        narrow, wide = pair(2), pair(200)
+        narrow_peak = peak_bytes(lambda: narrow[0] == narrow[1])
+        wide_peak = peak_bytes(lambda: wide[0] == wide[1])
+
+        # Visible options per section, DEFAULT's 3 included, go from 5 to 203, and
+        # from 1,003 to 40,603 in all: a peak holding every section would grow ~40x.
+        assert wide_peak < 10 * narrow_peak, f"{narrow_peak} -> {wide_peak} bytes"
+
+
+class TestInheritedClassHooks:
+    """`ConfigParser[str]`, `RawConfigParser.__class_getitem__` and
+    `RawConfigParser.__subclasshook__` | O(1): `Iterable`'s alias builder and
+    `Collection`'s hook, which answers `NotImplemented` for a subclass."""
+
+    def test_subscription_is_a_generic_alias(self) -> None:
+        alias = configparser.ConfigParser[str]  # type: ignore[misc]
+
+        assert isinstance(alias, types.GenericAlias)
+        assert alias.__origin__ is configparser.ConfigParser
+        assert alias.__args__ == (str,)
+        method = configparser.RawConfigParser.__class_getitem__  # type: ignore[attr-defined]
+        assert method.__func__ is abc.Iterable.__class_getitem__.__func__  # type: ignore[attr-defined]
+
+    def test_the_hook_defers_to_real_and_registered_subclasses(self) -> None:
+        class Duck:
+            def __len__(self) -> int:
+                return 0
+
+            def __iter__(self) -> Any:
+                return iter(())
+
+            def __contains__(self, item: object) -> bool:
+                return False
+
+        class Registry(configparser.RawConfigParser):
+            pass
+
+        assert configparser.RawConfigParser.__subclasshook__(Duck) is NotImplemented
+        assert issubclass(Duck, abc.Collection)
+        assert not issubclass(Duck, Registry)
+
+        Registry.register(Duck)  # type: ignore[attr-defined]
+
+        assert issubclass(Duck, Registry)
+
+
+class TestErrorsReprAsTheirMessage:
+    """`repr(error)`, `str(error)`, `Error.__repr__`, `Error.__str__` | O(1):
+    the stored `message`, on every exception class."""
+
+    def test_no_subclass_overrides_it(self) -> None:
+        classes = [
+            value
+            for value in vars(configparser).values()
+            if isinstance(value, type) and issubclass(value, configparser.Error)
+        ]
+
+        assert len(classes) >= 11  # Error and ten subclasses on 3.11; more from 3.13
+        assert configparser.Error.__str__ is configparser.Error.__repr__
+        for cls in classes:
+            assert cls.__repr__ is configparser.Error.__repr__, cls
+            assert cls.__str__ is configparser.Error.__repr__, cls
+
+    def test_raised_errors_return_the_message_itself(self) -> None:
+        parser = configparser.ConfigParser()
+        caught: list[configparser.Error] = []
+        attempts: list[Callable[[], Any]] = [
+            lambda: parser.get("missing", "a"),
+            lambda: parser.read_string("[s]\n[s]\n"),
+            lambda: parser.read_string("[t]\nbad line\nworse\n"),
+            lambda: parser.read_string("[u]\nbroken = 100%\n") or parser.get("u", "broken"),
+        ]
+        for attempt in attempts:
+            with pytest.raises(configparser.Error) as error:
+                attempt()
+            caught.append(error.value)
+
+        for error in caught:
+            assert repr(error) is error.message, type(error)
+            assert str(error) is error.message, type(error)
+            assert not repr(error).startswith(type(error).__name__)
+        assert "worse" in repr(caught[2])
 
 
 class TestInterpolation:
