@@ -28,6 +28,7 @@ one step: the compiler's, linker's or archiver's own work is not priced here.
 | `distutils.core.Distribution(attrs=None)` | O(e) | O(e) | e = the size of `attrs`, counting what is nested in it: `options` entries and the `keywords` and `platforms` strings it splits. The class lives in `distutils.dist` |
 | `Distribution.run_command(command)` | O(1) + the command | O(1) | Skips a command that has already run; `reinitialize_command()` makes it runnable again |
 | `distutils.core.Extension(name, sources, ...)` | O(n) | O(1) | Checks that every source is a `str`, then keeps the `sources` list it is given, not a copy. Defined in `distutils.extension` |
+| `repr(extension)`, `Extension.__repr__()` | O(L) | O(L) | L = the extension's name; the sources are not shown |
 
 ### Command
 
@@ -36,6 +37,7 @@ one step: the compiler's, linker's or archiver's own work is not priced here.
 | `distutils.core.Command(dist)` | O(1) + `initialize_options()` | O(1) | The same class as `distutils.cmd.Command`. Constructing the base class itself raises `RuntimeError` |
 | `Command.initialize_options()`, `Command.finalize_options()`, `Command.run()` | The subclass's | The subclass's | Abstract: the base versions raise `RuntimeError` |
 | `Command.sub_commands` | O(1) | O(1) | A class-level list of `(name, predicate)` pairs; `get_sub_commands()` calls every predicate |
+| `command.dry_run`, `Command.__getattr__(name)` | O(1) | O(1) | The distribution's `dry_run` until one is set on the command. Any other name the command lacks raises `AttributeError` |
 
 ### Commands
 
@@ -137,8 +139,10 @@ one step: the compiler's, linker's or archiver's own work is not priced here.
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `distutils.version.StrictVersion(vstring=None)`, `distutils.version.LooseVersion(vstring=None)` | O(L) | O(L) | |
-| Comparing versions (`<`, `==`, ...) | O(L) | O(1); O(L) for a `str` operand | A `str` operand is parsed again on every comparison. `LooseVersion` raises `TypeError` when the first components that differ are a number in one version and letters in the other |
+| `distutils.version.StrictVersion(vstring=None)`, `distutils.version.LooseVersion(vstring=None)` | O(L) | O(L) | Both derive from `distutils.version.Version`, which defines the comparisons |
+| Comparing versions (`<`, `==`, ...), `Version.__eq__(other)`, `Version.__lt__(other)`, `Version.__le__(other)`, `Version.__gt__(other)`, `Version.__ge__(other)` | O(L) | O(1); O(L) for a `str` operand | A `str` operand is parsed again on every comparison. `LooseVersion` raises `TypeError` when the first components that differ are a number in one version and letters in the other |
+| `str(version)`, `StrictVersion.__str__()`, `LooseVersion.__str__()` | O(L); O(1) for `LooseVersion` | O(L); O(1) | `StrictVersion` rebuilds the string, dropping a zero patch number: `'1.2.0'` becomes `'1.2'`. `LooseVersion` returns the string it parsed |
+| `repr(version)`, `Version.__repr__()`, `LooseVersion.__repr__()` | O(L) | O(L) | |
 | `distutils.log.debug(msg, *args)`, `info`, `warn`, `error`, `fatal`, `log(level, msg, *args)` | O(L) emitted; O(1) below the threshold | O(L) | `msg % args` is formatted only when the level reaches the threshold. Not the `logging` module |
 | `distutils.log.set_threshold(level)`, `distutils.log.set_verbosity(v)` | O(1) | O(1) | |
 | `distutils.spawn.spawn(cmd, search_path=1, verbose=0, dry_run=0)` | O(s) + the program | O(n + s) | Searches `PATH` for `cmd[0]`, then waits for the program; a non-zero exit raises `DistutilsExecError` |

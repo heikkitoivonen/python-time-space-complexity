@@ -24,10 +24,13 @@ Measurement scope:
   `Distribution.run_command()` skips a command that has run until
   `reinitialize_command()`; `run_setup()` with `stop_after` of `"init"`,
   `"config"` and `"commandline"` runs no command; `Extension` keeps the
-  `sources` list it is given. Constructing the base `Command`, calling a
+  `sources` list it is given, and its `repr()` over 1,000 sources holds the
+  name alone. Constructing the base `Command`, calling a
   subclass's missing `run()`, and calling the base `initialize_options()` and
   `finalize_options()` raise `RuntimeError`; `get_sub_commands()` calls every
-  predicate once.
+  predicate once. `command.dry_run` follows the distribution's until it is set
+  on the command, and `build_py` and `build_py_2to3` inherit that
+  `__getattr__` unchanged.
 * An `install` of two modules, a package header, a script and a data file
   into a temporary prefix copies files into the build tree and the prefix on
   the first run, none on a second (and leaves the script `build_scripts`
@@ -98,7 +101,10 @@ Measurement scope:
   `wrap_text()` once per option.
 * A `str` operand of a version comparison is parsed once per comparison and
   a version operand not at all; `LooseVersion` raises `TypeError` for a number
-  against letters. `distutils.log` formats its arguments only at or above the
+  against letters. Comparing two versions of 10 and 1,000 equal components, or
+  components equal up to the last, with `<`, `==` and `>` makes one to three
+  equality tests per component each. `str()` of a `LooseVersion` is the string
+  it parsed, by identity. `distutils.log` formats its arguments only at or above the
   threshold. `find_executable()` checks the name itself and then one path per
   directory (10 and 100). `spawn()` raises `DistutilsExecError` for a non-zero
   exit. The `distutils.sysconfig` functions are `sysconfig`'s own, and
@@ -147,6 +153,7 @@ import importlib
 import importlib.machinery
 import importlib.util
 import io
+import operator
 import os
 import pathlib
 import re
@@ -453,10 +460,16 @@ class TestSetupRunsEachCommandOnce:
         assert du.core.Extension is du.extension.Extension
         assert du.core.Distribution is du.dist.Distribution
 
+    def test_extension_repr_shows_the_name_and_not_the_sources(self, du: Any) -> None:
+        name = "x" * 1_000
+        ext = du.core.Extension(name, [f"{i}.c" for i in range(1_000)])
+        assert repr(ext) == f"<distutils.extension.Extension({name!r}) at {id(ext):#x}>"
+
 
 class TestCommandBase:
-    """`Command`: the base methods are abstract, and `get_sub_commands()`
-    calls each predicate in `sub_commands`."""
+    """`Command`: the base methods are abstract, `get_sub_commands()` calls
+    each predicate in `sub_commands`, and `__getattr__` supplies `dry_run`
+    from the distribution and nothing else."""
 
     def test_the_base_class_cannot_be_constructed(self, du: Any) -> None:
         assert du.core.Command is du.cmd.Command
@@ -509,6 +522,28 @@ class TestCommandBase:
 
         assert Parent(du.dist.Distribution()).get_sub_commands() == ["a", "c"]
         assert calls == ["yes", "no"]
+
+    def test_dry_run_is_the_distributions_until_set(self, du: Any) -> None:
+        for cls in (du.cmd_build_py.build_py, du.cmd_build_py.build_py_2to3):
+            assert cls.__getattr__ is du.cmd.Command.__getattr__
+
+        dist = du.dist.Distribution()
+        command = du.cmd_build_py.build_py(dist)
+        for flag in (1, 0, 1):
+            dist.dry_run = flag
+            assert command.dry_run == flag
+        command._dry_run = 0
+        assert (command.dry_run, dist.dry_run) == (0, 1)
+        command._dry_run = None
+        command.dry_run = 0
+        assert (command.dry_run, dist.dry_run) == (0, 1)
+
+    def test_any_other_missing_name_raises(self, du: Any) -> None:
+        dist = du.dist.Distribution()
+        dist.only_on_the_distribution = 1
+        command = du.cmd_build_py.build_py(dist)
+        with pytest.raises(AttributeError, match="only_on_the_distribution"):
+            _ = command.only_on_the_distribution
 
 
 def make_project(root: pathlib.Path) -> dict[str, Any]:
@@ -1526,7 +1561,9 @@ class TestFancyGetopt:
 
 class TestVersions:
     """A `str` operand is parsed again on every comparison; `LooseVersion`
-    cannot order a number against letters."""
+    cannot order a number against letters; comparing is linear in the
+    components; `StrictVersion` rebuilds its string and `LooseVersion` keeps
+    the one it parsed."""
 
     def test_a_string_operand_is_parsed_each_time(
         self, du: Any, monkeypatch: pytest.MonkeyPatch
@@ -1558,6 +1595,66 @@ class TestVersions:
             du.version.StrictVersion("1")
         with pytest.raises(TypeError):
             _ = du.version.LooseVersion("1.0a") < du.version.LooseVersion("1.0.1")
+        with pytest.raises(TypeError):
+            _ = du.version.LooseVersion("1.0a") == du.version.LooseVersion("1.0.1")
+
+    def test_both_classes_inherit_the_comparisons(self, du: Any) -> None:
+        for cls in (du.version.StrictVersion, du.version.LooseVersion):
+            assert issubclass(cls, du.version.Version)
+            for name in ("__eq__", "__lt__", "__le__", "__gt__", "__ge__"):
+                assert name in vars(du.version.Version)
+                assert getattr(cls, name) is getattr(du.version.Version, name)
+            low, high = cls("1.9"), cls("1.10")
+            for other in (high, "1.10"):
+                assert low < other
+                assert low <= other
+                assert low != other
+                assert not low == other
+                assert not low > other
+                assert not low >= other
+            for same in (cls("1.9"), "1.9"):
+                assert low == same
+                assert low <= same
+                assert low >= same
+                assert not low < same
+                assert not low > same
+
+    @pytest.mark.parametrize("components", [10, 1_000])
+    @pytest.mark.parametrize("last", [0, 1, 2])
+    def test_comparing_scans_the_components(self, du: Any, components: int, last: int) -> None:
+        compared = 0
+
+        class Component(int):
+            def __eq__(self, other: object) -> bool:
+                nonlocal compared
+                compared += 1
+                return int.__eq__(self, other)  # type: ignore[arg-type]
+
+            __hash__ = int.__hash__
+
+        left = du.version.LooseVersion(".".join(["1"] * components))
+        right = du.version.LooseVersion(".".join(["1"] * components))
+        assert len(left.version) == components
+        left.version = [Component(1) for _ in range(components)]
+        right.version = [Component(1) for _ in range(components - 1)] + [Component(last)]
+        for compare, expected in (
+            (operator.lt, last > 1),
+            (operator.eq, last == 1),
+            (operator.gt, last < 1),
+        ):
+            compared = 0
+            assert compare(left, right) == expected
+            assert components <= compared <= 3 * components
+
+    def test_str_and_repr(self, du: Any) -> None:
+        strict = du.version.StrictVersion
+        for given, rebuilt in (("1.2.0", "1.2"), ("1.2.3", "1.2.3"), ("1.2.0b1", "1.2b1")):
+            assert str(strict(given)) == rebuilt
+            assert repr(strict(given)) == f"StrictVersion ('{rebuilt}')"
+
+        text = ".".join(["1"] * 1_000)
+        assert str(du.version.LooseVersion(text)) is text
+        assert repr(du.version.LooseVersion(text)) == f"LooseVersion ('{text}')"
 
 
 class TestLogSpawnAndSysconfig:
