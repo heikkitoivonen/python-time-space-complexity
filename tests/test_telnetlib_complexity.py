@@ -70,9 +70,20 @@ Measurement scope:
   `repr()`; at level 0 `msg()` neither prints nor formats its arguments.
 * Connections: `Telnet()` with no host has no socket; `open()` with port 0
   connects to 23, observed through a replaced `socket.create_connection()`;
-  the timeout reaches the socket; `close()` and the `with` block close the socket and clear `sock`, and
-  collecting an unreferenced `Telnet` closes its socket; a `Telnet` registers
-  with a selector.
+  the timeout reaches the socket; `close()` closes the socket and clears
+  `sock`; a `Telnet` registers with a selector.
+* Entering a `with` block returns the object, connected or not, with its
+  `sock` unchanged and no call to `socket.create_connection()`. Leaving it
+  calls `close()` once, closes the socket and lets the block's exception out;
+  the peer reads end of file and no bytes. A cooked queue set in the block
+  survives as the same object, `read_very_lazy()` returns it and then raises
+  `EOFError`, the raw queue being empty, and bytes the client had not received
+  are gone. `open()` connects the object again, and `read_all()` returns the
+  old queue followed by the new connection's data.
+* With the garbage collector off, dropping the last reference to a connected
+  `Telnet` calls `close()` once and closes its socket, also one still held
+  through `get_socket()`, and issues no `ResourceWarning`; a bare socket
+  dropped the same way issues one.
 * `interact()` sends each line of standard input and returns at its end,
   prints what arrives and returns when the peer closes, and raises
   `UnicodeDecodeError` on a non-ASCII byte. `mt_interact()` returns at the
@@ -705,7 +716,7 @@ class TestConnections:
         assert tn.get_socket().gettimeout() == 5
         assert tn.fileno() == tn.sock.fileno()
 
-    def test_close_and_with_close_the_socket(
+    def test_close_closes_the_socket(
         self, connect: Callable[..., tuple[Any, socket.socket]]
     ) -> None:
         tn, _ = connect()
@@ -713,21 +724,7 @@ class TestConnections:
         tn.close()
         assert tn.sock is None
         assert sock.fileno() == -1
-
-        tn, _ = connect()
-        with tn as same:
-            assert same is tn
-            sock = tn.get_socket()
-        assert tn.sock is None
-        assert sock.fileno() == -1
-
-    def test_garbage_collection_closes_the_socket(self, telnetlib: Any) -> None:
-        with socket.create_server(("127.0.0.1", 0)) as server:
-            tn = telnetlib.Telnet("127.0.0.1", server.getsockname()[1])
-            sock = tn.get_socket()
-            del tn
-            gc.collect()
-            assert sock.fileno() == -1
+        tn.close()  # closing again is harmless
 
     def test_a_telnet_registers_with_a_selector(
         self, connect: Callable[..., tuple[Any, socket.socket]]
@@ -737,6 +734,136 @@ class TestConnections:
         with selectors.DefaultSelector() as selector:
             selector.register(tn, selectors.EVENT_READ)
             assert [key.fileobj for key, _ in selector.select(5)] == [tn]
+
+
+def closing_class(telnetlib: Any) -> Any:
+    """A `Telnet` that counts the calls to `close()` on the class."""
+
+    class Closing(telnetlib.Telnet):
+        closes = 0
+
+        def close(self) -> None:
+            type(self).closes += 1
+            super().close()
+
+    return Closing
+
+
+class TestWithBlock:
+    """`with tn`, `Telnet.__enter__()` | O(1), leaving it,
+    `Telnet.__exit__(*args)` | O(1), and what `close()` leaves behind."""
+
+    def test_entering_returns_the_object_and_connects_nothing(
+        self,
+        telnetlib: Any,
+        connect: Callable[..., tuple[Any, socket.socket]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        connected, _ = connect()
+        calls: list[Any] = []
+        monkeypatch.setattr(telnetlib.socket, "create_connection", lambda *args: calls.append(args))
+
+        for tn in (connected, telnetlib.Telnet()):
+            sock = tn.sock
+            with tn as entered:
+                assert entered is tn
+                assert tn.sock is sock
+            assert tn.sock is None
+        assert calls == []
+
+    @pytest.mark.parametrize("raises", [False, True])
+    def test_leaving_calls_close_and_sends_nothing(
+        self,
+        telnetlib: Any,
+        connect: Callable[..., tuple[Any, socket.socket]],
+        raises: bool,
+    ) -> None:
+        closing = closing_class(telnetlib)
+        tn, peer = connect(closing)
+        sock = tn.get_socket()
+        error = KeyError("from the block")
+        escaped: list[KeyError] = []
+        try:
+            with tn:
+                if raises:
+                    raise error
+        except KeyError as caught:
+            escaped.append(caught)
+
+        assert escaped == ([error] if raises else [])
+        assert closing.closes == 1
+        assert tn.sock is None
+        assert sock.fileno() == -1
+        assert peer.recv(100) == b"", "something was sent before the close"
+
+    def test_queued_text_outlives_the_connection(
+        self, connect: Callable[..., tuple[Any, socket.socket]]
+    ) -> None:
+        tn, peer = connect()
+        with tn:
+            queued = tn.cookedq = b"in the queue"
+            peer.sendall(b"never read")
+
+        assert tn.read_very_lazy() is queued
+        with pytest.raises(EOFError):
+            tn.read_very_lazy()
+
+    def test_open_connects_again_and_the_old_text_comes_first(
+        self, connect: Callable[..., tuple[Any, socket.socket]]
+    ) -> None:
+        tn, _ = connect()
+        with tn:
+            tn.cookedq = b"old"
+
+        with socket.create_server(("127.0.0.1", 0)) as server, tn:
+            tn.open("127.0.0.1", server.getsockname()[1], timeout=5)
+            second, _ = server.accept()
+            with second:
+                second.sendall(b" new")
+            assert tn.read_all() == b"old new"
+
+
+@pytest.fixture
+def collector_off() -> Iterator[None]:
+    """Only reference counts free objects, and no earlier garbage is left to warn."""
+    gc.collect()
+    gc.disable()
+    yield
+    gc.enable()
+
+
+class TestDroppingTheLastReference:
+    """`Telnet.__del__()` | O(1): it closes the socket before the socket's own
+    finalizer could find it open and warn."""
+
+    @pytest.mark.usefixtures("collector_off")
+    def test_it_closes_without_a_resource_warning(self, telnetlib: Any) -> None:
+        def dropped(factory: Callable[[str, int], Any]) -> list[type[Warning]]:
+            with socket.create_server(("127.0.0.1", 0)) as server:
+                client = factory("127.0.0.1", server.getsockname()[1])
+                peer, _ = server.accept()
+            with peer, warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                peer.settimeout(5)
+                del client
+                assert peer.recv(100) == b"", "the connection was left open"
+                return [warning.category for warning in caught]
+
+        assert dropped(lambda host, port: socket.create_connection((host, port))) == [
+            ResourceWarning
+        ]
+        assert dropped(telnetlib.Telnet) == []
+
+    @pytest.mark.usefixtures("collector_off")
+    def test_it_closes_a_socket_that_is_still_referenced(self, telnetlib: Any) -> None:
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            closing = closing_class(telnetlib)
+            tn = closing("127.0.0.1", server.getsockname()[1])
+            sock = tn.get_socket()
+            assert (sock.fileno() != -1, closing.closes) == (True, 0)
+            del tn
+            assert closing.closes == 1
+            assert sock.fileno() == -1
 
 
 @pytest.fixture

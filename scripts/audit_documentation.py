@@ -509,6 +509,7 @@ DUNDER_MODULES = {
     "syslog",
     "tabnanny",
     "tarfile",
+    "telnetlib",
     "tempfile",
     "termios",
     "textwrap",
