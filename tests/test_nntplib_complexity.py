@@ -76,10 +76,19 @@ Measurement scope:
   wraps the socket before the greeting is read and defaults to port 563,
   `NNTP` to 119. Without a context both use one with `verify_mode ==
   CERT_NONE` and `check_hostname` false.
-* `timeout=0` raises `ValueError` before connecting. A `with` block sends
-  `QUIT`. `set_debuglevel(1)` prints a `*cmd*` and a `*resp*` line per command
-  and no line read; level 2 prints a `*get*` line for every line of an article.
-  `NNTP.debug` is `NNTP.set_debuglevel`.
+* Entering a `with` block returns the client and sends nothing. Leaving it
+  sends `QUIT`, reads the reply before closing and lets the block's own
+  exception out; it sends nothing once `quit()` has closed the connection. A
+  peer on a socket pair that never answers makes `quit()` raise
+  `TimeoutError`, one that has shut down its side `EOFError` and one that has
+  closed an `OSError` or `EOFError`; leaving swallows all three and closes
+  the socket. A 4xx or 5xx reply to `QUIT` raises its `NNTPError` with the
+  socket closed and the block's exception as its `__context__`. `NNTP_SSL`
+  inherits both methods.
+* `timeout=0` raises `ValueError` before connecting. `set_debuglevel(1)`
+  prints a `*cmd*` and a `*resp*` line per command and no line read; level 2
+  prints a `*get*` line for every line of an article. `NNTP.debug` is
+  `NNTP.set_debuglevel`.
 * `decode_header()`: 30x the encoded words, separated by spaces, cost
   between 150x and 5,000x, where linear gives 30x, quadratic 900x and cubic
   27,000x; the same on adjacent
@@ -275,7 +284,6 @@ class FakeServer:
         self.replies = 0
         self.lines_read = 0
         self.tls = False
-        self.closed = False
         self.prepared: deque[bytes] | None = None
         self.posted: list[list[bytes]] = []
         self.posted_lines = 0
@@ -373,7 +381,6 @@ class FakeServer:
         self.reply("382 Continue with TLS negotiation")
 
     def _do_quit(self, args: str) -> None:
-        self.closed = True
         self.reply("205 Connection closing")
 
     def _do_date(self, args: str) -> None:
@@ -574,14 +581,18 @@ class FakeFile:
 
 
 class FakeSocket:
+    """`unread_at_close` is what the client had not read when it closed, and
+    `None` while the socket is open."""
+
     def __init__(self, server: FakeServer) -> None:
         self.server = server
+        self.unread_at_close: bytes | None = None
 
     def makefile(self, mode: str = "rwb") -> FakeFile:
         return FakeFile(self.server)
 
     def close(self) -> None:
-        pass
+        self.unread_at_close = bytes(self.server.out)
 
 
 class Network:
@@ -785,13 +796,6 @@ class TestConnecting:
             nntplib.NNTP("news.example.com", timeout=0)
         assert network.servers == []
 
-    def test_a_with_block_sends_quit(self, nntplib: Any, network: Network) -> None:
-        with connect(nntplib, network):
-            pass
-
-        assert network.server.verbs()[-1] == "QUIT"
-        assert network.server.closed
-
     def test_quit_is_one_exchange_and_closes(self, nntplib: Any, network: Network) -> None:
         nntp = connect(nntplib, network)
 
@@ -817,6 +821,112 @@ class TestConnecting:
         assert level1.count("*cmd*") == level1.count("*resp*") == 1
         assert "*get*" not in level1
         assert level2.count("*get*") == len(info.lines) + 2
+
+
+class TestWithBlock:
+    """`NNTP.__enter__()` | O(1): the client itself. `NNTP.__exit__()` | O(1):
+    one `quit()` whose timeout or lost connection is swallowed and whose error
+    reply is not."""
+
+    def test_entering_returns_the_client_and_sends_nothing(
+        self, nntplib: Any, network: Network
+    ) -> None:
+        nntp = connect(nntplib, network)
+
+        entered, count, verbs = exchanges(network, nntp.__enter__)
+        assert entered is nntp
+        assert (count, verbs) == (0, [])
+
+    def test_leaving_reads_the_quit_reply_then_closes(self, nntplib: Any, network: Network) -> None:
+        with connect(nntplib, network) as nntp:
+            assert nntp.sock.unread_at_close is None
+
+        assert network.server.verbs() == ["CAPABILITIES", "QUIT"]
+        assert nntp.sock.unread_at_close == b""
+
+    def test_leaving_after_quit_sends_nothing(self, nntplib: Any, network: Network) -> None:
+        with connect(nntplib, network) as nntp:
+            nntp.quit()
+
+        assert network.server.verbs() == ["CAPABILITIES", "QUIT"]
+
+    def test_leaving_lets_the_blocks_exception_out(self, nntplib: Any, network: Network) -> None:
+        with pytest.raises(KeyError), connect(nntplib, network) as nntp:
+            raise KeyError("from the block")
+
+        assert network.server.verbs() == ["CAPABILITIES", "QUIT"]
+        assert nntp.sock.unread_at_close == b""
+
+    @pytest.mark.parametrize(
+        ("peer_does", "failure"),
+        [("nothing", TimeoutError), ("shutdown", EOFError), ("close", (OSError, EOFError))],
+    )
+    def test_leaving_swallows_a_quit_that_gets_no_reply(
+        self,
+        nntplib: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        peer_does: str,
+        failure: type[Exception] | tuple[type[Exception], ...],
+    ) -> None:
+        """`quit()` records what it raised, so the test shows the error was
+        there to swallow. Writing to a closed peer fails at once on a Unix
+        socket pair; over TCP the write can succeed and the read find the end."""
+        raised: list[Exception] = []
+        ours, peer = socket.socketpair()
+        monkeypatch.setattr(socket, "create_connection", lambda *args, **kwargs: ours)
+
+        with ours, peer:
+            ours.settimeout(0.1)
+            peer.settimeout(10)
+            peer.sendall(b"200 Ready\r\n500 No capabilities\r\n")
+            with nntplib.NNTP("news.example.com") as nntp:
+                quit_ = nntp.quit
+
+                def recording() -> str:
+                    try:
+                        return quit_()
+                    except Exception as error:
+                        raised.append(error)
+                        raise
+
+                nntp.quit = recording
+                assert peer.recv(100) == b"CAPABILITIES\r\n"
+                if peer_does == "shutdown":
+                    peer.shutdown(socket.SHUT_WR)
+                elif peer_does == "close":
+                    peer.close()
+
+            assert len(raised) == 1
+            assert isinstance(raised[0], failure)
+            assert ours.fileno() == -1, "the socket was left open"
+
+    @pytest.mark.parametrize(
+        ("reply", "name"), [("400 No", "NNTPTemporaryError"), ("500 No", "NNTPPermanentError")]
+    )
+    def test_an_error_reply_to_quit_closes_and_replaces_the_blocks_exception(
+        self,
+        nntplib: Any,
+        network: Network,
+        monkeypatch: pytest.MonkeyPatch,
+        reply: str,
+        name: str,
+    ) -> None:
+        monkeypatch.setattr(FakeServer, "_do_quit", lambda self, args: self.reply(reply))
+        error = getattr(nntplib, name)
+
+        with pytest.raises(error, match=reply) as alone, connect(nntplib, network) as nntp:
+            pass
+        assert alone.value.__context__ is None
+        assert nntp.sock.unread_at_close == b""
+
+        with pytest.raises(error, match=reply) as replaced, connect(nntplib, network) as nntp:
+            raise KeyError("from the block")
+        assert isinstance(replaced.value.__context__, KeyError)
+        assert nntp.sock.unread_at_close == b""
+
+    def test_nntp_ssl_inherits_the_context_manager(self, nntplib: Any) -> None:
+        assert nntplib.NNTP_SSL.__enter__ is nntplib.NNTP.__enter__
+        assert nntplib.NNTP_SSL.__exit__ is nntplib.NNTP.__exit__
 
 
 class TestLogin:

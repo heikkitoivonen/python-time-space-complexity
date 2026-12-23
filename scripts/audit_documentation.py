@@ -403,6 +403,7 @@ DUNDER_MODULES = {
     "mimetypes",
     "mmap",
     "modulefinder",
+    "nntplib",
     "builtins",
 }
 # A class's own row prices its construction, and __annotate__ is annotation metadata.
