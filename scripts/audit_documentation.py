@@ -500,6 +500,7 @@ DUNDER_MODULES = {
     "string.templatelib",
     "stringprep",
     "struct",
+    "subprocess",
     "sunau",
     "symtable",
     "sys",
