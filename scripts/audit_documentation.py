@@ -265,6 +265,7 @@ DUNDER_MODULES = {
     "compileall",
     "compression",
     "compression.zstd",
+    "concurrent.futures",
     "csv",
     "builtins",
 }

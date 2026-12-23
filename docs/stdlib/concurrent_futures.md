@@ -46,7 +46,9 @@ calls watching one future at a time are treated as O(1).
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `Executor` | O(1) | O(1) | Abstract base; a subclass supplies `submit()` and inherits `map()`, `shutdown()` and the context manager |
-| `Executor.submit(fn, /, *args, **kwargs)`, `Executor.map(...)`, `Executor.shutdown(...)` | as the subclass | as the subclass | `with executor:` calls `shutdown(wait=True)` on exit |
+| `Executor.submit(fn, /, *args, **kwargs)`, `Executor.map(...)`, `Executor.shutdown(...)` | as the subclass | as the subclass | |
+| `with executor:`, `Executor.__enter__()` | O(1) | O(1) | Returns the executor itself; starts no worker |
+| `Executor.__exit__(exc_type, exc_val, exc_tb)` | as `shutdown(wait=True)` | as `shutdown(wait=True)` | Waits for every queued and running task rather than cancelling the queue, then lets any exception from the block propagate |
 
 ### Future
 
@@ -60,6 +62,8 @@ calls watching one future at a time are treated as O(1).
 | `Future.add_done_callback(fn)` | O(1) | O(1) | Appends; on a future already done it calls `fn` at once, in the calling thread |
 | `Future.set_result(result)`, `Future.set_exception(exception)` | O(c) | O(1) | For executor implementations: stores, wakes waiters, runs the c callbacks; `InvalidStateError` if already done |
 | `Future.set_running_or_notify_cancel()` | O(1) | O(1) | For executor implementations: `False` when the future was cancelled |
+| `repr(future)`, `Future.__repr__()` | O(1) | O(1) | The state, and once finished the class name of the result or exception, never its repr, so a large result does not grow the text |
+| `concurrent.futures.Future[int]`, `Future.__class_getitem__()` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
 
 ### Waiting on Futures
 
@@ -234,6 +238,7 @@ future.set_result(payload)  # O(c) - no callbacks here
 assert future.done() and not future.running()
 assert future.result() is payload  # O(1) - the same object
 assert future.exception() is None
+assert repr(future).endswith('state=finished returned list>')  # O(1) - not the 1,000 items
 
 try:
     future.set_result(None)
