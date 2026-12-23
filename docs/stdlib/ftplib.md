@@ -26,7 +26,8 @@ work are outside every bound.
 | `FTP.connect(host='', port=0, ...)` | O(r) | O(r) | Returns the server's welcome |
 | `FTP.getwelcome()` | O(1) | O(1) | The welcome `connect()` stored |
 | `FTP.login(user='anonymous', passwd='', acct='')` | O(c + r) | O(c + r) | `USER`, then `PASS` and `ACCT` only when the server asks for them |
-| Leaving a `with FTP(...) as ftp:` block | O(r) | O(r) | Sends `QUIT` and closes, ignoring a connection already gone |
+| `with ftp`, `FTP.__enter__()` | O(1) | O(1) | Returns the `FTP` itself and sends nothing |
+| Leaving the `with` block, `FTP.__exit__(*args)` | O(r) | O(r) | If still connected, sends `QUIT`, waits for the reply and closes. A timeout or a connection already gone is ignored; an error reply raises, after the close, in place of any exception from the block |
 | `FTP.set_pasv(val)` | O(1) | O(1) | Passive by default; `False` makes the server connect back to the client for each transfer |
 | `FTP.set_debuglevel(level)` | O(1) | O(1) | `1` prints each command and reply to standard output, `2` every line sent and read; passwords are masked |
 | `FTP.abort()` | O(r) | O(r) | Sends `ABOR` for a transfer in progress |
