@@ -9,8 +9,8 @@ numerator and denominator rather than staying fixed as `float` arithmetic does.
 are about `0.3·b`. `M(b)` is the cost of multiplying two `b`-bit integers, O(b^1.58) in CPython;
 `math.gcd()` and long division are O(b²). While the parts fit in a machine word every term in `b`
 is O(1); the bounds matter because exact arithmetic makes the parts grow. `L` is a
-`max_denominator`, `k` the magnitude of an integer exponent, `s` the length of a string and `p`
-the magnitude of `round()`'s digits argument, or a format's precision plus its width.
+`max_denominator`, `k` the magnitude of an integer exponent, `s` the length of a string, `p` the
+magnitude of `round()`'s digits argument or a format's precision, and `w` a format's width.
 
 ## Complexity Reference
 
@@ -29,20 +29,24 @@ the magnitude of `round()`'s digits argument, or a format's precision plus its w
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `a + b`, `a - b`, `a * b`, `a / b` | O(b²) | O(b) | One or two `gcd` calls keep the result reduced; its parts can have twice the operands' bits. A float operand makes the result a float |
-| `a // b`, `a % b`, `divmod(a, b)` | O(b²) | O(b) | `//` returns an `int` without a `gcd`; `%` reduces its `Fraction` result |
-| `a ** k` for an integer `k` | O(M(k·b)) | O(k·b) | Raises both parts to the power; no `gcd`, since powers of coprime parts stay coprime. A non-integer exponent returns a float, or a complex for a negative base |
-| `-a`, `abs(a)` | O(b) | O(b) | No `gcd`; the parts are already coprime |
-| `+a` | O(1) | O(1) | Reuses both stored integers |
+| `a + c`, `a - c`, `Fraction.__add__(c)`, `Fraction.__radd__(c)`, `Fraction.__sub__(c)`, `Fraction.__rsub__(c)` | O(b²) | O(b) | One or two `gcd` calls keep the result reduced; its parts can have twice the operands' bits. A float operand makes the result a float, in O(b). A reflected method serves an `int` or float on the left, at the same cost |
+| `a * c`, `a / c`, `Fraction.__mul__(c)`, `Fraction.__rmul__(c)`, `Fraction.__truediv__(c)`, `Fraction.__rtruediv__(c)` | O(b²) | O(b) | Two `gcd` calls, on the operands rather than the product; otherwise as for `+` |
+| `a // c`, `Fraction.__floordiv__(c)`, `Fraction.__rfloordiv__(c)` | O(b²) | O(b) | Returns an `int` for exact operands, without a `gcd` |
+| `a % c`, `divmod(a, c)`, `Fraction.__mod__(c)`, `Fraction.__rmod__(c)`, `Fraction.__divmod__(c)`, `Fraction.__rdivmod__(c)` | O(b²) | O(b) | One `gcd` reduces the `Fraction` remainder |
+| `a ** k`, `Fraction.__pow__(k)` for an integer `k` | O(M(k·b)) | O(k·b) | Raises both parts to the power; no `gcd`, since powers of coprime parts stay coprime. A non-integer exponent gives a float or complex result |
+| `n ** a`, `Fraction.__rpow__(n)` for an `int` `n` and an `a` equal to an integer `k` | O(M(k·b)) | O(k·b) | An `int`, or a `Fraction` when the exponent is negative. Any other `a` is converted to a float first |
+| `-a`, `abs(a)`, `Fraction.__neg__()`, `Fraction.__abs__()` | O(b) | O(b) | No `gcd`; the parts are already coprime |
+| `+a`, `Fraction.__pos__()` | O(1) | O(1) | Reuses both stored integers |
 
 ### Comparison and hashing
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `a == b` | O(b) | O(1) | Compares numerators and denominators; no multiplication. A float is converted exactly first |
-| `a < b`, `a <= b`, `a > b`, `a >= b` | O(M(b)) | O(b) | Cross-multiplies `a.numerator * b.denominator` against `a.denominator * b.numerator`; no `gcd` between two fractions |
-| `hash(a)` | O(b) | O(b) | Equal to the hash of an equal `int`, float or `Decimal` |
-| `bool(a)` | O(1) | O(1) | Tests the numerator |
+| `a == c`, `a != c`, `Fraction.__eq__(c)` | O(b) | O(1) | Compares numerators and denominators; no multiplication. A float is converted exactly first, so a value beyond the float range still compares |
+| `a < c`, `a <= c`, `a > c`, `a >= c`, `Fraction.__lt__(c)`, `Fraction.__le__(c)`, `Fraction.__gt__(c)`, `Fraction.__ge__(c)` | O(M(b)) | O(b) | Cross-multiplies `a.numerator * c.denominator` against `a.denominator * c.numerator`; no `gcd` between two fractions. A float is converted as for `==` |
+| `a == d`, `a < d` and the other comparisons with a `Decimal` `d` | O(b²) | O(b) | Left to the `Decimal`, which converts both parts to decimal; the result is exact |
+| `hash(a)`, `Fraction.__hash__()` | O(b) | O(b) | Equal to the hash of an equal `int`, float or `Decimal` |
+| `bool(a)`, `Fraction.__bool__()` | O(1) | O(1) | Tests the numerator |
 
 ### Accessors and conversion
 
@@ -52,12 +56,13 @@ the magnitude of `round()`'s digits argument, or a format's precision plus its w
 | `Fraction.as_integer_ratio()` | O(1) | O(1) | A tuple of the two stored integers |
 | `Fraction.is_integer()` | O(1) | O(1) | Python 3.12+; tests `denominator == 1` |
 | `Fraction.limit_denominator(max_denominator=1000000)` | O(b·log L) | O(b) | For a value with a small integer part; the first step divides the integer part out. The closest fraction with denominator at most `L`, by continued fractions; a denominator that already fits is returned as is |
-| `float(a)` | O(b) | O(b) | Correctly rounded |
-| `int(a)`, `math.trunc(a)`, `math.floor(a)`, `math.ceil(a)`, `round(a)` | O(b²) | O(b) | One floor division; O(b) when the integer part is small. `round()` rounds half to even |
-| `round(a, p)` | O((b + p)²) | O(b + p) | Returns a `Fraction` |
-| `str(a)`, `repr(a)` | O(b²) | O(b) | Decimal conversion of both parts; a part longer than `sys.get_int_max_str_digits()` digits raises `ValueError` |
-| `format(a, spec)` | O((b + p)²) | O(b + p) | Python 3.12+ for `e`, `f`, `g` and `%`; 3.13+ for fill, alignment, sign, width and thousands separators without a type. `e` and `g` convert both parts to decimal and hit the same digit limit |
-| `copy.copy(a)`, `copy.deepcopy(a)` | O(1) | O(1) | A `Fraction` is immutable and returns itself |
+| `float(a)`, `complex(a)`, `Fraction.__float__()`, `Fraction.__complex__()` | O(b) | O(b) | Correctly rounded; a value that rounds beyond the float range raises `OverflowError` |
+| `int(a)`, `math.trunc(a)`, `math.floor(a)`, `math.ceil(a)`, `round(a)`, `Fraction.__int__()`, `Fraction.__trunc__()`, `Fraction.__floor__()`, `Fraction.__ceil__()`, `Fraction.__round__()` | O(b²) | O(b) | One floor division; O(b) when the integer part is small. `round()` rounds half to even |
+| `round(a, p)`, `Fraction.__round__(p)` | O((b + p)²) | O(b + p) | Returns a `Fraction` |
+| `str(a)`, `repr(a)`, `Fraction.__str__()`, `Fraction.__repr__()` | O(b²) | O(b) | Decimal conversion of both parts; a part longer than `sys.get_int_max_str_digits()` digits raises `ValueError` |
+| `format(a, spec)`, `Fraction.__format__(spec)` | O((b + p)² + w) | O(b + p + w) | Python 3.12+ for `e`, `f`, `g` and `%`; 3.13+ for fill, alignment, sign, width and thousands separators without a type. The digit limit applies to the digits of the rounded result and, except with `f`, `F` and `%`, to both parts |
+| `copy.copy(a)`, `copy.deepcopy(a)`, `Fraction.__copy__()`, `Fraction.__deepcopy__(memo)` | O(1); O(b²) for a subclass instance | O(1); O(b) for a subclass instance | A `Fraction` is immutable and returns itself; a subclass instance is rebuilt through its constructor, which runs a `gcd` |
+| `pickle.dumps(a)`, `Fraction.__reduce__()` | O(b) | O(b) | At the default protocol. `__reduce__()` itself is O(1): the class and the two stored integers. `pickle.loads()` passes them to the constructor, whose `gcd` makes it O(b²) |
 
 ## Construction and Reduction
 
@@ -137,15 +142,17 @@ assert eighths == 1 and eighths.denominator == 1
 from fractions import Fraction
 
 a = Fraction(7, 2)
-b = Fraction(2)
+c = Fraction(2)
 
-assert a / b == Fraction(7, 4)          # O(b²)
-assert a // b == 1 and type(a // b) is int  # O(b²) - no gcd
-assert a % b == Fraction(3, 2)          # O(b²)
-assert divmod(a, b) == (1, Fraction(3, 2))
+assert a / c == Fraction(7, 4)          # O(b²)
+assert a // c == 1 and type(a // c) is int  # O(b²) - no gcd
+assert a % c == Fraction(3, 2)          # O(b²)
+assert divmod(a, c) == (1, Fraction(3, 2))
 
 assert Fraction(2, 3) ** 2 == Fraction(4, 9)    # O(M(k·b)) - no gcd
 assert Fraction(2, 3) ** -2 == Fraction(9, 4)   # the parts swap
+assert 2 ** Fraction(3) == 8            # O(M(k·b)) - an int
+assert 2 ** Fraction(-3) == Fraction(1, 8)
 assert isinstance(Fraction(1, 4) ** Fraction(1, 2), float)  # not an integer exponent
 ```
 
@@ -160,6 +167,7 @@ from fractions import Fraction
 third = Fraction(1, 3)
 
 assert third + 1 == Fraction(4, 3)      # exact
+assert 1 + third == Fraction(4, 3)      # exact with the int on the left too
 mixed = third + 0.5                     # O(b) - converts third to float
 assert type(mixed) is float
 assert mixed == 1 / 3 + 0.5
@@ -179,6 +187,7 @@ half = Fraction(1, 2)
 
 assert half == Fraction(2, 4)           # O(b) - the parts are compared
 assert half == 0.5                      # the float is converted exactly
+assert Fraction(10**400) > 1e308        # though float(Fraction(10**400)) overflows
 assert half > Fraction(1, 3)            # O(M(b)) - 1*3 against 2*1
 assert Fraction(1, 3) < 0.34
 
@@ -224,6 +233,7 @@ from fractions import Fraction
 f = Fraction(22, 7)
 
 assert float(f) == 22 / 7               # O(b)
+assert complex(f) == complex(22 / 7)    # O(b)
 assert int(f) == 3 and int(-f) == -3    # O(b²), truncates toward zero
 assert math.floor(-f) == -4 and math.ceil(f) == 4
 assert round(Fraction(5, 2)) == 2       # half to even

@@ -339,6 +339,7 @@ DUNDER_MODULES = {
     "filecmp",
     "fileinput",
     "fnmatch",
+    "fractions",
     "ftplib",
     "gc",
     "genericpath",
