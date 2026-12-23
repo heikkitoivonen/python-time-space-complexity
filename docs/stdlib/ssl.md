@@ -42,8 +42,8 @@ passes. Network round trips are outside every bound on this page.
 | `SSLContext.set_client_sigalgs(sigalgslist)`, `SSLContext.set_server_sigalgs(sigalgslist)` | O(s) | O(s) | Python 3.15+. Parsed into the context like `set_groups()`; an unknown name raises `SSLError` |
 | `SSLContext.set_alpn_protocols(alpn_protocols)` | O(p) | O(p) | Each name is length-prefixed into one buffer |
 | `SSLContext.set_npn_protocols(npn_protocols)` | O(p) | O(p) | Deprecated since 3.10, and raises `AttributeError` where OpenSSL was built without NPN |
-| `SSLContext.wrap_socket(sock, server_side=False, do_handshake_on_connect=True, suppress_ragged_eofs=True, server_hostname=None, session=None)` | O(1), plus the handshake if `sock` is connected | O(1) | Takes over the descriptor; on an already-connected socket it goes straight into `do_handshake()` unless `do_handshake_on_connect` is false |
-| `SSLContext.wrap_bio(incoming, outgoing, server_side=False, server_hostname=None, session=None)` | O(1) | O(1) | Nothing is negotiated, and no byte reaches either BIO, until `do_handshake()` |
+| `SSLContext.wrap_socket(sock, server_side=False, do_handshake_on_connect=True, suppress_ragged_eofs=True, server_hostname=None, session=None)` | O(1), plus the handshake if `sock` is connected | O(1) | Takes over the descriptor; on an already-connected socket it goes straight into `do_handshake()` unless `do_handshake_on_connect` is false. Setting a `session` costs what `SSLSocket.session` gives |
+| `SSLContext.wrap_bio(incoming, outgoing, server_side=False, server_hostname=None, session=None)` | O(1) | O(1) | Nothing is negotiated, and no byte reaches either BIO, until `do_handshake()`. Setting a `session` costs what `SSLSocket.session` gives |
 | `SSLContext.set_servername_callback(server_name_callback)` | O(1) | O(1) | Registers a shim; the callback then runs once per server-side handshake |
 | `SSLContext.sni_callback` | O(1) | O(1) | The same hook without the hostname-decoding shim |
 | `SSLContext.set_psk_client_callback(callback)`, `SSLContext.set_psk_server_callback(callback, identity_hint=None)` | O(1) | O(1) | Python 3.13+; the callback runs once per handshake |
@@ -51,6 +51,7 @@ passes. Network round trips are outside every bound on this page.
 | `SSLContext.set_ecdh_curve(curve_name)` | O(1) | O(1) | Names a curve by string |
 | `SSLContext.keylog_filename` | O(1) | O(1) | Setting it opens the file, and every later handshake appends its secrets to it |
 | `SSLContext.check_hostname`, `SSLContext.verify_mode`, `SSLContext.verify_flags`, `SSLContext.options`, `SSLContext.protocol`, `SSLContext.minimum_version`, `SSLContext.maximum_version`, `SSLContext.num_tickets`, `SSLContext.post_handshake_auth`, `SSLContext.security_level`, `SSLContext.hostname_checks_common_name` | O(1) | O(1) | Settings on the context: they change what a later handshake does, not what reading them costs |
+| `copy.copy(context)`, `pickle.dumps(context)` | O(1) | O(1) | Raise `TypeError`: a second context has to be built, and its trust material loaded, again |
 
 ### SSLSocket
 
@@ -76,12 +77,15 @@ below are the methods TLS changes.
 | `SSLSocket.verify_client_post_handshake()` | O(1) | O(1) | Only flags the request. The certificate exchange happens on the next write, and the verification cost lands there |
 | `SSLSocket.unwrap()` | O(1) | O(1) | Exchanges `close_notify` and returns *this* socket with the TLS layer dropped - the same object, reading and writing in the clear from then on |
 | `SSLSocket.shutdown(how)` | O(1) | O(1) | Drops the TLS layer before shutting the socket down, so no `close_notify` is sent and the peer cannot tell a close from a truncation |
+| `with ssl_socket:`, `SSLSocket.__enter__()`, `SSLSocket.close()`, `SSLSocket.__exit__(*args)` | O(1) | O(1) | Enters as the socket itself. Closing it, by either route, sends no `close_notify`, so a peer that wrapped its socket with `suppress_ragged_eofs=False` can raise `SSLEOFError` at the end of the stream. Call `unwrap()` first to send one |
 | `SSLSocket.accept()` | O(1), plus the handshake | O(1) | Accepts, then wraps the new socket with the same context and the server's `do_handshake_on_connect` |
 | `SSLSocket.connect(addr)`, `SSLSocket.connect_ex(addr)` | O(1), plus the handshake | O(1) | The handshake runs here when `do_handshake_on_connect` is set |
 | `SSLSocket.dup()` | O(1) | O(1) | Raises `NotImplementedError`: two file descriptors cannot share one TLS state |
+| `copy.copy(ssl_socket)`, `pickle.dumps(ssl_socket)` | O(1) | O(1) | Raise `TypeError` |
 | `SSLSocket.sendmsg(...)`, `SSLSocket.recvmsg(...)`, `SSLSocket.recvmsg_into(...)` | O(1) | O(1) | Raise `NotImplementedError` so nothing leaves unencrypted by accident |
 | `SSLSocket.sendto(...)`, `SSLSocket.recvfrom(...)`, `SSLSocket.recvfrom_into(...)` | O(1) | O(1) | Raise `ValueError` once the socket is wrapped; they pass through while it is not |
-| `SSLSocket.context`, `SSLSocket.server_side`, `SSLSocket.server_hostname`, `SSLSocket.session`, `SSLSocket.session_reused` | O(1) | O(1) | Attributes of the wrapped connection |
+| `SSLSocket.context`, `SSLSocket.server_side`, `SSLSocket.server_hostname`, `SSLSocket.session_reused` | O(1) | O(1) | Attributes of the wrapped connection |
+| `SSLSocket.session` | O(1); O(k) before Python 3.12.7 and on 3.13.0 | O(1); O(k) before Python 3.12.7 and on 3.13.0 | A new `SSLSession` on every read, or `None` while there is no session. The versions that pay O(k) copy the session, with the peer's certificate in it, on each read and when a connection takes one to replay |
 
 ### SSLObject
 
@@ -100,7 +104,8 @@ has no socket methods at all, so there is no `recv`, `sendall` or `sendfile`.
 | `SSLObject.getpeercert(binary_form=False)` | O(k) | O(k) | A fresh dictionary or DER copy per call |
 | `SSLObject.get_verified_chain()`, `SSLObject.get_unverified_chain()` | O(c·k) | O(c·k) | Python 3.13+ |
 | `SSLObject.shared_ciphers()` | O(q²) | O(q) | Server side only |
-| `SSLObject.context`, `SSLObject.session`, `SSLObject.session_reused`, `SSLObject.server_side`, `SSLObject.server_hostname` | O(1) | O(1) | Attributes of the wrapped connection |
+| `SSLObject.context`, `SSLObject.session_reused`, `SSLObject.server_side`, `SSLObject.server_hostname` | O(1) | O(1) | Attributes of the wrapped connection |
+| `SSLObject.session` | O(1); O(k) before Python 3.12.7 and on 3.13.0 | O(1); O(k) before Python 3.12.7 and on 3.13.0 | As on `SSLSocket` |
 
 ### MemoryBIO
 
@@ -121,6 +126,10 @@ has no socket methods at all, so there is no `recv`, `sendall` or `sendfile`.
 | `SSLSession.id` | O(1) | O(1) | The session identifier as bytes |
 | `SSLSession.time`, `SSLSession.timeout`, `SSLSession.ticket_lifetime_hint` | O(1) | O(1) | When the session was established, and how long it may be reused |
 | `SSLSession.has_ticket` | O(1) | O(1) | Whether the session carries a resumption ticket |
+| `session1 == session2`, `SSLSession.__eq__(other)`, `session1 != session2`, `SSLSession.__ne__(other)` | O(1) | O(1) | Compares `id` alone, so two reads of one connection's `session` are equal while that `id` stands; a new ticket can change it. Any two sessions whose `id` is still empty are equal too, as a TLS 1.3 client's is until it reads the server's first ticket |
+| `session1 < session2`, `SSLSession.__lt__(other)`, `SSLSession.__le__(other)`, `SSLSession.__gt__(other)`, `SSLSession.__ge__(other)` | O(1) | O(1) | Sessions have no order: the methods return `NotImplemented` and the operators raise `TypeError` |
+| `hash(session)` | O(1) | O(1) | Raises `TypeError`, so a session can be a dictionary's value but not its key |
+| `copy.copy(session)`, `pickle.dumps(session)` | O(1) | O(1) | Raise `TypeError` at the default protocol: a session cannot be saved for another process to replay |
 
 ### Certificate and randomness helpers
 
@@ -142,13 +151,13 @@ has no socket methods at all, so there is no `recv`, `sendall` or `sendfile`.
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `ssl.Purpose.SERVER_AUTH`, `ssl.Purpose.CLIENT_AUTH` | O(1) | O(1) | Existing enum members that name an extended key usage |
+| `ssl.Purpose.SERVER_AUTH`, `ssl.Purpose.CLIENT_AUTH` | O(1) | O(1) | Existing enum members that name an extended key usage. `pickle.dumps()` takes one at the default protocol, but `pickle.loads()` then raises `TypeError` |
 | `ssl.Purpose.fromnid(nid)`, `ssl.Purpose.fromname(name)` | O(1) | O(1) | One OpenSSL object lookup, returning a fresh four-field tuple |
 | `Purpose.nid`, `Purpose.shortname`, `Purpose.longname`, `Purpose.oid` | O(1) | O(1) | Named tuple fields |
 | `ssl.DefaultVerifyPaths` | O(1) | O(1) | The named tuple `get_default_verify_paths()` returns |
 | `DefaultVerifyPaths.cafile`, `DefaultVerifyPaths.capath`, `DefaultVerifyPaths.openssl_cafile`, `DefaultVerifyPaths.openssl_capath`, `DefaultVerifyPaths.openssl_cafile_env`, `DefaultVerifyPaths.openssl_capath_env` | O(1) | O(1) | The first two are `None` unless the path exists |
-| `ssl.VerifyMode`, `ssl.VerifyFlags`, `ssl.Options`, `ssl.AlertDescription`, `ssl.SSLErrorNumber` | O(1) | O(1) | Enumerations over the `CERT_*`, `VERIFY_*`, `OP_*`, `ALERT_DESCRIPTION_*` and `SSL_ERROR_*` constants; a lookup returns the member that already exists |
-| `ssl.TLSVersion`, `TLSVersion.SSLv3`, `TLSVersion.TLSv1`, `TLSVersion.TLSv1_1`, `TLSVersion.TLSv1_2`, `TLSVersion.TLSv1_3`, `TLSVersion.MINIMUM_SUPPORTED`, `TLSVersion.MAXIMUM_SUPPORTED` | O(1) | O(1) | The protocol versions `minimum_version` and `maximum_version` take - wire versions, plus the two sentinels - not the `PROTOCOL_*` selectors |
+| `ssl.VerifyMode`, `ssl.VerifyFlags`, `ssl.Options`, `ssl.AlertDescription`, `ssl.SSLErrorNumber` | O(1) | O(1) | Enumerations over the `CERT_*`, `VERIFY_*`, `OP_*`, `ALERT_DESCRIPTION_*` and `SSL_ERROR_*` constants; a lookup returns the member that already exists. `Options` and `VerifyFlags` are `IntFlag` classes and the rest `IntEnum`. Members compare, hash and format as their numbers, so `str(ssl.CERT_REQUIRED)` is `'2'` where `ssl.CERT_REQUIRED.name` is `'CERT_REQUIRED'`. [The `enum` page](enum.md) prices their operators and other dunder methods |
+| `ssl.TLSVersion`, `TLSVersion.SSLv3`, `TLSVersion.TLSv1`, `TLSVersion.TLSv1_1`, `TLSVersion.TLSv1_2`, `TLSVersion.TLSv1_3`, `TLSVersion.MINIMUM_SUPPORTED`, `TLSVersion.MAXIMUM_SUPPORTED` | O(1) | O(1) | The protocol versions `minimum_version` and `maximum_version` take - wire versions, plus the two sentinels - not the `PROTOCOL_*` selectors. An `IntEnum` too, so members order by number, and both sentinels are negative: `MAXIMUM_SUPPORTED` is less than every wire version |
 | `ssl.CERT_NONE`, `ssl.CERT_OPTIONAL`, `ssl.CERT_REQUIRED` | O(1) | O(1) | Values for `SSLContext.verify_mode` |
 | `ssl.PROTOCOL_TLS_CLIENT`, `ssl.PROTOCOL_TLS_SERVER`, `ssl.PROTOCOL_TLS`, `ssl.PROTOCOL_SSLv23`, `ssl.PROTOCOL_TLSv1`, `ssl.PROTOCOL_TLSv1_1`, `ssl.PROTOCOL_TLSv1_2` | O(1) | O(1) | Only the first two are current; the rest are deprecated since 3.10. `ssl.PROTOCOL_SSLv3` exists only where OpenSSL was built with SSLv3 |
 | `ssl.OP_ALL`, `ssl.OP_NO_TLSv1_3`, `ssl.OP_NO_TICKET`, `ssl.OP_NO_COMPRESSION`, `ssl.OP_NO_RENEGOTIATION`, `ssl.OP_CIPHER_SERVER_PREFERENCE`, `ssl.OP_SINGLE_DH_USE`, `ssl.OP_SINGLE_ECDH_USE`, `ssl.OP_ENABLE_MIDDLEBOX_COMPAT`, `ssl.OP_ENABLE_KTLS`, `ssl.OP_IGNORE_UNEXPECTED_EOF`, `ssl.OP_LEGACY_SERVER_CONNECT`, and the rest of the `OP_NO_*` family | O(1) | O(1) | Bit flags for `SSLContext.options`; they change what a handshake does, not what setting them costs. `OP_IGNORE_UNEXPECTED_EOF` arrived in 3.10 and `OP_ENABLE_KTLS` and `OP_LEGACY_SERVER_CONNECT` in 3.12. The first two also need an OpenSSL that defines them |
@@ -165,6 +174,7 @@ has no socket methods at all, so there is no `recv`, `sendall` or `sendfile`.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `ssl.SSLError` | O(1) | O(1) | An `OSError` subclass raised for any OpenSSL failure |
+| `str(error)`, `SSLError.__str__()` | O(1); O(a) without a `strerror` string | O(1); O(a) without a `strerror` string | a = characters in the arguments. Returns `strerror` itself, without the `[Errno n]` an `OSError` puts first; a failed verification's text includes its `verify_message`. An error raised with a message alone, as by `MemoryBIO.write()` after `write_eof()`, has no `strerror` and shows its `args` tuple |
 | `SSLError.library`, `SSLError.reason` | O(1) | O(1) | Short strings naming the OpenSSL submodule and error |
 | `ssl.SSLCertVerificationError`, `ssl.CertificateError` | O(1) | O(1) | The same class under two names; raised when the chain does not verify |
 | `SSLCertVerificationError.verify_code`, `SSLCertVerificationError.verify_message` | O(1) | O(1) | OpenSSL's numeric verification result and its text |
@@ -436,6 +446,8 @@ assert len(der) > 0
   `OP_IGNORE_UNEXPECTED_EOF` and `SSLContext.security_level` are new
 - **Python 3.12+**: `ssl.wrap_socket()`, `ssl.match_hostname()` and `ssl.RAND_pseudo_bytes()` are
   gone; `OP_LEGACY_SERVER_CONNECT` and `OP_ENABLE_KTLS` are new
+- **Python 3.12.7+, except 3.13.0**: Reading `session`, or handing one to a new
+  connection, is O(1) rather than O(k)
 - **Python 3.13+**: `get_verified_chain()` and `get_unverified_chain()` are added, TLS-PSK arrives
   with `set_psk_client_callback()` and `set_psk_server_callback()`, and `create_default_context()`
   sets `VERIFY_X509_PARTIAL_CHAIN` and `VERIFY_X509_STRICT`

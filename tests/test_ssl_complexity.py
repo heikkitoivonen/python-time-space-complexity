@@ -95,6 +95,36 @@ Measurement scope:
   BIO and then raises `SSLWantReadError` waiting for the peer's answer - and
   `SSLSocket.unwrap()` hands back the same object, now with `version()` of
   `None`.
+* Leaving `with ssl_socket:` sends no `close_notify`. The peer is wrapped with
+  `suppress_ragged_eofs=False`, with `OP_IGNORE_UNEXPECTED_EOF` left unset, so
+  that it can tell the two endings apart: it raises `SSLEOFError` after the
+  block and after a bare `close()`, and returns `b""` after an `unwrap()`. A
+  peer left at the default returns `b""` after the block too. The answers hold
+  for a TCP connection whose closing side has nothing left unread. The client
+  reads one byte before it closes, which also consumes the session tickets:
+  closing a TCP socket with bytes unread can reset the connection, and then
+  the peer raises `ConnectionResetError` in place of either answer. And these
+  tests run over 127.0.0.1 rather than a Unix `socketpair()`, because OpenSSL
+  answers a ragged end with an alert, which a closed Unix peer refuses at once
+  with `BrokenPipeError`.
+* An `SSLContext` and an `SSLSocket` raise `TypeError` from `copy.copy()` and
+  from `pickle.dumps()` at every protocol; an `SSLSession` does at the default
+  one. Protocols 0 and 1 write a session that no version loads back.
+* `SSLSession` equality is settled on the same pair of connections before and
+  after the client reads its tickets: with both ids empty the sessions are
+  equal, and with two different ids they are not, and a session read before
+  its connection's ticket differs from one read after it. Two reads under one
+  id are equal objects that are not the same object.
+* The session copy is observed as the traced peak of one `session` read. It
+  exceeds the length of the peer's DER certificate where `Modules/_ssl.c` has
+  `_ssl_session_dup()`, which is 3.11, 3.12 before 3.12.7 and 3.13.0, and is
+  under 200 bytes elsewhere. The setter `wrap_bio(session=...)` reaches calls
+  the same function on the same versions, read from source.
+* `str()` of an `SSLError` is asserted to be the `strerror` object, on a
+  failed verification and on a constructed error, and to be `str(args)` for
+  the error `MemoryBIO.write()` raises after `write_eof()`.
+* Every member of the five constant enumerations and of `TLSVersion` equals,
+  hashes, prints and formats as its number.
 * `set_npn_protocols()` raises `AttributeError` where OpenSSL has no NPN,
   asserted under the deprecation warning and skipped on a build that still
   has it.
@@ -143,6 +173,11 @@ Not settled here:
   absent from this build, so the constant row covering it is unverified here
   too. `SSLContext.load_default_certs()` reaches the Windows certificate
   stores only on Windows.
+* Copying an `SSLObject`. `copy.copy()` returns a second handle on the same
+  connection, which nothing on the page claims or prices.
+* How the session copy grows. One certificate size is exercised; that the
+  copy is linear in it follows from the encode and decode in
+  `_ssl_session_dup()`.
 * Whether a public-key operation is O(1). The page says so as a cost model:
   key size is fixed per certificate and no caller argument moves it.
 * The handshake's O(c) is observed as the chain length the connection reports,
@@ -187,9 +222,13 @@ Not settled here:
 
 from __future__ import annotations
 
+import copy
+import enum
 import mmap
+import operator
 import os
 import pathlib
+import pickle
 import re
 import socket
 import ssl
@@ -199,7 +238,7 @@ import textwrap
 import threading
 import time
 import tracemalloc
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
 
@@ -375,19 +414,32 @@ class ResidentPeak:
         self._thread.join()
 
 
+def tcp_pair() -> tuple[socket.socket, socket.socket]:
+    """Two ends of a TCP connection over 127.0.0.1."""
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        connecting = socket.create_connection(listener.getsockname(), SOCKET_TIMEOUT)
+        accepted, _address = listener.accept()
+    return accepted, connecting
+
+
 @contextmanager
 def tls_socketpair(
-    server_ctx: ssl.SSLContext, client_ctx: ssl.SSLContext
+    server_ctx: ssl.SSLContext,
+    client_ctx: ssl.SSLContext,
+    server_suppresses_ragged_eofs: bool = True,
+    transport: Callable[[], tuple[socket.socket, socket.socket]] = socket.socketpair,
 ) -> Iterator[tuple[ssl.SSLSocket, ssl.SSLSocket]]:
     """A finished handshake over a socket pair, with the server side in a thread."""
-    left, right = socket.socketpair()
+    left, right = transport()
     left.settimeout(SOCKET_TIMEOUT)
     right.settimeout(SOCKET_TIMEOUT)
     outcome: dict[str, Any] = {}
 
     def serve() -> None:
         try:
-            outcome["socket"] = server_ctx.wrap_socket(left, server_side=True)
+            outcome["socket"] = server_ctx.wrap_socket(
+                left, server_side=True, suppress_ragged_eofs=server_suppresses_ragged_eofs
+            )
         except BaseException as error:  # reported on the main thread below
             outcome["error"] = error
 
@@ -1016,6 +1068,218 @@ class TestSSLSocketOverSocketPair:
             assert not closer.is_alive()
 
 
+class TestClosingSendsNoCloseNotify:
+    """The `with ssl_socket:` row: enters as itself, and closes without a
+    `close_notify`. Only a peer that does not suppress ragged EOFs can tell."""
+
+    @staticmethod
+    def _consume_tickets(client: ssl.SSLSocket, server: ssl.SSLSocket) -> None:
+        """Leave nothing unread on the client, so closing it cannot reset the peer."""
+        server.sendall(b"x")
+        assert client.recv(1) == b"x"
+
+    def test_the_block_enters_as_the_socket_and_closes_it(self, chain_file: pathlib.Path) -> None:
+        with tls_socketpair(
+            server_context(chain_file), client_context(ROOT_CERT), transport=tcp_pair
+        ) as (client, server):
+            self._consume_tickets(client, server)
+            with client as entered:
+                assert entered is client
+                assert client.version() is not None
+
+            assert client.fileno() == -1
+            assert server.recv(1) == b""
+
+    @pytest.mark.parametrize("leave_a_block", [True, False])
+    def test_a_strict_peer_sees_a_ragged_end(
+        self, chain_file: pathlib.Path, leave_a_block: bool
+    ) -> None:
+        with tls_socketpair(
+            server_context(chain_file),
+            client_context(ROOT_CERT),
+            server_suppresses_ragged_eofs=False,
+            transport=tcp_pair,
+        ) as (client, server):
+            self._consume_tickets(client, server)
+            if leave_a_block:
+                with client:
+                    pass
+            else:
+                client.close()
+
+            with pytest.raises(ssl.SSLEOFError):
+                server.recv(1)
+
+    def test_a_strict_peer_sees_a_clean_end_after_unwrap(self, chain_file: pathlib.Path) -> None:
+        with tls_socketpair(
+            server_context(chain_file),
+            client_context(ROOT_CERT),
+            server_suppresses_ragged_eofs=False,
+            transport=tcp_pair,
+        ) as (client, server):
+            self._consume_tickets(client, server)
+            unwrapped: list[socket.socket] = []
+            closer = threading.Thread(target=lambda: unwrapped.append(client.unwrap()))
+            closer.start()
+            try:
+                received = server.recv(1)
+                server.unwrap()
+            finally:
+                closer.join(SOCKET_TIMEOUT)
+
+            assert received == b""
+            assert not closer.is_alive()
+            assert unwrapped == [client]
+
+
+class TestCopyingAndPicklingAreRefused:
+    """The rows that raise `TypeError` for a context, a socket and a session."""
+
+    def test_a_context(self) -> None:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+
+        with pytest.raises(TypeError):
+            copy.copy(context)
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            with pytest.raises(TypeError):
+                pickle.dumps(context, protocol)
+
+    def test_a_socket(self, chain_file: pathlib.Path) -> None:
+        with tls_socketpair(server_context(chain_file), client_context(ROOT_CERT)) as (
+            client,
+            _server,
+        ):
+            with pytest.raises(TypeError):
+                copy.copy(client)
+            for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+                with pytest.raises(TypeError):
+                    pickle.dumps(client, protocol)
+
+    def test_a_session(self, chain_file: pathlib.Path) -> None:
+        connection = handshake(server_context(chain_file), client_context(ROOT_CERT))
+        session = connection.client.session
+        assert session is not None
+
+        with pytest.raises(TypeError, match="cannot pickle"):
+            copy.copy(session)
+        with pytest.raises(TypeError, match="cannot pickle"):
+            pickle.dumps(session)
+        for protocol in (0, 1):
+            data = pickle.dumps(session, protocol)
+            with pytest.raises(TypeError):
+                pickle.loads(data)
+
+
+# `_ssl_session_dup()` is in Modules/_ssl.c up to 3.12.6 and in 3.13.0.
+COPIES_SESSIONS = sys.version_info < (3, 12, 7) or (3, 13) <= sys.version_info < (3, 13, 1)
+
+
+class TestSessionsCompareById:
+    """The SSLSession comparison rows, and what one read of `session` allocates."""
+
+    @staticmethod
+    def _read_tickets(connection: Connection) -> None:
+        with pytest.raises(ssl.SSLWantReadError):
+            connection.client.read(1)
+
+    def test_equality_is_the_id_alone(self, chain_file: pathlib.Path) -> None:
+        server_ctx = server_context(chain_file)
+        first = handshake(server_ctx, client_context(ROOT_CERT))
+        second = handshake(server_ctx, client_context(ROOT_CERT))
+        assert first.client.version() == "TLSv1.3"
+
+        before = first.client.session, second.client.session
+        assert before[0] is not None and before[1] is not None
+        assert before[0].id == before[1].id == b""
+        assert before[0] == before[1] and not before[0] != before[1]
+
+        self._read_tickets(first)
+        self._read_tickets(second)
+        after = first.client.session, second.client.session
+        assert after[0] is not None and after[1] is not None
+        assert after[0].id and after[1].id and after[0].id != after[1].id
+        assert after[0] != after[1] and not after[0] == after[1]
+        assert after[0] != before[0]
+
+        again = first.client.session
+        assert again is not after[0]
+        assert again == after[0]
+
+    def test_there_is_no_session_before_a_handshake(self) -> None:
+        context = client_context(ROOT_CERT)
+        client = context.wrap_bio(ssl.MemoryBIO(), ssl.MemoryBIO(), server_hostname="localhost")
+
+        assert client.session is None
+
+    def test_sessions_have_no_order_and_no_hash(self, chain_file: pathlib.Path) -> None:
+        connection = handshake(server_context(chain_file), client_context(ROOT_CERT))
+        session: Any = connection.client.session
+
+        for name in ("__lt__", "__le__", "__gt__", "__ge__"):
+            assert getattr(session, name)(session) is NotImplemented
+        with pytest.raises(TypeError, match="not supported"):
+            operator.lt(session, session)
+        with pytest.raises(TypeError, match="unhashable"):
+            hash(session)
+
+    @pytest.mark.serial
+    def test_a_read_copies_the_certificate_only_on_older_releases(
+        self, chain_file: pathlib.Path
+    ) -> None:
+        connection = handshake(server_context(chain_file), client_context(ROOT_CERT))
+        certificate = connection.client.getpeercert(True)
+        assert certificate is not None
+
+        def peak() -> int:
+            tracemalloc.start()
+            try:
+                before = tracemalloc.get_traced_memory()[0]
+                session = connection.client.session
+                assert session is not None
+                return tracemalloc.get_traced_memory()[1] - before
+            finally:
+                tracemalloc.stop()
+
+        # The smallest of several, because another thread's allocations count too
+        smallest = min(peak() for _ in range(5))
+        if COPIES_SESSIONS:
+            assert smallest > len(certificate)
+        else:
+            assert smallest < 200 < len(certificate)
+
+
+class TestErrorText:
+    """The `str(error)` row: `strerror` itself, or the arguments without one."""
+
+    def test_a_failed_verification_prints_its_strerror(self, chain_file: pathlib.Path) -> None:
+        with pytest.raises(ssl.SSLCertVerificationError) as caught:
+            handshake(server_context(chain_file), ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
+
+        assert str(caught.value) is caught.value.strerror
+        assert caught.value.verify_message
+        assert caught.value.verify_message in str(caught.value)
+
+    def test_no_errno_prefix(self) -> None:
+        assert str(OSError(1, "text")) == "[Errno 1] text"
+        assert str(ssl.SSLError(1, "text")) == "text"
+
+        message = "x" * 100_000
+        assert str(ssl.SSLError(1, message)) is message
+
+    def test_a_message_alone_prints_the_arguments(self) -> None:
+        bio = ssl.MemoryBIO()
+        bio.write_eof()
+        with pytest.raises(ssl.SSLError) as caught:
+            bio.write(b"x")
+
+        assert caught.value.strerror is None
+        assert len(caught.value.args) == 1
+        assert str(caught.value) == str(caught.value.args)
+
+        not_text: Any = b"text"
+        assert str(ssl.SSLError(1, not_text)) == "(1, b'text')"
+
+
 class TestSSLObjectShutdown:
     """`SSLObject.unwrap()` writes `close_notify` and then waits for the peer's."""
 
@@ -1184,6 +1448,42 @@ class TestConstantsAreExistingMembers:
         assert ssl.VerifyFlags(32) is ssl.VerifyFlags.VERIFY_X509_STRICT
         assert ssl.SSLErrorNumber(ssl.SSL_ERROR_WANT_READ) is ssl.SSLErrorNumber.SSL_ERROR_WANT_READ
         assert ssl.AlertDescription(0) is ssl.AlertDescription.ALERT_DESCRIPTION_CLOSE_NOTIFY
+
+    def test_members_stand_for_their_numbers(self) -> None:
+        for flags in (ssl.Options, ssl.VerifyFlags):
+            assert issubclass(flags, enum.IntFlag)
+        for numbers in (ssl.VerifyMode, ssl.AlertDescription, ssl.SSLErrorNumber, ssl.TLSVersion):
+            assert issubclass(numbers, enum.IntEnum)
+
+        for members in (
+            ssl.Options,
+            ssl.VerifyFlags,
+            ssl.VerifyMode,
+            ssl.AlertDescription,
+            ssl.SSLErrorNumber,
+            ssl.TLSVersion,
+        ):
+            assert len(members.__members__) > 0
+            for member in members.__members__.values():
+                number = int(member)
+                assert member == number and hash(member) == hash(number)
+                assert str(member) == format(member) == str(number)
+
+        assert str(ssl.CERT_REQUIRED) == "2"
+        assert ssl.CERT_REQUIRED.name == "CERT_REQUIRED"
+
+    def test_the_version_sentinels_order_below_every_wire_version(self) -> None:
+        sentinels = {ssl.TLSVersion.MINIMUM_SUPPORTED, ssl.TLSVersion.MAXIMUM_SUPPORTED}
+        wire = set(ssl.TLSVersion) - sentinels
+
+        assert max(sentinels) < 0 < min(wire)
+        assert ssl.TLSVersion.MAXIMUM_SUPPORTED < min(wire)
+
+    def test_a_pickled_purpose_does_not_load(self) -> None:
+        data = pickle.dumps(ssl.Purpose.SERVER_AUTH)
+
+        with pytest.raises(TypeError):
+            pickle.loads(data)
 
     def test_purpose_lookups_return_the_object_identifier(self) -> None:
         assert ssl.Purpose.SERVER_AUTH.oid == "1.3.6.1.5.5.7.3.1"
