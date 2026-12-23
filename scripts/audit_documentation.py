@@ -466,6 +466,7 @@ DUNDER_MODULES = {
     "queue",
     "quopri",
     "random",
+    "re",
     "readline",
     "reprlib",
     "resource",

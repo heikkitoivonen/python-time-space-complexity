@@ -45,6 +45,12 @@ such as `(?:ab)*`, which records each iteration.
 | `Pattern.split(string, maxsplit=0)` | O(s + m + k·c + g) | O(m + k·c + g) | k + 1 pieces, plus c group strings per match when the pattern captures |
 | `Pattern.pattern`, `Pattern.flags`, `Pattern.groups` | O(1) | O(1) | Stored with the compiled pattern |
 | `Pattern.groupindex` | O(1) | O(1) | The name-to-number mapping, returned without copying it |
+| `pattern1 == pattern2`, `Pattern.__eq__(other)`, `pattern1 != pattern2`, `Pattern.__ne__(other)` | O(n); O(1) for the same object | O(1) | Equal when the text and the flags are, so compiling again after `re.purge()` gives an equal `Pattern`; `(?:a)` and `a` are not equal |
+| `hash(pattern)`, `Pattern.__hash__()` | O(n) | O(1) | Not cached: every dictionary or set lookup keyed by a `Pattern` pays it |
+| `pattern1 < pattern2`, `Pattern.__lt__(other)`, `Pattern.__le__(other)`, `Pattern.__gt__(other)`, `Pattern.__ge__(other)` | O(1) | O(1) | Patterns have no order: the methods return `NotImplemented` and the operators raise `TypeError` |
+| `repr(pattern)`, `Pattern.__repr__()` | O(n) | O(n) | Shows at most 200 characters of the pattern's own `repr()`, which is built in full first, and the flags except a `str` pattern's default `re.UNICODE` |
+| `copy.copy(pattern)`, `Pattern.__copy__()`, `copy.deepcopy(pattern)`, `Pattern.__deepcopy__(memo)` | O(1) | O(1) | Returns the pattern itself |
+| `pickle.dumps(pattern)` | O(n) | O(n) | Stores the text and the flags, not the compiled program, so `pickle.loads()` costs `re.compile` |
 
 ### Module-level functions
 
@@ -62,12 +68,15 @@ such as `(?:ab)*`, which records each iteration.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `Match.start([group])`, `Match.end([group])`, `Match.span([group])` | O(1) | O(1) | Positions the match already holds |
-| `Match.group([group1, ...])`, `match[group]` | O(g) | O(g) | Copies the text out of the subject; a group spanning the whole of an exact `str` or `bytes` subject returns the subject itself. q arguments return a tuple, O(q + g) |
+| `Match.group([group1, ...])`, `match[group]`, `Match.__getitem__(group)` | O(g) | O(g) | Copies the text out of the subject; a group spanning the whole of an exact `str` or `bytes` subject returns the subject itself. Two or more arguments to `group()`, q of them, return a tuple, O(q + g) |
 | `Match.groups(default=None)` | O(c + g) | O(c + g) | One copy per capturing group |
 | `Match.groupdict(default=None)` | O(c + g) | O(c + g) | The same copies, keyed by name, for the named groups only |
 | `Match.expand(template)` | O(t + g) | O(t + g) | The template's text plus the groups it refers to |
 | `Match.pos`, `Match.endpos`, `Match.lastindex`, `Match.lastgroup`, `Match.re` | O(1) | O(1) | Stored with the match |
 | `Match.string` | O(1) | O(1) | The subject itself, not a copy: a live match keeps the whole subject alive |
+| `repr(match)`, `Match.__repr__()` | O(g) | O(g) | g = characters in the matched text. Shows the span and at most 50 characters of that text's `repr()`, which is built in full first |
+| `copy.copy(match)`, `Match.__copy__()`, `copy.deepcopy(match)`, `Match.__deepcopy__(memo)` | O(1) | O(1) | Returns the match itself, sharing its subject |
+| `pickle.dumps(match)` | O(1) | O(1) | Raises `TypeError` at the default protocol: a `Match` cannot be pickled |
 
 ### Flags and exceptions
 
@@ -75,8 +84,9 @@ such as `(?:ab)*`, which records each iteration.
 |-----------|------|-------|-------|
 | `re.ASCII`, `re.IGNORECASE`, `re.LOCALE`, `re.MULTILINE`, `re.DOTALL`, `re.VERBOSE`, `re.UNICODE`, `re.DEBUG` | O(1) | O(1) | With the one-letter aliases `re.A`, `re.I`, `re.L`, `re.M`, `re.S`, `re.X`, `re.U` |
 | `re.NOFLAG` | O(1) | O(1) | Python 3.11+ |
-| `re.RegexFlag` | O(1) | O(1) | The `enum.IntFlag` the constants belong to |
+| `re.RegexFlag` | O(1) | O(1) | The `enum.IntFlag` the constants belong to. `str()` gives names, as `repr()` does, such as `re.IGNORECASE\|re.MULTILINE`. [The `enum` page](enum.md) prices its operators and other dunders |
 | `re.Pattern`, `re.Match` | O(1) | O(1) | The types `compile()` and the matching methods return |
+| `re.Pattern[str]`, `Pattern.__class_getitem__(item)`, `re.Match[str]`, `Match.__class_getitem__(item)` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
 | `re.error`, `re.PatternError` | O(1) | O(1) | Raised by `compile()` for an invalid pattern; `PatternError` is the Python 3.13+ name, `error` an alias |
 | `PatternError.msg`, `PatternError.pattern`, `PatternError.pos`, `PatternError.lineno`, `PatternError.colno` | O(1) | O(1) | Filled in when the error is raised; before 3.13 the class is `error`, as `error.msg`, `error.pattern`, `error.pos`, `error.lineno` and `error.colno` |
 
