@@ -242,6 +242,8 @@ DUNDER_MODULES = {
     "atexit",
     "audioop",
     "base64",
+    "bdb",
+    "binascii",
     "csv",
     "builtins",
 }

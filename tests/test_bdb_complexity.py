@@ -81,7 +81,9 @@ Measurement scope:
   1,000-key dict or set return value while comparing no list items.
 * The `Breakpoint` rows are asserted by numbering, registry membership,
   `bpformat()` text, `bpprint()` output, `enable()`/`disable()` and the
-  attributes `effective()` updates. `do_clear()` raises
+  attributes `effective()` updates. `str()` of a disabled, temporary,
+  conditional breakpoint with an ignore count and five hits is exactly
+  `breakpoint N at file:line`, with `bpformat()` patched to raise. `do_clear()` raises
   `NotImplementedError`, the `user_*` methods return `None`, and on 3.14
   `disable_current_event()` and `restart_events()` return `None` under the
   default backend. `runeval()` returns the expression's value.
@@ -1149,7 +1151,8 @@ class TestEffectiveWalksTheLine:
 
 class TestBreakpointObjects:
     """`bdb.Breakpoint(...)` | O(1): numbered in order and entered in both
-    shared registries; `bpformat()` and `bpprint()` describe it."""
+    shared registries; `bpformat()` and `bpprint()` describe it, and
+    `str(bp)` | O(1) gives only its number and `file:line`."""
 
     def test_numbering_and_registries(self) -> None:
         first = bdb.Breakpoint(FAKE_FILE, 3)
@@ -1179,6 +1182,19 @@ class TestBreakpointObjects:
         assert "stop only if x > 1" in text
         assert "ignore next 2 hits" in text
         assert "already hit 1 time" in text
+
+    def test_str_gives_the_number_and_location_only(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        breakpoint_ = bdb.Breakpoint(FAKE_FILE, 3, temporary=True, cond="x > 1", funcname="f")
+        breakpoint_.disable()
+        breakpoint_.ignore = 2
+        breakpoint_.hits = 5
+
+        def refuse(self: bdb.Breakpoint) -> str:
+            raise AssertionError("str() went through bpformat()")
+
+        monkeypatch.setattr(bdb.Breakpoint, "bpformat", refuse)
+
+        assert str(breakpoint_) == f"breakpoint 1 at {FAKE_FILE}:3"
 
 
 class TestStackInspection:
