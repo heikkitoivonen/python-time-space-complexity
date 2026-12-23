@@ -433,6 +433,8 @@ DUNDER_MODULES = {
     "opcode",
     "operator",
     "optparse",
+    "os",
+    "os.path",
     "ossaudiodev",
     "pathlib",
     "pathlib.types",
@@ -440,6 +442,8 @@ DUNDER_MODULES = {
     "pickletools",
     "pipes",
     "platform",
+    "posix",
+    "posixpath",
     "builtins",
 }
 # A class's own row prices its construction, and __annotate__ is annotation metadata.
