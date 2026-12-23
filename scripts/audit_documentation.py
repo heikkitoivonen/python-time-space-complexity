@@ -341,6 +341,7 @@ DUNDER_MODULES = {
     "fnmatch",
     "fractions",
     "ftplib",
+    "functools",
     "gc",
     "genericpath",
     "getopt",
@@ -373,6 +374,7 @@ RETURNED_TYPES = {
         "contextlib._AsyncGeneratorContextManager",
         "_AsyncGeneratorContextManager",
     ),
+    "functools.lru_cache": ("functools._lru_cache_wrapper", "lru_cache"),
 }
 # POSIX start methods read os.WNOHANG at import, so on Windows they raise
 # AttributeError rather than ImportError; they are unavailable there, not broken.

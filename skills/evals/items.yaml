@@ -728,7 +728,7 @@
   case: average
   time: {key: "O(a + m)", accept: ["O(m + a)"]}
   space: {key: "O(a + m)", accept: ["O(m + a)"]}
-  source: {page: docs/stdlib/functools.md, row: "| Calling a cached function, hit | O(a + m) | O(a + m) |"}
+  source: {page: docs/stdlib/functools.md, row: "| Calling a cached function, hit, `lru_cache.__call__(*args, **keywords)` | O(a + m) | O(a + m) |"}
 
 - id: defaultdict-missing-key
   stratum: common
