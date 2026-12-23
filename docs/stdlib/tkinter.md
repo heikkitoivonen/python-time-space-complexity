@@ -18,7 +18,8 @@ Widget options reach Tk through one routine that rebuilds the argument tuple onc
 | `Tk.readprofile(baseName, className)` | O(F + f) | O(F) | Sources the two `.tcl` files and `exec`s the two `.py` files, in a namespace holding every `tkinter` name |
 | `Tk.destroy()` | O(d + c + n) | O(d) | Destroys every descendant first, c and n counted over the whole tree and a copy of each children list held on the way down, and forgets the default root if this was it |
 | `Tk.report_callback_exception(exc, val, tb)` | O(depth) | O(depth) | Prints the traceback to stderr and stores it in the `sys.last_*` attributes; every exception but SystemExit that a callback raises ends here, not in the caller |
-| `Tk.tk` / `Tk.master` / `Tk.children` | O(1) | O(1) | The interpreter object, `None`, and the dict of direct children by name; attributes `Tk` lacks are looked up on `Tk.tk` |
+| `Tk.tk` / `Tk.master` / `Tk.children` | O(1) | O(1) | The interpreter object, `None`, and the dict of direct children by name |
+| `root.name`, `Tk.__getattr__(name)` | O(1) | O(1) | Only for a name `Tk` lacks: looked up on `Tk.tk`, so `root.call(...)` is `root.tk.call(...)`, with AttributeError if it is missing there too. Other widgets forward nothing |
 | `mainloop()` / `Misc.mainloop()` | O(w + e·(f + c) + D) | O(1) | Dispatches events until `quit()` or the last window closes; an `after` callback also deletes its command when it runs. The module function needs a default root |
 | `Misc.quit()` | O(1) | O(1) | Sets a flag the loop checks after the current event |
 | `Misc.update()` | O(e·(f + c) + D) | O(1) | Runs every pending event, timer and idle callback, then returns; the idle work includes the pending relayout and redraw |
@@ -69,9 +70,11 @@ Widget options reach Tk through one routine that rebuilds the argument tuple onc
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `Misc.configure(**k)` / `Misc.config()` / `Misc.__setitem__` | O(k² + t·f) | O(k) | Applies k options in one Tk call; each callable value registers a command that lives until the widget is destroyed, and a `variable` or `textvariable` is read at once, firing its traces |
-| `Misc.configure()` / `Misc.keys()` | O(o) | O(o) | Tk returns every option's specification; `keys()` keeps the names |
-| `Misc.cget(key)` / `Misc.__getitem__` | O(m) | O(m) | The value's m characters, converted |
+| `Misc.configure(**k)` / `Misc.config(**k)` / `widget[key] = value`, `Misc.__setitem__()` | O(k² + t·f) | O(k) | Applies k options in one Tk call, where item assignment makes a call per option; each callable value registers a command that lives until the widget is destroyed, and a `variable` or `textvariable` is read at once, firing its traces |
+| `Misc.configure()` / `Misc.config()` / `Misc.keys()` | O(o) | O(o) | Tk returns every option's specification; `keys()` keeps the names |
+| `Misc.cget(key)` / `widget[key]`, `Misc.__getitem__()` | O(m) | O(m) | One Tk call per read; the value's m characters, converted. Iterating a widget or testing `key in widget` raises TypeError; `keys()` lists the options |
+| `str(widget)`, `Misc.__str__()` | O(1) | O(1) | The stored path name, `.` for a `Tk`, with no Tk call |
+| `repr(widget)`, `Misc.__repr__()` | O(m) | O(m) | The class and the path name's m characters, with no Tk call |
 | `Misc.nametowidget(name)` | O(p) | O(p) | Splits the name, then one dict lookup per component from the root or from this widget |
 | `Misc.winfo_children()` | O(n·p) | O(n) | Asks Tk for the child names and resolves each from the root, skipping ones Tk owns such as menus |
 | `Misc.winfo_x()` / `Misc.winfo_y()` / `Misc.winfo_width()` / `Misc.winfo_height()` / `Misc.winfo_reqwidth()` / `Misc.winfo_reqheight()` / `Misc.winfo_geometry()` / `Misc.winfo_vrootx()` / `Misc.winfo_vrooty()` / `Misc.winfo_vrootwidth()` / `Misc.winfo_vrootheight()` | O(1) | O(1) | Read from the window record; a size is 1 until the widget is mapped and `update_idletasks()` has run |
@@ -118,7 +121,9 @@ Widget options reach Tk through one routine that rebuilds the argument tuple onc
 | `Variable.trace_remove(mode, cbname)` | O(t² + c) | O(t) | Removes the trace, whose mode list must be the one given to `trace_add()` or nothing is removed, then lists the remaining traces at `trace_info()`'s cost before deleting the command |
 | `Variable.trace_info()` | O(t²) | O(t) | Tcl restarts its walk of the trace list for each trace it reports; t is rarely more than one |
 | `Variable.trace_variable(mode, callback)` / `Variable.trace()` / `Variable.trace_vdelete(mode, cbname)` / `Variable.trace_vinfo()` | O(t² + c) | O(t) | The same three operations through Tcl's old `trace variable` interface; deprecated in Python 3.14, and Tcl 9 dropped the interface, so under it they raise TclError |
-| `del` a variable | O(c + t·f) | O(1) | Unsets the Tcl variable, firing its unset traces, and deletes the trace commands it registered, so a variable a widget still uses must be kept alive by the caller |
+| `str(var)`, `Variable.__str__()` | O(1) | O(1) | The stored name of the Tcl variable, not its value |
+| `var == other`, `Variable.__eq__()` | O(m) | O(1) | Compares the names, m characters, the class names and the interpreters, never the values; variables are unhashable |
+| `del var`, `Variable.__del__()` | O(c + t·f) | O(1) | When the last reference goes: unsets the Tcl variable, firing its unset traces, and deletes the trace commands it registered, so a variable a widget still uses must be kept alive by the caller |
 
 ### Widgets
 
@@ -134,6 +139,7 @@ Widget options reach Tk through one routine that rebuilds the argument tuple onc
 | `Scale.set(value)` | O(t·f) | O(1) | Writes the linked variable, firing its traces |
 | `Scrollbar.get()` / `Scrollbar.set(first, last)` / `Scrollbar.activate()` / `Scrollbar.delta(dx, dy)` / `Scrollbar.fraction(x, y)` / `Scrollbar.identify(x, y)` | O(1) | O(1) | `set()` is what a scrolled widget calls on every view change, so it is the one to keep cheap |
 | `OptionMenu(master, variable, value, *values, command)` | O(n²) | O(n) | A menubutton plus a menu built by one `add_command()` per value, each copying the entry array and registering a command; `name=` is accepted from Python 3.14 |
+| `option_menu[key]`, `OptionMenu.__getitem__()` | O(m) | O(m) | `'menu'` returns the `Menu` object itself with no Tk call; every other option is read as `Misc.__getitem__()` reads it |
 | `OptionMenu.destroy()` | O(d + c) | O(1) | The menu is a child, so the widget row covers it |
 
 ### Entry and Spinbox
@@ -239,14 +245,16 @@ Widget options reach Tk through one routine that rebuilds the argument tuple onc
 |-----------|------|-------|-------|
 | `Image(imgtype, name, cnf, master, **k)` | O(k²) | O(k) | Names default to `pyimage<n>` from a class counter; the same quadratic option marshalling as widgets |
 | `PhotoImage(file=path)` / `PhotoImage(data=bytes)` / `BitmapImage(file=path)` | O(P) | O(P) | Decodes the whole image of P pixels into Tk's 32-bit buffer, whatever the file's depth, or the bitmap into one bit per pixel |
-| `Image.configure(**k)` / `Image.__setitem__` / `Image.__getitem__` / `PhotoImage.cget(option)` | O(k²) | O(k) | `file=` or `data=` reloads the image, O(P) |
+| `Image.configure(**k)` / `image[key] = value`, `Image.__setitem__()` | O(k²) | O(k) | `file=` or `data=` reloads the image, O(P) |
+| `image[key]`, `Image.__getitem__()` / `PhotoImage.cget(option)` | O(m) | O(m) | One Tk call; the value's m characters, or on a `BitmapImage` the option's whole specification, its name and default included |
+| `str(image)`, `Image.__str__()` | O(1) | O(1) | The stored image name |
 | `Image.height()` / `Image.width()` / `Image.type()` / `PhotoImage.get(x, y)` / `PhotoImage.transparency_get(x, y)` / `PhotoImage.transparency_set(x, y, boolean)` | O(1) | O(1) | |
 | `PhotoImage.blank()` | O(P) | O(1) | Clears every pixel to transparent |
 | `PhotoImage.copy(from_coords, zoom, subsample)` / `PhotoImage.zoom(x, y)` / `PhotoImage.subsample(x, y)` / `PhotoImage.copy_replace(source, **k)` | O(P) | O(P) | P is the destination's pixel count; the first three create a new image, `copy_replace()` and the keyword arguments are Python 3.13+ |
 | `PhotoImage.put(data, to)` | O(m + P) | O(P) | m pixels given as rows of colour names; a region outside the image grows it to P pixels |
 | `PhotoImage.read(filename, format, **k)` / `PhotoImage.write(filename, format, from_coords)` | O(P) | O(P) | `read()`, and `write()`'s `background` and `grayscale`, are Python 3.13+ |
 | `PhotoImage.data(format, from_coords, **k)` | O(P) | O(P) | Python 3.13+; the image encoded, a tuple of row strings for the default format |
-| `del` an image | O(m) | O(1) | Deletes the Tk image and tells each of the m widgets and canvas items showing it, which go blank, so keep a reference |
+| `del image`, `Image.__del__()` | O(m) | O(1) | When the last reference goes: deletes the Tk image and tells each of the m widgets and canvas items showing it, which go blank. A widget's `image` option holds only the name, so keep a reference |
 
 ### Event, EventType and CallWrapper
 
@@ -254,8 +262,11 @@ Widget options reach Tk through one routine that rebuilds the argument tuple onc
 |-----------|------|-------|-------|
 | `Event.serial` / `Event.num` / `Event.focus` / `Event.height` / `Event.width` / `Event.keycode` / `Event.state` / `Event.time` / `Event.x` / `Event.y` / `Event.x_root` / `Event.y_root` / `Event.char` / `Event.send_event` / `Event.keysym` / `Event.keysym_num` / `Event.type` / `Event.widget` / `Event.delta` | O(1) | O(1) | Filled in once per delivered event from Tk's substitutions whether or not the handler reads them, except `focus` and `send_event`, which are left unset when Tk supplies no boolean; `widget` is looked up by path name, O(p), and `type` is an `EventType` |
 | `Event.detail` / `Event.user_data` | O(1) | O(1) | Python 3.15+. Filled from the same substitution: `user_data` is a virtual event's data and `detail` the detail string of any other event, with the one that does not apply set to `'??'` |
-| `EventType` | O(1) | O(1) | A `str` enum of the numeric event type codes |
-| `CallWrapper(func, subst, widget)` | O(f) | O(1) | What every registered command runs: `subst` then `func`, with any exception but SystemExit sent to `report_callback_exception()` rather than raised |
+| `repr(event)`, `Event.__repr__()` | O(m) | O(m) | The event type and, from a fixed set of fields that leaves out `widget` and `time`, those Tk supplied, m characters in all |
+| `Event[Widget]`, `Event.__class_getitem__()` | O(1) | O(1) | Python 3.14+; a generic alias for annotations |
+| `EventType` | O(1) | O(1) | A `StrEnum` of the numeric event type codes, so `str(EventType.KeyPress)` is `'2'`. [The `enum` page](enum.md) prices its dunder methods |
+| `CallWrapper(func, subst, widget)` | O(1) | O(1) | Stores the three |
+| `wrapper(*args)`, `CallWrapper.__call__()` | O(f) | O(1) | What every registered command runs: `subst` if there is one, then `func`, with any exception but SystemExit sent to `report_callback_exception()` rather than raised |
 
 ### tkinter.ttk
 
@@ -274,6 +285,7 @@ Widget options reach Tk through one routine that rebuilds the argument tuple onc
 | `ttk.LabeledScale(master, variable, from_, to)` / `ttk.LabeledScale.value` | O(t·f) | O(1) | A frame, a scale, a label and one write trace on the variable; `value` reads or writes that variable, firing its traces |
 | `ttk.LabeledScale.destroy()` | O(t² + c + d) | O(t) | Removes its trace at `trace_remove()`'s cost, then destroys the three widgets |
 | `ttk.OptionMenu(master, variable, default, *values)` / `ttk.OptionMenu.set_menu(default, *values)` / `ttk.OptionMenu.destroy()` | O(n²) | O(n) | `set_menu()` deletes every entry and adds one radiobutton per value to a classic `Menu`, each add copying its entry array; `name=` is accepted from Python 3.14 |
+| `option_menu[key]`, `ttk.OptionMenu.__getitem__()` | O(m + p) | O(m + p) | One Tk call; `'menu'` is resolved from the path name it returns to the `Menu` object |
 | `ttk.Notebook.add(child, **k)` / `ttk.Notebook.insert(pos, child, **k)` / `ttk.Notebook.forget(tab_id)` / `ttk.Notebook.hide(tab_id)` / `ttk.Notebook.index(tab_id)` / `ttk.Notebook.select(tab_id)` / `ttk.Notebook.tab(tab_id, **k)` / `ttk.Notebook.identify(x, y)` | O(n + k) | O(k) | Tabs are an array Tk searches and shifts |
 | `ttk.Notebook.tabs()` / `ttk.Notebook.enable_traversal()` | O(n) | O(n) | `enable_traversal()` binds the keyboard shortcuts on the toplevel once |
 | `ttk.Panedwindow.insert(pos, child, **k)` / `ttk.Panedwindow.forget(pane)` / `ttk.Panedwindow.pane(pane, **k)` / `ttk.Panedwindow.sashpos(index, newpos)` | O(n + k) | O(k) | |
@@ -301,14 +313,18 @@ Widget options reach Tk through one routine that rebuilds the argument tuple onc
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `font.Font(root, font, name, exists, **k)` | O(k) | O(1) | One named Tk font, `font<n>` from a class counter; `font=` copies the actual attributes of an existing font first, `exists=True` checks the name against every named font, O(fonts) |
-| `font.Font.actual(option)` / `font.Font.config(**k)` / `font.Font.configure()` / `font.Font.metrics(*options)` | O(o) | O(o) | `actual()` and `metrics()` with no arguments return every attribute, which forces the font to be loaded from the system the first time |
-| `font.Font.cget(option)` / `font.Font.__getitem__` / `font.Font.__setitem__` | O(1) | O(1) | |
+| `font.Font(root, font, name, exists, **k)` | O(k + fonts) | O(k + fonts) | One named Tk font, `font<n>` from a class counter, checked against every font in use; `font=` copies the o attributes of a font given by name or description first, and `exists=True` lists every named font to find the name instead of creating one |
+| `font.Font.configure(**k)` / `font.Font.config(**k)` / `font[key] = value`, `font.Font.__setitem__()` | O(k + fonts) | O(k) | One Tk call. When a widget uses the font, Tk checks every font in use for it and recomputes all W widgets at the next idle |
+| `font.Font.configure()` / `font.Font.actual(option)` / `font.Font.metrics(*options)` | O(o) | O(o) | With no arguments, return every attribute or metric; `actual()` and `metrics()` force the font to be loaded from the system the first time |
+| `font.Font.cget(option)` / `font[key]`, `font.Font.__getitem__()` | O(1) | O(1) | One Tk call per read |
+| `str(font)`, `font.Font.__str__()` | O(1) | O(1) | The stored font name |
+| `repr(font)`, `font.Font.__repr__()` | O(m) | O(m) | The class and the name's m characters |
+| `font == other`, `font.Font.__eq__()` | O(m) | O(1) | Compares the names, m characters, and the interpreters, so a `copy()` is unequal to its source; fonts are unhashable |
 | `font.Font.measure(text)` | O(m) | O(1) | Lays out the m characters |
-| `font.Font.copy()` | O(o) | O(o) | A new named font from `actual()` |
+| `font.Font.copy()` | O(o + fonts) | O(o) | A new named font with this one's attributes |
 | `font.families()` / `font.names()` | O(m) | O(m) | Every family the display offers, or every named font in the interpreter |
 | `font.nametofont(name, root)` | O(fonts) | O(fonts) | Wraps an existing named font without copying it, after checking the name against every named font |
-| `del` a font | O(1) | O(1) | Deletes the named font if this object created it; Tk keeps the font alive while widgets still use it, the name is just gone for new ones |
+| `del font`, `font.Font.__del__()` | O(1) | O(1) | When the last reference goes: deletes the named font if this object created it, so not one from `nametofont()`. Tk keeps the font for the widgets using it, though `names()` no longer lists it |
 
 ### tkinter.tix
 
@@ -318,7 +334,8 @@ Python 3.12 and earlier; removed in 3.13. Importing `tkinter.tix` warns `Depreca
 |-----------|------|-------|-------|
 | `tix.Tk(screenName, baseName, className)` | O(F + f) | O(F) | `Tk()`, then `package require Tix` |
 | `tix.Balloon()` / `tix.ButtonBox()` / `tix.CheckList()` / `tix.ComboBox()` / `tix.Control()` / `tix.DirList()` / `tix.DirSelectBox()` / `tix.DirSelectDialog()` / `tix.DirTree()` / `tix.ExFileSelectBox()` / `tix.FileEntry()` / `tix.FileSelectBox()` / `tix.HList()` / `tix.InputOnly()` / `tix.LabelEntry()` / `tix.ListNoteBook()` / `tix.Meter()` / `tix.NoteBook()` / `tix.PopupMenu()` / `tix.Select()` / `tix.StdButtonBox()` / `tix.TList()` / `tix.Tree()` | O(k² + t·f) | O(k) | One Tix mega-widget, as the classic widget constructor, plus a Python wrapper for each of its fixed component subwidgets |
-| `tix.Form` | O(k²) | O(k) | The `tixForm` geometry manager; importing `tkinter.tix` adds it to every `tkinter` widget as `form()` |
+| `tix_widget.name`, `tix.TixWidget.__getattr__(name)` | O(1) | O(1) | Only for a name the widget lacks: the component subwidget of that name, AttributeError if there is none |
+| `tix.Form` / `tix.Form.__setitem__(key, value)` | O(k²) | O(k) | The `tixForm` geometry manager; importing `tkinter.tix` adds it to every `tkinter` widget as `form()`, while `widget[key] = value` stays `Misc.__setitem__()` |
 | `tix.tixCommand` | O(1) | O(1) | The mixin behind `tix.Tk`'s `tix_*` methods |
 | `tixCommand.tix_cget(option)` / `tixCommand.tix_option_get(name)` / `tixCommand.tix_addbitmapdir(directory)` / `tixCommand.tix_filedialog(dlgclass)` | O(1) | O(1) | One `tix` command each; `tix_filedialog()` returns the one file dialog Tix shares across the application |
 | `tixCommand.tix_configure(cnf, **k)` | O(k²) | O(k) | The query with no arguments returns every option, O(o) |
@@ -351,7 +368,9 @@ Python 3.12 and earlier; removed in 3.13. Importing `tkinter.tix` warns `Depreca
 | `dialog.Dialog(master, **options)` | O(w + k²) | O(1) | `tk_dialog` blocks in the constructor; `num` holds the button pressed |
 | `dialog.Dialog.destroy()` | O(1) | O(1) | Nothing: the window is gone when the constructor returns |
 | `scrolledtext.ScrolledText(master, **k)` / `scrolledtext.ScrolledText.frame` / `scrolledtext.ScrolledText.vbar` | O(k²) | O(1) | A `Text` in a `Frame` with a `Scrollbar`; the frame's geometry methods are copied onto the widget, so `pack()` and `grid()` manage `frame`, and `vbar` is the scrollbar |
+| `str(scrolled)`, `scrolledtext.ScrolledText.__str__()` | O(1) | O(1) | The path name of `frame`, so a container given the widget takes the scrollbar too; `repr()` shows the text widget's own |
 | `dnd.dnd_start(source, event)` / `dnd.DndHandler(source, event)` | O(1) | O(1) | Binds motion and release on the widget under the pointer; None while a drag is already in progress on that root |
+| `del handler`, `dnd.DndHandler.__del__()` | O(1) | O(1) | Does not end a drag: the root holds the handler until `finish()` or `cancel()` |
 | `dnd.DndHandler.on_motion(event)` | O(p·f) | O(1) | Finds the widget under the pointer and walks up its path calling each `dnd_accept`, then the target's `dnd_enter`, `dnd_leave` or `dnd_motion` |
 | `dnd.DndHandler.on_release(event)` / `dnd.DndHandler.cancel(event)` / `dnd.DndHandler.finish(event, commit)` | O(b + c + f) | O(b) | Unbind the two handlers, restore the cursor, and call the target's `dnd_commit` or `dnd_leave` and the source's `dnd_end` |
 

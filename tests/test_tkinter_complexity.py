@@ -1,6 +1,6 @@
 """Tests for docs/stdlib/tkinter.md.
 
-Lib/tkinter/__init__.py: every widget method is one ``tk.call`` on the
+Lib/tkinter/__init__.py: almost every widget method is one ``tk.call`` on the
 interpreter the root created with ``_tkinter.create``. ``Tk.__init__``
 runs ``readprofile``, which sources ``~/.<className>.tcl`` and
 ``~/.<baseName>.tcl`` and ``exec``s the two matching ``.py`` files unless
@@ -63,7 +63,20 @@ Observation settles every row the interpreter alone can reach:
   original one removes the trace and its command; ``del`` unsets the
   variable and deletes the command; the three ``trace_v*`` methods warn on
   3.14+ and not before, and raise TclError under Tcl 9 and succeed under 8;
-* ``EventType`` is a ``str`` enum, ``ttk.setup_master(x)`` is ``x``,
+* through an interpreter object that records its use, over Tcl procs standing
+  in for the widget, ``image`` and ``font`` commands: ``widget[key]`` is one
+  ``cget`` per read and ``widget[key] = value`` one ``configure`` per option,
+  against one for ``configure()`` with three; iterating a widget and
+  ``key in widget`` raise TypeError; ``str()`` and ``repr()`` of a widget,
+  and ``str()`` and ``==`` of a variable or font, make no call; every widget
+  class shares ``Misc``'s item access, ``__str__`` and ``__repr__`` but the
+  two ``OptionMenu`` classes and ``ScrolledText``; ``Tk`` alone forwards a
+  missing attribute; variables of one name differ by class or interpreter,
+  and variables and fonts are unhashable; a widget's ``image`` option does
+  not keep the image object alive, and dropping it issues ``image delete``;
+  dropping a ``nametofont()`` object deletes nothing; a drag outlives the
+  caller's ``DndHandler`` reference;
+* ``EventType`` is a ``StrEnum``, ``ttk.setup_master(x)`` is ``x``,
   ``ttk.tclobjs_to_py`` converts in place, and the interpreter returns a
   typed int under ``wantobjects``.
 
@@ -71,22 +84,23 @@ The stopwatch tests, on one interpreter each: ``_options``, which every
 widget constructor and ``configure()`` uses, ttk's included, on 1000 and
 4000 options, where the tuple rebuild makes the ratio near 16 and a
 linear formatter would give 4, against ``ttk._format_optdict``, which the
-``Style`` and item methods use, on the same sizes, which stays near 4; ``deletecommand()`` of the last 200 of 5000
-and of 40000 registered commands, near 8 for the list scan; ``register()``
-of 2000 commands on an empty registry and on the 39800 left after those
-deletions, near 1 with the garbage collector paused, since the full registry's
-closures would otherwise be traversed by a collection the measurement triggers; and
-``trace_info()`` and removal of the newest trace on 200, 2000 and 20000
-traces. Each 10x step must cost more than 20x (linear predicts 10x,
-quadratic 100x). Both use the fastest of five samples with cyclic GC
-paused; removal restores the trace outside the timer before the next sample.
-Tcl's ``trace info variable`` restarts its walk of the trace list for
-every trace it reports. Trace modes and callback bodies are held fixed.
+``Style`` and item methods use, on the same sizes, which stays near 4;
+``deletecommand()`` of the last 200 of 5000 and of 40000 registered commands,
+near 8 for the list scan; ``register()`` of 2000 commands on an empty registry
+and on the 39800 left after those deletions, near 1 with the garbage collector
+paused, since the full registry's closures would otherwise be traversed by a
+collection the measurement triggers; and ``trace_info()`` and removal of the
+newest trace on 200, 2000 and 20000 traces. Each 10x step must cost more than
+20x (linear predicts 10x, quadratic 100x). Both use the fastest of five samples
+with cyclic GC paused; removal restores the trace outside the timer before the
+next sample. Tcl's ``trace info variable`` restarts its walk of the trace list
+for every trace it reports. Trace modes and callback bodies are held fixed.
 
 On 3.12 and earlier, ``tkinter.tix`` is imported in a subprocess, since
 importing it appends ``Form`` to ``tkinter.Widget.__bases__`` for the whole
 process: the import warns DeprecationWarning, every widget class gains
-``form()``, and each ``tixCommand`` method but ``tix_configure`` is one
+``form()`` and keeps ``Misc.__setitem__``, a ``TixWidget`` finds a missing
+attribute in ``subwidget_list``, and each ``tixCommand`` method but ``tix_configure`` is one
 ``tix`` command on a recording stand-in for the interpreter.
 ``tix_configure`` is the classic ``configure`` copied, read from
 Lib/tkinter/tix.py. Not settled here: everything Tix does in Tcl - the
@@ -106,16 +120,25 @@ with the selection and item attributes in hash tables keyed by index
 copied on every add (``tkMenu.c``, ``MenuNewEntry``), the text widget in a
 B-tree of lines (``tkTextBTree.c``, ``TkBTreeFindLine``), the treeview in
 a hash table of items whose children are a linked list walked by index,
-with the last child cached for ``END`` (``ttkTreeview.c``, ``EndPosition``), the grid's size and bounding box from a scan of its
-content (``tkGrid.c``, ``SetGridSize``), the paned window in an array
-rebuilt on add (``tkPanedWindow.c``), ``tk_focusNext`` from ``winfo
-children`` at each level (``library/focus.tcl``) and ``flash`` from four
-50 ms sleeps (``tkButton.c``). ``Menu.delete`` and ``Text.dump`` are
-Python code read but not run. Not varied: the option values' types beyond
-strings and one callable, more than one interpreter, and the Tcl side of
-``trace remove``, which is linear in the traces as well.
+with the last child cached for ``END`` (``ttkTreeview.c``, ``EndPosition``),
+the grid's size and bounding box from a scan of its content (``tkGrid.c``,
+``SetGridSize``), the paned window in an array rebuilt on add
+(``tkPanedWindow.c``), ``tk_focusNext`` from ``winfo children`` at each level
+(``library/focus.tcl``), ``flash`` from four 50 ms sleeps (``tkButton.c``),
+creating a font, or configuring one a widget uses, from a walk of the font
+cache that queues one recompute of the window tree if it finds the font there,
+and deleting one from a flag set while its reference count is above zero, which
+``font names`` skips (``tkFont.c``, ``UpdateDependentFonts``,
+``TkDeleteNamedFont``), a deleted image from a walk of its instances
+(``tkImage.c``, ``DeleteImage``) and a bitmap image's option specification from
+``Tk_ConfigureInfo`` (``tkImgBmap.c``). ``Menu.delete`` and ``Text.dump`` are
+Python code read but not run, and a ``subst`` that raises inside
+``CallWrapper`` is not tried. The stopwatch tests do not vary the option
+values' types, the number of interpreters or the Tcl side of ``trace remove``,
+which is linear in the traces as well.
 """
 
+import enum
 import gc
 import importlib
 import inspect
@@ -128,7 +151,9 @@ import textwrap
 import time
 import timeit
 import types
+import typing
 import warnings
+import weakref
 from collections.abc import Callable
 from typing import Any, cast
 
@@ -209,13 +234,81 @@ VERSION_GATED: dict[tuple[str, str, str], tuple[tuple[int, int], str]] = {
     ("tkinter", "Place", "content"): ((3, 15), "Python 3.15+"),
     ("tkinter", "Place", "place_content"): ((3, 15), "Python 3.15+"),
     ("tkinter", "Text", "search_all"): ((3, 15), "Python 3.15+"),
+    ("tkinter", "Event", "__class_getitem__"): ((3, 14), "Python 3.14+"),
 }
+
+PROTOCOL_SPELLING = re.compile(
+    r"del \w+$|(str|repr)\(|\w+\[\w+\]( = value)?$|\w+ == other$|root\.name$|wrapper\("
+)
 
 PY = sys.executable
 FAKE_WIDGET_PROCS = """
     proc frame {name args} { proc $name {args} {} }
     proc destroy {args} { incr ::destroyed }
 """
+
+
+# Stand-ins that remember what they were given: each widget command keeps its
+# options, and ``image`` and ``font`` keep the names created and not deleted.
+RECORDING_PROCS = """
+    proc remember {name args} {
+        foreach {option value} $args { set ::options($name,$option) $value }
+        proc $name {sub args} "dispatch $name \\$sub {*}\\$args"
+        return $name
+    }
+    proc dispatch {name sub args} {
+        if {$sub eq "configure" && [llength $args] > 1} {
+            foreach {option value} $args { set ::options($name,$option) $value }
+        } elseif {$sub eq "cget"} {
+            return $::options($name,[lindex $args 0])
+        }
+    }
+    proc frame args { remember {*}$args }
+    proc label args { remember {*}$args }
+    proc menu args { remember {*}$args }
+    proc menubutton args { remember {*}$args }
+    proc scrollbar args { remember {*}$args }
+    proc text args { remember {*}$args }
+    namespace eval ttk { proc menubutton args { ::remember {*}$args } }
+    proc pack args {}
+    proc bind args {}
+    proc image {sub args} {
+        if {$sub eq "create"} {
+            set name [lindex $args 1]
+            set ::images($name) 1
+            remember $name {*}[lrange $args 2 end]
+        } elseif {$sub eq "delete"} {
+            unset ::images([lindex $args 0])
+        }
+    }
+    proc font {sub args} {
+        set name [lindex $args 0]
+        switch $sub {
+            create { set ::fonts($name) [lrange $args 1 end] }
+            delete { unset ::fonts($name) }
+            names { return [array names ::fonts] }
+            default { if {[llength $args] == 1} { return $::fonts($name) } }
+        }
+    }
+"""
+
+
+class RecordingTk:
+    """An interpreter object that lists every method called on it, one tuple each."""
+
+    def __init__(self, tk: Any) -> None:
+        self._tk = tk
+        self.used: list[tuple[Any, ...]] = []
+
+    def __getattr__(self, name: str) -> Any:
+        method = getattr(self._tk, name)
+
+        def record(*args: Any) -> Any:
+            words = args[0] if len(args) == 1 and isinstance(args[0], tuple) else args
+            self.used.append((name, *words))
+            return method(*args)
+
+        return record
 
 
 def _table_rows() -> list[str]:
@@ -255,14 +348,15 @@ def _parse(span: str) -> tuple[str, str, str | None]:
 def _documented() -> tuple[set[tuple[str, str]], set[tuple[str, str, str]]]:
     """(module, name) pairs and (module, class, member) triples the table names.
 
-    ``del`` is a row about garbage collection, not a name.
+    A protocol row spells its operation before the dunder that implements it,
+    ``str(widget)`` or ``font == other``; those spellings are not names.
     """
     names: set[tuple[str, str]] = set()
     members: set[tuple[str, str, str]] = set()
     for row in _table_rows():
         operation = row.split("|")[1]
         for span in re.findall(r"`([^`]+)`", operation):
-            if span == "del":
+            if PROTOCOL_SPELLING.match(span):
                 continue
             module, owner, member = _parse(span)
             names.add((module, owner))
@@ -321,6 +415,21 @@ def _has_member(module_name: str, owner: str, member: str) -> bool:
 
 def _tcl() -> Any:
     return tkinter.Tcl()
+
+
+def _recording_root() -> Any:
+    """An interpreter with the recording procs, whose ``tk`` lists its use."""
+    root = _tcl()
+    root.tk.eval(RECORDING_PROCS)
+    root.tk = RecordingTk(root.tk)
+    return root
+
+
+def _calls(root: Any, action: Callable[[], object]) -> list[tuple[Any, ...]]:
+    """Everything ``action`` asked of the interpreter."""
+    root.tk.used.clear()
+    action()
+    return list(root.tk.used)
 
 
 def _pending_timers(root: Any) -> tuple[str, ...]:
@@ -685,9 +794,22 @@ class TestAfter:
 
     def test_callwrapper_substitutes_then_calls_and_lets_systemexit_through(self) -> None:
         root = _tcl()
-        wrapper = tkinter.CallWrapper(lambda *args: args, lambda *args: ("subst", *args), root)
+        seen: list[tuple[Any, ...]] = []
 
-        assert wrapper("a", "b") == ("subst", "a", "b")
+        def func(*args: Any) -> str:
+            seen.append(args)
+            return "result"
+
+        def subst(*args: Any) -> tuple[Any, ...]:
+            seen.append(("substituting",))
+            return ("subst", *args)
+
+        wrapper = tkinter.CallWrapper(func, subst, root)
+        assert seen == [], "building the wrapper calls nothing"
+
+        assert wrapper("a", "b") == "result"
+        assert tkinter.CallWrapper(func, None, root)("c") == "result"
+        assert seen == [("substituting",), ("subst", "a", "b"), ("c",)]
 
         def leave() -> None:
             raise SystemExit(3)
@@ -802,10 +924,11 @@ class TestVariables:
 class TestSmallRows:
     def test_eventtype_is_a_str_enum(self) -> None:
         key_press = cast(Any, tkinter.EventType.KeyPress)
-        assert str in tkinter.EventType.__mro__
+        assert issubclass(tkinter.EventType, enum.StrEnum)
         assert key_press.name == "KeyPress"
         assert key_press == "2"
         assert tkinter.EventType("2") is key_press
+        assert str(key_press) == f"{key_press}" == "2"
         event = cast(Any, tkinter.Event())
         event.type = key_press
         event.widget = None
@@ -846,16 +969,267 @@ class TestSmallRows:
             command.tix_getimage("folder")
             command.tix_resetoptions("Gray", "12Point")
             print([args[:2] for args in calls])
+
+            frame = tkinter.Frame.__new__(tkinter.Frame)
+            frame.tk, frame._w = command.tk, ".w"
+            calls.clear()
+            tix.Form.__setitem__(frame, "top", 3)
+            frame["width"] = 4
+            print(calls)
+
+            box = tix.ButtonBox.__new__(tix.ButtonBox)
+            box.subwidget_list = {"ok": frame}
+            print(box.ok is frame, hasattr(box, "cancel"))
             """
         )
         result = subprocess.run([PY, "-c", code], capture_output=True, text=True, check=True)
 
-        warned, mixed, calls = result.stdout.splitlines()
+        warned, mixed, calls, items, subwidgets = result.stdout.splitlines()
         assert warned == "True"
         assert mixed == "True True"
         names = ["cget", "option", "addbitmapdir", "filedialog"]
         names += ["getbitmap", "getimage", "resetoptions"]
         assert calls == repr([("tix", name) for name in names])
+        assert items == repr([("tixForm", ".w", "-top", 3), ((".w", "configure", "-width", 4),)])
+        assert subwidgets == "True False"
+
+
+class TestWidgetProtocols:
+    """The dunder rows of Tk, Misc, OptionMenu and ScrolledText."""
+
+    def test_item_access_is_one_call_per_option(self) -> None:
+        root = _recording_root()
+        frame = tkinter.Frame(root, width=1)
+
+        def write_three() -> None:
+            frame["width"] = 5
+            frame["height"] = 6
+            frame["bd"] = 7
+
+        assert (
+            _calls(root, lambda: (frame["width"], frame["width"]))
+            == [("call", ".!frame", "cget", "-width")] * 2
+        )
+        assert _calls(root, write_three) == [
+            ("call", ".!frame", "configure", "-width", 5),
+            ("call", ".!frame", "configure", "-height", 6),
+            ("call", ".!frame", "configure", "-bd", 7),
+        ]
+        assert _calls(root, lambda: frame.configure(width=5, height=6, bd=7)) == [
+            ("call", ".!frame", "configure", "-width", 5, "-height", 6, "-bd", 7)
+        ]
+        assert frame["width"] == 5
+
+    def test_a_widget_is_neither_iterable_nor_a_container(self) -> None:
+        frame = tkinter.Frame(_recording_root())
+
+        with pytest.raises(TypeError):
+            for _ in frame:
+                pass
+        with pytest.raises(TypeError):
+            assert "width" in frame
+
+    def test_str_is_the_stored_path_and_repr_adds_the_class(self) -> None:
+        root = _recording_root()
+        frame = tkinter.Frame(root)
+
+        assert _calls(root, lambda: (str(frame), repr(frame), str(root), repr(root))) == []
+        assert str(frame) is frame._w
+        assert repr(frame) == "<tkinter.Frame object .!frame>"
+        assert (str(root), repr(root)) == (".", "<tkinter.Tk object .>")
+
+    def test_every_widget_class_shares_the_misc_dunders(self) -> None:
+        """So the Misc rows cover ttk, dialogs and the rest, bar the rows of their own."""
+        own_rows = {
+            ("tkinter", "OptionMenu", "__getitem__"),
+            ("ttk", "OptionMenu", "__getitem__"),
+            ("scrolledtext", "ScrolledText", "__str__"),
+        }
+        different = {
+            (module, name, dunder)
+            for (module, name), cls in _classes().items()
+            if issubclass(cls, tkinter.Misc)
+            for dunder in ("__getitem__", "__setitem__", "__str__", "__repr__")
+            if getattr(cls, dunder) is not getattr(tkinter.Misc, dunder)
+        }
+
+        assert different == own_rows
+
+    def test_only_tk_forwards_missing_attributes_to_the_interpreter(self) -> None:
+        root = _recording_root()
+        frame = tkinter.Frame(root)
+
+        assert not hasattr(tkinter.Misc, "call")
+        assert _calls(root, lambda: root.call("expr", "1+1")) == [("call", "expr", "1+1")]
+        with pytest.raises(AttributeError):
+            getattr(root, "no_such_name")  # noqa: B009
+        with pytest.raises(AttributeError):
+            getattr(frame, "call")  # noqa: B009
+
+    def test_option_menu_item_menu_is_the_menu_object(self) -> None:
+        root = _recording_root()
+        variable = tkinter.StringVar(master=root)
+        classic = tkinter.OptionMenu(root, variable, "a", "b")
+        themed = ttk.OptionMenu(root, variable, "a", "a", "b")
+
+        assert _calls(root, lambda: classic["menu"]) == []
+        assert isinstance(classic["menu"], tkinter.Menu)
+        assert _calls(root, lambda: classic["relief"]) == [
+            ("call", str(classic), "cget", "-relief")
+        ]
+        assert [use for use in _calls(root, lambda: themed["menu"]) if use[0] == "call"] == [
+            ("call", str(themed), "cget", "-menu")
+        ]
+        assert isinstance(themed["menu"], tkinter.Menu)
+
+    def test_scrolledtext_str_is_its_frame(self) -> None:
+        root = _recording_root()
+        scrolled = SUBMODULES["scrolledtext"].ScrolledText(root)
+
+        assert _calls(root, lambda: str(scrolled)) == []
+        assert str(scrolled) is str(scrolled.frame) == ".!frame"
+        assert root.tk.call("set", "given", scrolled) == ".!frame"
+        assert repr(scrolled).endswith(" object .!frame.!scrolledtext>")
+
+
+class TestNamedObjectProtocols:
+    """The dunder rows of Variable, Image and Font, which hold a Tcl name."""
+
+    def test_variables_compare_by_name_class_and_interpreter(self) -> None:
+        root = _recording_root()
+        var = tkinter.StringVar(master=root, name="shared", value="a")
+        same = tkinter.StringVar(master=root, name="shared")
+        other_class = tkinter.Variable(master=root, name="shared")
+        same_class_name = type("StringVar", (tkinter.Variable,), {})(root, name="shared")
+        other_name = tkinter.StringVar(master=root, name="other", value="a")
+        elsewhere = tkinter.StringVar(master=_recording_root(), name="shared", value="a")
+
+        assert _calls(root, lambda: (var == same, var == other_name, str(var))) == []
+        assert var == same
+        assert var != other_class
+        assert var == same_class_name
+        assert var != other_name
+        assert var != elsewhere
+        assert var != "shared"
+        assert str(var) is var._name
+        with pytest.raises(TypeError, match="unhashable"):
+            hash(var)
+
+    def test_an_image_kept_only_by_a_widget_option_is_deleted(self) -> None:
+        root = _recording_root()
+        label = tkinter.Label(root)
+        image = tkinter.PhotoImage(master=root)
+        name = str(image)
+        label["image"] = image
+
+        assert name is image.name
+        assert root.tk.call("info", "exists", f"images({name})") == 1
+        gone = weakref.ref(image)
+        assert _calls(root, image.__str__) == []
+
+        del image
+
+        assert gone() is None, "the widget option kept no reference"
+        assert root.tk.used == [("call", "image", "delete", name)]
+        assert label["image"] == name
+
+    def test_image_item_access(self) -> None:
+        root = _recording_root()
+        photo = tkinter.PhotoImage(master=root, name="photo", width=8)
+        bitmap = tkinter.BitmapImage(master=root, name="bitmap")
+
+        assert _calls(root, lambda: photo["width"]) == [("call", "photo", "cget", "-width")]
+        assert _calls(root, lambda: bitmap["data"]) == [("call", "bitmap", "configure", "-data")]
+
+        def write() -> None:
+            photo["width"] = 9
+
+        assert _calls(root, write) == [("call", "photo", "configure", "-width", 9)]
+
+    def test_font_item_access_and_names(self) -> None:
+        root = _recording_root()
+        font = SUBMODULES["font"].Font(root, name="body", family="Courier")
+
+        def write() -> None:
+            font["size"] = 9
+
+        assert _calls(root, lambda: font["family"]) == [
+            ("call", "font", "config", "body", "-family")
+        ]
+        assert _calls(root, write) == [("call", "font", "config", "body", "-size", "9")]
+        assert _calls(root, lambda: (str(font), repr(font))) == []
+        assert str(font) is font.name
+        assert repr(font) == "<tkinter.font.Font object 'body'>"
+
+    def test_fonts_compare_by_name_and_interpreter(self) -> None:
+        root = _recording_root()
+        module = SUBMODULES["font"]
+        font = module.Font(root, name="body", family="Courier")
+        same = module.nametofont("body", root)
+        elsewhere = module.Font(_recording_root(), name="body", family="Courier")
+        copied = font.copy()
+
+        assert _calls(root, lambda: font == same) == []
+        assert font == same
+        assert font != elsewhere
+        assert font != copied
+        assert font != "body"
+        with pytest.raises(TypeError, match="unhashable"):
+            hash(font)
+
+    def test_only_the_font_object_that_created_a_font_deletes_it(self) -> None:
+        root = _recording_root()
+        module = SUBMODULES["font"]
+        font = module.Font(root, name="body", family="Courier")
+        borrowed = module.nametofont("body", root)
+
+        def drop_borrowed() -> None:
+            nonlocal borrowed
+            borrowed = None
+
+        assert _calls(root, drop_borrowed) == []
+        assert module.names(root) == ("body",)
+        del font
+        assert module.names(root) == ()
+
+
+class TestEventAndDndProtocols:
+    def test_repr_of_an_event_shows_only_the_supplied_fields(self) -> None:
+        event = cast(Any, tkinter.Event())
+        event.type = tkinter.EventType.KeyPress
+        event.widget, event.serial, event.time = "W", 71, 72
+        event.char, event.state, event.delta = "a", 1, 0
+        event.keysym, event.num, event.x = "a", "??", 5
+
+        assert repr(event) == "<KeyPress event state=Shift keysym=a char='a' x=5>"
+
+    @pytest.mark.skipif(sys.version_info < (3, 14), reason="Event is generic from 3.14")
+    def test_subscripting_event_is_an_alias(self) -> None:
+        alias = tkinter.Event[tkinter.Frame]
+
+        assert typing.get_origin(alias) is tkinter.Event
+        assert typing.get_args(alias) == (tkinter.Frame,)
+
+    def test_dropping_a_dnd_handler_does_not_end_the_drag(self) -> None:
+        root = _recording_root()
+        event = cast(Any, tkinter.Event())
+        event.num, event.widget = 1, tkinter.Frame(root, cursor="arrow")
+        ended: list[object] = []
+        source = types.SimpleNamespace(dnd_end=lambda target, event: ended.append(target))
+        dnd = SUBMODULES["dnd"]
+
+        handler = dnd.dnd_start(source, event)
+        assert handler is not None
+        held = weakref.ref(handler)
+        del handler
+
+        active = held()
+        assert active is not None and active.root is root
+        assert dnd.dnd_start(source, event) is None
+        active.cancel()
+        assert ended == [None]
+        assert active.root is None
+        assert dnd.dnd_start(source, event) is not None
 
 
 @pytest.mark.skipif(sys.version_info < (3, 15), reason="the rows are Python 3.15+")
