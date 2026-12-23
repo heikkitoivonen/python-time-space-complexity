@@ -347,6 +347,7 @@ DUNDER_MODULES = {
     "getpass",
     "gettext",
     "glob",
+    "graphlib",
     "grp",
     "builtins",
 }

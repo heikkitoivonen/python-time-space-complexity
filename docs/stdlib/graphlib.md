@@ -21,8 +21,9 @@ call. Hashing and comparing a node are treated as O(1).
 | `TopologicalSorter.prepare()` | O(v + e) | O(v) | Finds the nodes with no predecessors and searches the whole graph for a cycle, raising `CycleError` if it finds one |
 | `TopologicalSorter.get_ready()` | O(r) | O(r) | Returns every node made ready since the last call, as a tuple; each node is returned once, so a whole sort spends O(v) here |
 | `TopologicalSorter.done(*nodes)` | O(len(nodes) + d) | O(len(nodes) + d) | Queues the successors it unblocks; over a whole sort, O(v + e) |
-| `TopologicalSorter.is_active()`, `bool(sorter)` | O(1) | O(1) | `True` while a node is ready or handed out and not yet done |
+| `TopologicalSorter.is_active()`, `bool(sorter)`, `TopologicalSorter.__bool__()` | O(1) | O(1) | `True` while a node is ready or handed out and not yet done; raises `ValueError` before `prepare()`, so truth-testing a fresh sorter fails |
 | `TopologicalSorter.static_order()` | O(v + e) | O(v) | A generator: calls `prepare()` on the first `next()`, then hands out one ready group at a time |
+| `graphlib.TopologicalSorter[str]`, `TopologicalSorter.__class_getitem__()` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
 
 ### CycleError
 
