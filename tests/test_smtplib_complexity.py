@@ -83,13 +83,25 @@ Measurement scope:
 * Connection rows: a greeting other than `220` raises `SMTPConnectError`;
   `connect('host:2525')` connects to port 2525, and a subclass whose
   `default_port` is 2526 connects there when given no port; `SMTP()` with no host calls
-  `socket.getfqdn()` once and with `local_hostname` not at all; leaving a
-  `with` block sends `QUIT`, and does not raise when the server has already
-  closed; `quit()` sends `QUIT` and clears the `EHLO` state; `close()` sends
-  nothing; a command before `connect()` raises `SMTPServerDisconnected`;
-  `set_debuglevel(1)` writes `send:` and `reply:` lines to standard error
-  and level 2 prefixes each with a time. `LMTP` sends `LHLO` over a real
-  Unix socket and defaults to port 2003 over TCP.
+  `socket.getfqdn()` once and with `local_hostname` not at all; `quit()` sends
+  `QUIT` and clears the `EHLO` state; `close()` sends nothing; a command before
+  `connect()` raises `SMTPServerDisconnected`; `set_debuglevel(1)` writes
+  `send:` and `reply:` lines to standard error and level 2 prefixes each with a
+  time. `LMTP` sends `LHLO` over a real Unix socket and defaults to port 2003
+  over TCP.
+* Entering a `with` block returns the object, connected or not, and sends
+  nothing. Leaving it sends `QUIT`, reads the `221` before closing and lets
+  the block's own exception out; it sends nothing on an object that never
+  connected or that `quit()` or `close()` has closed. A peer on a socket pair
+  that never answers, that has shut down its side or that has closed makes
+  `docmd()` raise `SMTPServerDisconnected`, and leaving swallows it, closes
+  the socket and keeps the block's exception. A `500`, `421` or `250` to
+  `QUIT` raises `SMTPResponseException` with the socket closed and the block's
+  exception as its `__context__`; so does the `250` to a `NOOP` that
+  `putcmd()` sent and nothing read, though `QUIT` is answered `221`. A `500`
+  of 1,000 and of 10,000 lines is read whole, into the exception. The object
+  connects again afterwards and still has the old `EHLO` and `HELO` answers.
+  `SMTP_SSL` and `LMTP` inherit both methods.
 * The module functions, the port constants and the exception hierarchy and
   attributes are asserted by value.
 * Every fenced Python block runs in its own subprocess. Blocks that connect
@@ -110,8 +122,8 @@ Not settled here:
   `STARTTLS` is the fake's configuration, not something the client decides,
   and that `starttls()` must forget the `EHLO` answer is RFC 3207.
 * The O(n) bounds on replies follow from `getreply()` reading and joining
-  every line of a reply once, read from Lib/smtplib.py; only `EHLO` is
-  varied in n. `ehlo()` appends each `AUTH` line to the value built so far,
+  every line of a reply once, read from Lib/smtplib.py; only the replies to
+  `EHLO` and `QUIT` are varied in n. `ehlo()` appends each `AUTH` line to the value built so far,
   so a reply of thousands of `AUTH` lines costs more than O(n); servers
   send one or two, and that shape is not priced. `quotedata()` is two
   `re.sub()` passes and `send()` one `sendall()`, read from the source and
@@ -135,11 +147,12 @@ Not settled here:
   build is run.
 * `login()` is asserted to raise `SMTPAuthenticationError` with code 535
   after every mechanism fails; the mechanisms all answer 535, so which
-  failure's code is kept is not distinguished. Socket closure is observed as
-  `smtp.sock is None`, not as a close call on the fake.
+  failure's code is kept is not distinguished. Socket closure on the fake is
+  observed as `smtp.sock is None`; only the socket-pair tests see a real
+  socket closed.
 * `LMTP.sendmail()` reads one reply after the payload, where LMTP servers
-  send one per recipient; the page does not price LMTP beyond the
-  constructor and the fake does not model per-recipient replies.
+  send one per recipient; the page does not price LMTP mail transactions
+  and the fake does not model per-recipient replies.
 * The page-scoped audit's classification list names `SMTP.sock`,
   `SMTP.file`, `SMTP.debuglevel`, `SMTP.default_port`, `SMTP.ehlo_msg` and
   the `winerror` attribute every exception inherits from `OSError`. They are
@@ -236,6 +249,7 @@ class FakeServer:
         refuse_helo: bool = False,
         refuse_mechanisms: tuple[str, ...] = (),
         keep_data: bool = True,
+        quit_reply: tuple[int, tuple[str, ...]] = (221, ("2.0.0 Bye",)),
     ) -> None:
         self.size_limit = size_limit
         self.auth = auth
@@ -244,6 +258,7 @@ class FakeServer:
         self.refuse_helo = refuse_helo
         self.refuse_mechanisms = refuse_mechanisms
         self.keep_data = keep_data
+        self.quit_reply = quit_reply
         self.commands: list[bytes] = []
         self.messages: list[bytes] = []
         self.replies = 0
@@ -370,7 +385,8 @@ class FakeServer:
             self.reply(503, "5.5.1 No valid recipients")
 
     def _do_quit(self, args: str) -> None:
-        self.reply(221, "2.0.0 Bye")
+        code, texts = self.quit_reply
+        self.reply(code, *texts)
         self.closed = True
 
     def _start_auth(self, args: str) -> None:
@@ -589,19 +605,6 @@ class TestConnecting:
         smtplib.SMTP(local_hostname=CLIENT)
         assert lookups == [1]
 
-    def test_leaving_a_with_block_sends_quit(self, network: Network) -> None:
-        with connect(network) as smtp:
-            smtp.noop()
-
-        assert network.server.verbs() == ["NOOP", "QUIT"]
-
-    def test_leaving_a_with_block_tolerates_a_closed_server(self, network: Network) -> None:
-        with connect(network) as smtp:
-            network.server.gone = True
-
-        assert network.server.verbs() == ["QUIT"]
-        assert smtp.sock is None
-
     def test_quit_sends_quit_and_forgets_ehlo(self, network: Network) -> None:
         smtp = connect(network)
         smtp.ehlo()
@@ -644,6 +647,180 @@ class TestConnecting:
         assert "send: 'noop\\r\\n'" in first and "reply:" in first
         assert not re.match(r"\d\d:\d\d:\d\d", first)
         assert all(re.match(r"\d\d:\d\d:\d\d", line) for line in second.splitlines())
+
+
+class TestWithBlock:
+    """`with smtp`, `SMTP.__enter__()` | O(1) and leaving it,
+    `SMTP.__exit__(*args)` | O(n).
+
+    Entering is the object and an unchanged command list. Leaving is one
+    exchange, and what its failures do to the socket and to the block's own
+    exception: a lost connection is swallowed, a reply other than `221` is not.
+    """
+
+    def test_entering_returns_the_object_and_sends_nothing(self, network: Network) -> None:
+        smtp = connect(network)
+        with smtp as entered:
+            assert entered is smtp
+            assert network.server.commands == []
+
+        unconnected = smtplib.SMTP(local_hostname=CLIENT)
+        with unconnected as entered:
+            assert entered is unconnected
+            assert entered.sock is None
+        assert len(network.addresses) == 1, "entering or leaving connected"
+
+    def test_leaving_reads_the_quit_reply_then_closes(self, network: Network) -> None:
+        events: list[Any] = []
+
+        class Recording(smtplib.SMTP):
+            def getreply(self) -> tuple[int, bytes]:
+                reply = super().getreply()
+                events.append(reply)
+                return reply
+
+            def close(self) -> None:
+                events.append("close")
+                super().close()
+
+        with Recording("smtp.example.com", local_hostname=CLIENT) as smtp:
+            events.clear()
+
+        assert network.server.verbs() == ["QUIT"]
+        assert events == [(221, b"2.0.0 Bye"), "close"]
+        assert smtp.sock is None
+
+    @pytest.mark.parametrize(("method", "sent"), [("quit", ["QUIT"]), ("close", [])])
+    def test_leaving_a_closed_connection_sends_nothing(
+        self, network: Network, method: str, sent: list[str]
+    ) -> None:
+        with connect(network) as smtp:
+            getattr(smtp, method)()
+
+        assert network.server.verbs() == sent
+
+    def test_leaving_lets_the_blocks_exception_out(self, network: Network) -> None:
+        with pytest.raises(KeyError), connect(network) as smtp:
+            raise KeyError("from the block")
+
+        assert network.server.verbs() == ["QUIT"]
+        assert smtp.sock is None
+
+    @pytest.mark.parametrize("raises", [False, True])
+    @pytest.mark.parametrize("peer_does", ["nothing", "shutdown", "close"])
+    def test_leaving_swallows_a_quit_that_gets_no_reply(self, peer_does: str, raises: bool) -> None:
+        """The peer never answers, has shut down its side or is closed. `docmd()`
+        records what it raised, so the error was there to swallow."""
+        raised: list[Exception] = []
+
+        class Recording(smtplib.SMTP):
+            def docmd(self, cmd: str, args: str = "") -> tuple[int, bytes]:
+                try:
+                    return super().docmd(cmd, args)
+                except Exception as error:
+                    raised.append(error)
+                    raise
+
+        ours, peer = socket.socketpair()
+        smtp = Recording(local_hostname=CLIENT)
+        escaped: list[KeyError] = []
+        with peer:
+            ours.settimeout(0.1)
+            peer.settimeout(10)
+            if peer_does == "shutdown":
+                peer.shutdown(socket.SHUT_WR)
+            elif peer_does == "close":
+                peer.close()
+            try:
+                with smtp:
+                    smtp.sock = ours
+                    if raises:
+                        raise KeyError("from the block")
+            except KeyError as error:
+                escaped.append(error)
+            if peer_does != "close":
+                with peer.makefile("rb") as sent:
+                    assert sent.read() == b"QUIT\r\n"
+
+        assert [type(error) for error in raised] == [smtplib.SMTPServerDisconnected]
+        assert len(escaped) == raises
+        assert smtp.sock is None
+        assert ours.fileno() == -1, "the socket was left open"
+
+    @pytest.mark.parametrize("code", [500, 421, 250])
+    def test_a_reply_other_than_221_closes_and_replaces_the_blocks_exception(
+        self, network: Network, code: int
+    ) -> None:
+        refusal = (code, ("No",))
+        with (
+            pytest.raises(smtplib.SMTPResponseException) as alone,
+            connect(network, quit_reply=refusal) as smtp,
+        ):
+            pass
+        assert (alone.value.smtp_code, alone.value.smtp_error) == (code, b"No")
+        assert alone.value.__context__ is None
+        assert smtp.sock is None
+
+        with (
+            pytest.raises(smtplib.SMTPResponseException) as replaced,
+            connect(network, quit_reply=refusal) as smtp,
+        ):
+            raise KeyError("from the block")
+        assert isinstance(replaced.value.__context__, KeyError)
+        assert smtp.sock is None
+
+    def test_leaving_reads_one_reply_and_an_unread_one_is_it(self, network: Network) -> None:
+        with pytest.raises(smtplib.SMTPResponseException) as caught, connect(network) as smtp:
+            smtp.putcmd("NOOP")
+            raise KeyError("from the block")
+
+        assert caught.value.smtp_code == 250
+        assert isinstance(caught.value.__context__, KeyError)
+        assert network.server.verbs() == ["NOOP", "QUIT"]
+        assert network.server.out == b"221 2.0.0 Bye\r\n", "the reply to QUIT was read"
+        assert smtp.sock is None
+
+    @pytest.mark.parametrize("lines", [1_000, 10_000])
+    def test_leaving_reads_every_line_of_the_reply(self, network: Network, lines: int) -> None:
+        refusal = (500, ("some reply text",) * lines)
+        with (
+            pytest.raises(smtplib.SMTPResponseException) as caught,
+            connect(network, quit_reply=refusal),
+        ):
+            pass
+
+        assert caught.value.smtp_error == b"\n".join([b"some reply text"] * lines)
+        assert network.server.out == b""
+
+    def test_the_object_connects_again_with_the_old_ehlo_answer(self, network: Network) -> None:
+        def answers(smtp: smtplib.SMTP) -> tuple[Any, ...]:
+            return smtp.esmtp_features, smtp.does_esmtp, smtp.ehlo_resp, smtp.helo_resp
+
+        with connect(network) as smtp:
+            smtp.ehlo()
+            smtp.helo()
+            features, *others = answers(smtp)
+            before = (dict(features), *others)
+        assert all(before) and answers(smtp) == before
+
+        with smtp:
+            smtp.connect("smtp.example.com", 587)
+            assert answers(smtp) == before
+            smtp.sendmail("a@example.com", ["b@example.com"], b"x")
+
+        assert len(network.servers) == 2
+        assert network.server.verbs() == ["MAIL", "RCPT", "DATA", "QUIT"], "no EHLO"
+
+    @pytest.mark.parametrize("cls", [smtplib.SMTP_SSL, smtplib.LMTP])
+    def test_the_subclasses_inherit_both_methods(
+        self, network: Network, cls: type[smtplib.SMTP]
+    ) -> None:
+        assert cls.__enter__ is smtplib.SMTP.__enter__
+        assert cls.__exit__ is smtplib.SMTP.__exit__
+
+        with cls("smtp.example.com", local_hostname=CLIENT) as smtp:
+            assert type(smtp) is cls
+        assert network.server.verbs() == ["QUIT"]
 
 
 class TestNoPipelining:

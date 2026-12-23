@@ -482,6 +482,7 @@ DUNDER_MODULES = {
     "signal",
     "site",
     "smtpd",
+    "smtplib",
     "sndhdr",
     "spwd",
     "builtins",

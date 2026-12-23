@@ -20,7 +20,8 @@ outside every bound, and the Notes count the exchanges instead.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `smtplib.SMTP(host='', port=0, local_hostname=None, timeout=..., source_address=None)` | O(n) | O(n) | With a host, connects and reads the greeting: one exchange. `EHLO` waits for the first command that needs it. Without `local_hostname`, looks up the local host's name, host or not |
-| `with SMTP(...) as smtp:` | O(n) | O(n) | Leaving the block sends `QUIT` and closes; a server that has already gone is not an error |
+| `with smtp`, `SMTP.__enter__()` | O(1) | O(1) | Returns the `SMTP` itself and sends nothing; without a host it is not connected until `connect()` |
+| Leaving the `with` block, `SMTP.__exit__(*args)` | O(n) | O(n) | If still connected, sends `QUIT`, reads one reply and closes. A timeout or a connection already gone is ignored; a reply other than `221` raises `SMTPResponseException`, after the close, in place of any exception from the block |
 | `SMTP.connect(host='localhost', port=0, source_address=None)` | O(n) | O(n) | Accepts `'host:port'` when `port` is 0; reads the greeting |
 | `SMTP.set_debuglevel(level)` | O(1) | O(1) | 1 writes every command and reply to standard error; 2 adds timestamps |
 | `SMTP.quit()` | O(n) | O(n) | Sends `QUIT`, forgets the `EHLO` answer and closes |
@@ -48,7 +49,7 @@ outside every bound, and the Notes count the exchanges instead.
 | `SMTP.helo(name='')` | O(n) | O(n) | One exchange; for servers without ESMTP |
 | `SMTP.ehlo_or_helo_if_needed()` | O(n) | O(n) | Sends `EHLO`, and `HELO` if that is refused, only when neither has been answered since the object was made or last cleared by `quit()` or `starttls()`; `login()`, `starttls()`, `sendmail()` and `send_message()` call it first |
 | `SMTP.has_extn(name)` | O(1) | O(1) | Case-insensitive lookup in `esmtp_features` |
-| `SMTP.esmtp_features`, `SMTP.does_esmtp`, `SMTP.ehlo_resp`, `SMTP.helo_resp` | O(1) | O(1) | `EHLO` sets the first three and `HELO` the last; `starttls()` and `quit()` clear all four, `close()` does not |
+| `SMTP.esmtp_features`, `SMTP.does_esmtp`, `SMTP.ehlo_resp`, `SMTP.helo_resp` | O(1) | O(1) | `EHLO` sets the first three and `HELO` the last; `starttls()` and `quit()` clear all four, but `close()` and leaving a `with` block do not |
 | `SMTP.starttls(*, context=None)` | O(n) | O(n) | One exchange, then the TLS handshake. Clears what `EHLO` learned, so the next `login()` or send sends `EHLO` again. Without `context`, the certificate is not verified |
 | `SMTP.login(user, password, *, initial_response_ok=True)` | O(n) | O(n) | Tries `CRAM-MD5`, `PLAIN` and `LOGIN` in that order, among those the server advertises, and moves on when one is refused. On a build without MD5, 3.13.8+ skips `CRAM-MD5` and earlier releases raise `ValueError` on it. With the default initial response, `PLAIN` takes one exchange and `CRAM-MD5` and `LOGIN` take two |
 | `SMTP.auth(mechanism, authobject, *, initial_response_ok=True)` | O(n) | O(n) | Excluding what `authobject` does and the length of what it returns. One exchange, plus one per `334` challenge, each answered by calling `authobject`; a server that keeps challenging raises `SMTPException` after at most six answered challenges |
