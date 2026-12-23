@@ -6,11 +6,11 @@ an instance of your handler class; everything else is the choice of where that h
 the serving thread, in a new thread, or in a forked child. The module is pure Python, and a stream
 server reads nothing from a connection itself: every byte of the request is left for the handler.
 
-A request is the unit throughout. `t` is the handler threads a `ThreadingMixIn` server is
-tracking, `c` is the child processes a `ForkingMixIn` server is tracking, `b` is the bytes of one
-received datagram, at most `max_packet_size`, and `r` is the bytes a datagram handler writes as
-its reply. `n` is the bytes one read or write on a handler's files moves, and `f` is the frames in
-a printed traceback. Each system call - `bind`, `listen`,
+A request is the unit throughout. `t` is the handler threads a `ThreadingMixIn` server is tracking,
+`c` is the child processes a `ForkingMixIn` server is tracking, taken to be the only children the
+process has, `b` is the bytes of one received datagram, at most `max_packet_size`, and `r` is the
+bytes a datagram handler writes as its reply. `n` is the bytes one read or write on a handler's
+files moves, and `f` is the frames in a printed traceback. Each system call - `bind`, `listen`,
 `accept`, `select`, `fork`, starting a thread - is priced O(1): the bounds count calls, not kernel
 time or network latency. The handler's own work is outside every bound, which is why the dispatch
 rows say "plus the handler".
@@ -23,7 +23,7 @@ rows say "plus the handler".
 |-----------|------|-------|-------|
 | `socketserver.BaseServer(server_address, RequestHandlerClass)` | O(1) | O(1) | Stores both; makes no socket. The base every server class below extends |
 | `BaseServer.serve_forever(poll_interval=0.5)` | O(1) per wakeup, plus each request | O(1) | Wakes when a request is ready or `poll_interval` seconds pass, handles at most one request, then calls `service_actions()` unless shutting down; ignores `timeout` |
-| `BaseServer.shutdown()` | O(1) | O(1) | Blocks until `serve_forever()` returns: up to one `poll_interval`, plus whatever request the loop is handling. Called from the thread running the loop, it never returns |
+| `BaseServer.shutdown()` | O(1) | O(1) | Blocks until `serve_forever()` returns: up to one `poll_interval`, plus whatever request the loop is handling or children it is waiting for. Called from the thread running the loop, it never returns |
 | `BaseServer.handle_request()` | O(1), plus the request | O(1) | Serves at most one request, waiting for at most `timeout` or the socket's own timeout, whichever is smaller; on expiry calls `handle_timeout()` instead |
 | `BaseServer.service_actions()` | O(1) | O(1) | A no-op hook, called by `serve_forever()` after each wakeup |
 | `BaseServer.fileno()` | O(1) | O(1) | The listening socket's descriptor, so a server can be passed to a selector |
@@ -35,7 +35,9 @@ rows say "plus the handler".
 | `BaseServer.handle_error(request, client_address)` | O(f) | O(f) | Prints the traceback to stderr; the server goes on to the next request |
 | `BaseServer.handle_timeout()` | O(1) | O(1) | A no-op hook for `handle_request()` expiring |
 | `BaseServer.server_bind()`, `BaseServer.server_activate()` | O(1) | O(1) | Hooks the `TCPServer` constructor calls: `bind()`, then `listen(request_queue_size)` |
-| `BaseServer.server_close()` | O(1) | O(1) | A hook, also called on leaving a `with` block; `TCPServer` closes the listening socket, and the mix-ins add waiting, below |
+| `BaseServer.server_close()` | O(1) | O(1) | A hook; `TCPServer` closes the listening socket, and the mix-ins add waiting, below. Closing twice is safe |
+| `with server:`, `BaseServer.__enter__()` | O(1) | O(1) | Returns the server itself, and serves nothing |
+| Leaving a `with` block, `BaseServer.__exit__(*args)` | O(1), O(t) or O(c), plus waiting | O(1), O(t) or O(c) | Calls `server_close()`, so a plain server pays O(1) and no wait, a threading one O(t) and a forking one O(c). It does so even when the block raises, and lets the exception propagate. It does not call `shutdown()` |
 | `BaseServer.address_family`, `BaseServer.socket_type`, `BaseServer.allow_reuse_address`, `BaseServer.request_queue_size`, `BaseServer.timeout` | O(1) | O(1) | Class attributes to override on a subclass; all but `timeout` are read during construction. `request_queue_size` is the `listen()` backlog: 5 through Python 3.14, `socket.SOMAXCONN` from Python 3.15 |
 | `BaseServer.server_address`, `BaseServer.socket`, `BaseServer.RequestHandlerClass` | O(1) | O(1) | After binding, `server_address` is the address actually bound, so port 0 reads back as the port chosen |
 
@@ -59,9 +61,10 @@ rows say "plus the handler".
 | `ThreadingMixIn.process_request_thread(request, client_address)` | O(1), plus the handler | O(1) | The thread's body: `finish_request()`, `handle_error()` on an exception, then `shutdown_request()` |
 | `ThreadingMixIn.server_close()` | O(t), plus waiting | O(t) | Closes the socket, then joins every tracked thread, so it lasts as long as the slowest handler still running |
 | `ThreadingMixIn.daemon_threads` | O(1) | O(1) | `False`; `True` leaves threads untracked, so `process_request()` is O(1) and `server_close()` does not wait |
-| `ThreadingMixIn.block_on_close`, `ForkingMixIn.block_on_close` | O(1) | O(1) | `True`; `False` stops `server_close()` joining threads, or waiting on children that have not exited |
+| `ThreadingMixIn.block_on_close` | O(1) | O(1) | `True`; `False` leaves threads untracked, as `daemon_threads` does. Set it before the first request: once a server has started tracking, `server_close()` joins the tracked threads whatever it says |
+| `ForkingMixIn.block_on_close` | O(1) | O(1) | `True`; `False` stops `server_close()` waiting on children that have not exited, except to get below `max_children` |
 | `ForkingMixIn.process_request(request, client_address)` | O(1) | O(1) | One `fork()`; the parent closes its copy of the request and records the pid. POSIX only |
-| `ForkingMixIn.collect_children(*, blocking=False)` | O(c) | O(c) | One `waitpid()` per tracked child; at `max_children` it first blocks until one exits |
+| `ForkingMixIn.collect_children(*, blocking=False)` | O(c) | O(c) | One `waitpid()` per tracked child; at `max_children` or more it first blocks until fewer are left |
 | `ForkingMixIn.service_actions()`, `ForkingMixIn.handle_timeout()` | O(c) | O(c) | Both call `collect_children()`, so every `serve_forever()` wakeup is O(c) |
 | `ForkingMixIn.server_close()` | O(c), plus waiting | O(c) | Closes the socket, then `collect_children(blocking=block_on_close)` |
 | `ForkingMixIn.max_children` | O(1) | O(1) | 40 |
@@ -135,8 +138,14 @@ with socketserver.TCPServer(("127.0.0.1", 0), Echo) as server:  # O(1) - bind an
 
 `serve_forever()` wakes when a request is ready or every `poll_interval` seconds, whichever comes
 first, and checks for a shutdown request only then. `shutdown()` sets that flag and waits for the
-loop to notice, so it can block for up to one `poll_interval` plus any request in progress, and it
-must come from another thread: called by the loop's own thread, it waits for itself.
+loop to notice, so it can block for up to one `poll_interval` plus any request in progress, or, on
+a forking server that has reached `max_children`, until fewer children are left. It must come from
+another thread: called by the loop's own thread, it waits for itself.
+
+Closing the server is not a way to stop the loop. If `server_close()` runs first, or a `with`
+block ends first, a `serve_forever()` already polling in another thread keeps going on POSIX, and can
+spin, because waits on the closed socket return at once. Call `shutdown()` before closing, or before
+leaving the block.
 
 ```python
 import socket
@@ -395,6 +404,8 @@ with Server(("127.0.0.1", 0), Echo) as server:
 
 - Calling `shutdown()` from a handler of a single-threaded server, or from the thread running
   `serve_forever()` - it waits for itself
+- Leaving a `with` block while `serve_forever()` runs in another thread - the block closes the
+  socket without shutting the loop down
 - A long `poll_interval` when a prompt `shutdown()` matters - a longer interval can delay it
 - Relying on `timeout` with `serve_forever()` - only `handle_request()` honours it
 - Datagrams larger than `max_packet_size` - on POSIX the excess is dropped without an error
