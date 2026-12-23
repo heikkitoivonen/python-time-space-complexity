@@ -270,6 +270,9 @@ DUNDER_MODULES = {
     "concurrent.interpreters",
     "configparser",
     "contextlib",
+    "contextvars",
+    "copy",
+    "copyreg",
     "csv",
     "builtins",
 }

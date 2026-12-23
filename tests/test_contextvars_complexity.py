@@ -27,6 +27,27 @@ Measurement scope:
   asserted under 4, against 1,024 for a scan. `ctx == other` on two contexts
   built separately with the same variables is timed at 1,024 and 32,768
   variables and asserted to grow more than 8x.
+* `ctx == other` and `ctx != other` on two 50-variable contexts holding
+  distinct but equal values with a counting `__eq__` make one value
+  comparison per variable; with one variable fewer on one side they make
+  none, and with every value different they make one. Comparing a context
+  with a copy taken beforehand is timed at 32 and 32,768 variables and
+  asserted under 4x, against the 1,024x of a walk. The four ordering comparisons are asserted to return
+  `NotImplemented` and to raise `TypeError`.
+* `hash(var)` calls its name's `__hash__` once, at creation, and never again
+  over eleven hashes, a set and two lookups, observed with a counting `str`
+  subclass as the name. `repr(var)` calls the default's `__repr__` once per
+  call, and is under 100 characters with a one-character default and over
+  10,000 with a 10,000-character one.
+  `repr(token)` calls the variable's default `__repr__` once and the old
+  value's never, and gains `used` after a reset. `ContextVar[int]` and
+  `Token[int]` are asserted to be `types.GenericAlias` objects.
+* `Token.__enter__()` is asserted to return the token and `Token.__exit__()`
+  to raise the used-token `RuntimeError` after the block has reset it (3.14+).
+* `__getattribute__` on `Context`, `ContextVar` and `Token` is asserted to be
+  in the class's own dictionary on 3.11 and to be `object.__getattribute__`
+  from 3.12; the 3.11 wrapper wraps the same `PyObject_GenericGetAttr`, read
+  from the `tp_getattro` slots in Python/context.c.
 * `iter(ctx)` peaks under 1 KB at 32,768 variables. `keys()`, `values()` and
   `items()` are asserted to be one-shot iterators, and the iteration order of
   100 variables is asserted to differ from the order they were set in.
@@ -65,6 +86,11 @@ Not settled here:
   constant, so the page leaves it out, and it cannot be observed from Python.
 * That free-threaded builds default `thread_inherit_context` to 1 is read from
   Python/initconfig.c; no free-threaded interpreter is run here.
+* `contextvars.ContextVar(name)` hashes its name once, which is priced O(1):
+  a name is a short string. A `str` subclass name with its own `__hash__`
+  runs that code at creation only.
+* A default whose `__repr__` costs more than the length of what it returns is
+  not tried; the page prices the default's repr by its length.
 * The size of the stored values is not varied, and the variables in each
   measured context are set to small ints.
 """
@@ -73,6 +99,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import operator
 import pathlib
 import re
 import statistics
@@ -82,6 +109,7 @@ import textwrap
 import threading
 import time
 import tracemalloc
+import types
 from collections.abc import Callable
 from contextvars import Context, ContextVar, Token, copy_context
 from typing import Any
@@ -421,8 +449,71 @@ class TestIterationIsLazy:
         assert list(context) != variables
 
 
+class Counted:
+    """A value whose `__eq__` and `__repr__` calls are logged."""
+
+    def __init__(self, log: list[str], key: int) -> None:
+        self.log = log
+        self.key = key
+
+    def __eq__(self, other: object) -> bool:
+        self.log.append("eq")
+        return isinstance(other, Counted) and self.key == other.key
+
+    __hash__ = None  # type: ignore[assignment]
+
+    def __repr__(self) -> str:
+        self.log.append("repr")
+        return "Counted"
+
+
 class TestEquality:
-    """`ctx == other` | O(n log n) | O(1): compares every entry."""
+    """`ctx == other`, `Context.__eq__()`, `ctx != other`, `Context.__ne__()`
+    | O(n log n) | O(1): O(1) when the lengths differ or the two share one
+    mapping, otherwise value comparisons up to the first difference.
+
+    The values are distinct but equal objects with a counting `__eq__`, so the
+    identity shortcut in a value comparison cannot hide a call.
+    """
+
+    COUNT = 50
+
+    def pair(self, log: list[str], right_keys: list[int]) -> tuple[Context, Context]:
+        variables = [ContextVar(f"v{index}") for index in range(self.COUNT)]
+        left, right = Context(), Context()
+        for index, variable in enumerate(variables):
+            left.run(variable.set, Counted(log, index))
+        for variable, key in zip(variables, right_keys, strict=False):
+            right.run(variable.set, Counted(log, key))
+        return left, right
+
+    def test_equal_contexts_compare_every_value(self) -> None:
+        log: list[str] = []
+        left, right = self.pair(log, list(range(self.COUNT)))
+
+        assert left == right
+        assert log.count("eq") == self.COUNT
+        log.clear()
+        assert not (left != right)
+        assert log.count("eq") == self.COUNT
+
+    def test_a_length_difference_compares_no_value(self) -> None:
+        log: list[str] = []
+        left, right = self.pair(log, list(range(self.COUNT - 1)))
+
+        assert left != right
+        assert not (left == right)
+        assert log == []
+
+    def test_the_comparison_stops_at_the_first_difference(self) -> None:
+        log: list[str] = []
+        left, right = self.pair(log, [-1] * self.COUNT)
+
+        assert left != right
+        assert log == ["eq"]
+        log.clear()
+        assert not (left == right)
+        assert log == ["eq"]
 
     def test_equal_contents_compare_equal(self) -> None:
         variable: ContextVar[int] = ContextVar("variable")
@@ -446,6 +537,139 @@ class TestEquality:
         ratio = durations[1] / durations[0]
 
         assert ratio > 8, f"32x the variables took {durations} ns, x{ratio:.2f}"
+
+    @pytest.mark.timing
+    def test_a_shared_mapping_is_not_walked(self) -> None:
+        durations = []
+        for size in (SIZES[0], SIZES[-1]):
+            context, _ = filled(size)
+            copy = context.copy()
+            durations.append(best_ns(lambda c=context, d=copy: c == d))
+        ratio = durations[1] / durations[0]
+
+        assert ratio < 4, f"1,024x the variables took {durations} ns, x{ratio:.2f}"
+
+
+class TestContextIsNotOrdered:
+    """`ctx < other`, `Context.__lt__()` ... `__ge__()` | O(1) | O(1): each
+    method returns `NotImplemented`, so the operators raise `TypeError`."""
+
+    @pytest.mark.parametrize("name", ["__lt__", "__le__", "__gt__", "__ge__"])
+    def test_ordering_is_refused(self, name: str) -> None:
+        variable: ContextVar[int] = ContextVar("variable")
+        left, right = Context(), Context()
+        left.run(variable.set, 1)
+        right.run(variable.set, 1)
+        compare = getattr(operator, name.strip("_"))
+
+        assert getattr(Context, name)(left, right) is NotImplemented
+        with pytest.raises(TypeError, match="not supported"):
+            compare(left, right)
+
+
+class TestContextVarDunders:
+    """`hash(var)`, `repr(var)` | O(r) and `ContextVar[int]`."""
+
+    def test_the_hash_is_computed_once_at_creation(self) -> None:
+        log: list[str] = []
+
+        class Name(str):
+            def __hash__(self) -> int:
+                log.append("hash")
+                return str.__hash__(self)
+
+        variable: ContextVar[int] = ContextVar(Name("name"))
+        assert log == ["hash"]
+        log.clear()
+
+        first = hash(variable)
+        assert all(hash(variable) == first for _ in range(10))
+        context = Context()
+        context.run(variable.set, 1)
+        assert variable in context and context[variable] == 1
+        assert log == []
+
+    def test_repr_calls_the_default_s_repr_each_time(self) -> None:
+        log: list[str] = []
+        default = Counted(log, 0)
+        variable: ContextVar[object] = ContextVar("variable", default=default)
+
+        assert "name='variable'" in repr(variable)
+        assert "default=Counted" in repr(variable)
+        assert log == ["repr", "repr"]
+        assert "default=" not in repr(ContextVar("bare"))
+
+    def test_repr_grows_with_the_default_s_repr(self) -> None:
+        small: ContextVar[str] = ContextVar("v", default="x")
+        large: ContextVar[str] = ContextVar("v", default="x" * 10_000)
+
+        assert len(repr(small)) < 100
+        assert len(repr(large)) > 10_000
+
+    def test_class_getitem_is_a_generic_alias(self) -> None:
+        alias = ContextVar[int]
+
+        assert isinstance(alias, types.GenericAlias)
+        assert alias.__origin__ is ContextVar and alias.__args__ == (int,)
+
+
+class TestTokenDunders:
+    """`repr(token)` | O(r): the variable's repr and the used flag, not the old
+    value; `Token[int]`; and on 3.14+ `Token.__enter__()`/`__exit__()`."""
+
+    def test_repr_shows_the_variable_and_the_used_flag_not_the_old_value(self) -> None:
+        default_log: list[str] = []
+        value_log: list[str] = []
+        default = Counted(default_log, 0)
+        variable: ContextVar[object] = ContextVar("variable", default=default)
+        context = Context()
+        context.run(variable.set, Counted(value_log, 1))
+        token = context.run(variable.set, Counted(value_log, 2))
+        assert isinstance(token.old_value, Counted) and token.old_value.key == 1
+
+        text = repr(token)
+        assert default_log == ["repr"]
+        assert repr(variable) in text and " used" not in text
+        assert default_log == ["repr", "repr"]
+        assert value_log == []
+        context.run(variable.reset, token)
+        assert repr(token).startswith("<Token used var=")
+        assert value_log == []
+
+    def test_class_getitem_is_a_generic_alias(self) -> None:
+        alias = Token[int]
+
+        assert isinstance(alias, types.GenericAlias)
+        assert alias.__origin__ is Token and alias.__args__ == (int,)
+
+    @pytest.mark.skipif(sys.version_info < (3, 14), reason="Token.__enter__ is 3.14+")
+    def test_enter_returns_the_token_and_exit_resets(self) -> None:
+        variable: ContextVar[int] = ContextVar("variable")
+
+        def use() -> None:
+            token = variable.set(1)
+            with token as entered:  # type: ignore[attr-defined]
+                assert entered is token
+            assert variable.get(0) == 0
+            with pytest.raises(RuntimeError, match="already been used"):
+                token.__exit__(None, None, None)  # type: ignore[attr-defined]
+
+        Context().run(use)
+
+
+class TestAttributeLookupIsGeneric:
+    """`Context.__getattribute__`, `ContextVar.__getattribute__`,
+    `Token.__getattribute__` | O(1): object's generic lookup, listed on the
+    class only on 3.11."""
+
+    @pytest.mark.parametrize("cls", [Context, ContextVar, Token])
+    def test_lookup_is_object_s(self, cls: type) -> None:
+        if sys.version_info < (3, 12):
+            assert "__getattribute__" in vars(cls)
+            assert cls.__getattribute__ is not object.__getattribute__
+        else:
+            assert "__getattribute__" not in vars(cls)
+            assert cls.__getattribute__ is object.__getattribute__
 
 
 class TestVariablesAreKeys:

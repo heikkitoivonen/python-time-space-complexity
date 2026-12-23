@@ -7,7 +7,8 @@ everything but one path with the old one, so copying a context never copies its 
 
 `n` is the variables set in the context being read, written or copied. Keys are always
 `ContextVar` objects, which cannot be subclassed, so no user code runs during a lookup. Context
-equality compares values, and prices each comparison at O(1).
+equality compares values, and prices each comparison at O(1). `r` is the length of a variable's
+repr, which includes its default's repr, and producing the default's repr is priced by its length.
 
 ## Complexity Reference
 
@@ -20,6 +21,10 @@ equality compares values, and prices each comparison at O(1).
 | `ContextVar.set(value)` | O(log n) | O(log n) | Returns a `Token`; the mapping it replaces is left intact |
 | `ContextVar.reset(token)` | O(log n) | O(log n) | Only in the context the token came from, and only once |
 | `ContextVar.name` | O(1) | O(1) | Names do not identify variables: two variables with one name are two keys |
+| `hash(var)`, `ContextVar.__hash__()` | O(1) | O(1) | Computed once, when the variable is created |
+| `repr(var)`, `ContextVar.__repr__()` | O(r) | O(r) | Calls the default's `repr()` each time |
+| `ContextVar[int]`, `ContextVar.__class_getitem__()` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
+| `var.attribute`, `ContextVar.__getattribute__(name)` | O(1) | O(1) | Plain attribute lookup; Python 3.11 lists it on the class, later versions inherit `object`'s |
 
 ### Token
 
@@ -27,7 +32,11 @@ equality compares values, and prices each comparison at O(1).
 |-----------|------|-------|-------|
 | `Token.var`, `Token.old_value` | O(1) | O(1) | `old_value` is `Token.MISSING` if the variable was unset |
 | `Token.MISSING` | O(1) | O(1) | Marker object |
-| `with var.set(value):` | O(log n) | O(log n) | Python 3.14+; resets the variable on exit |
+| `with var.set(value):`, `Token.__exit__(*exc_info)` | O(log n) | O(log n) | Python 3.14+; `__exit__` is `var.reset(token)`, so the variable is reset even when the block raises |
+| `with token as t:`, `Token.__enter__()` | O(1) | O(1) | Python 3.14+; entering returns the token itself |
+| `repr(token)`, `Token.__repr__()` | O(r) | O(r) | The variable's repr and whether the token has been used, not its old value |
+| `Token[int]`, `Token.__class_getitem__()` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
+| `token.attribute`, `Token.__getattribute__(name)` | O(1) | O(1) | Plain attribute lookup; Python 3.11 lists it on the class, later versions inherit `object`'s |
 
 ### Context
 
@@ -37,10 +46,12 @@ equality compares values, and prices each comparison at O(1).
 | `contextvars.Context()` | O(1) | O(1) | An empty context |
 | `Context.copy()` | O(1) | O(1) | Same as `copy_context()`, for any context |
 | `Context.run(callable, *args, **kwargs)` | O(1) + callable | O(1) + callable | Does not copy: sets made by the callable stay in the context. Raises `RuntimeError` if the context is already entered |
-| `ctx[var]`, `Context.get(var, default=None)`, `var in ctx` | O(log n) | O(1) | |
-| `len(ctx)` | O(1) | O(1) | The count is stored |
-| `iter(ctx)`, `Context.keys()`, `Context.values()`, `Context.items()` | O(1) to create, O(n) to exhaust | O(1) | One-shot iterators, not lists; the order is not the order the variables were set |
-| `ctx == other` | O(n log n) | O(1) | |
+| `ctx[var]`, `Context.__getitem__()`, `Context.get(var, default=None)`, `var in ctx`, `Context.__contains__()` | O(log n) | O(1) | |
+| `len(ctx)`, `Context.__len__()` | O(1) | O(1) | The count is stored |
+| `iter(ctx)`, `Context.__iter__()`, `Context.keys()`, `Context.values()`, `Context.items()` | O(1) to create, O(n) to exhaust | O(1) | One-shot iterators, not lists; the order is not the order the variables were set |
+| `ctx == other`, `Context.__eq__()`, `ctx != other`, `Context.__ne__()` | O(n log n) | O(1) | O(1) when the lengths differ or the two still share one mapping, as a fresh copy does; otherwise stops at the first difference |
+| `ctx < other` (and `<=`, `>`, `>=`), `Context.__lt__()`, `Context.__le__()`, `Context.__gt__()`, `Context.__ge__()` | O(1) | O(1) | Contexts are not ordered: each method returns `NotImplemented`, so the operators raise `TypeError` |
+| `ctx.attribute`, `Context.__getattribute__(name)` | O(1) | O(1) | Plain attribute lookup; Python 3.11 lists it on the class, later versions inherit `object`'s |
 
 ## Setting and Reading Variables
 
@@ -140,6 +151,7 @@ keys = ctx.keys()  # O(1) - nothing is walked yet
 assert set(keys) == {a, b}  # O(n)
 assert list(keys) == []  # already exhausted
 assert dict(ctx.items()) == {a: 1, b: 2}  # O(n)
+assert ctx == ctx.copy()  # O(1) - the copy shares the mapping
 ```
 
 ## Common Patterns
