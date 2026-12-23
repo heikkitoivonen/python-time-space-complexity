@@ -19,10 +19,18 @@ Measurement scope:
   calls. For `@asynccontextmanager`, calling runs none of the body, entering
   and leaving are observed the same way, a second `async with` raises
   `AttributeError`, and as a decorator it runs the generator once per call
-  over two calls.
+  over two calls. The objects are asserted to be `_GeneratorContextManager`
+  and `_AsyncGeneratorContextManager` instances, whose `__call__` is
+  `ContextDecorator.__call__` and `AsyncContextDecorator.__call__`.
+* Decorating copies metadata: for `@contextmanager`, `@asynccontextmanager`,
+  a `ContextDecorator` and an `AsyncContextDecorator` instance, the wrapper
+  is a new function whose `__dict__` equals the decorated function's 1,000
+  attributes plus `__wrapped__`, against `__wrapped__` alone for a function
+  with none.
 * `ExitStack` and `AsyncExitStack` unwind last-registered first, each callback
   exactly once, and leave the stack empty; a pushed `__exit__` that returns
   true suppresses the exception, and the callback below it sees `None`.
+  `ExitStack.__enter__()` and `AsyncExitStack.__aenter__()` return the stack.
   `pop_all()` is asserted to move the very deque that holds the callbacks,
   which is what makes it O(1) at any k. Unwinding 100,000 no-op callbacks is
   asserted to peak under 20 KB of traced allocation.
@@ -40,7 +48,8 @@ Measurement scope:
   is the O(k) space of that row.
 * `closing()` and `aclosing()` call `close()` or `aclose()` exactly once, on a
   normal exit and on an exception; `nullcontext()` returns its argument under
-  `with` and `async with`.
+  `with` and `async with`, and an exception raised inside either passes
+  through.
 * `suppress()` is asserted to swallow a matching exception, skip the rest of
   the block and let others through. From 3.12 an `ExceptionGroup` of only
   matching exceptions is swallowed and a mixed one re-raised holding the
@@ -49,15 +58,35 @@ Measurement scope:
 * `redirect_stdout()`, `redirect_stderr()` and `chdir()` are asserted to
   restore the previous value, to work when the same object is nested in
   itself, and to be visible from another thread while the block runs.
+  Entering a redirect returns its target, and `chdir()` calls `os.getcwd()`
+  and `os.chdir()` once per entry, nested in itself included, and only
+  `os.chdir()` once per exit.
 * A `ContextDecorator` subclass used as a decorator is observed entering the
   same instance on every call. On a generator function its recorded `enter`
   and `exit` surround the iteration from 3.15, and on a coroutine function
   the run under `asyncio.run()`; before 3.15 both come and go before the call
-  returns. Async generators and `AsyncContextDecorator` are not exercised. `__enter__` and `__aenter__` of the two
-  abstract base classes return `self`; `isinstance()` recognises a class that
-  only inherits the two methods, and after the first check deleting a method
-  does not change the answer for a class already checked while a new subclass
-  is refused, which is the per-class cache.
+  returns. The coroutine records an event after its `await` resumes, inside
+  the context from 3.15 and after it before. The same holds for an async
+  generator function, iterated under `asyncio.run()`. An
+  `AsyncContextDecorator` instance wraps a coroutine function across its
+  `await` on every version; from 3.15 it also wraps a generator and an async
+  generator function, each entered and left once around its iteration, while
+  before 3.15 calling either returns a coroutine that raises `TypeError` when
+  run.
+* `__enter__` and `__aenter__` of the two abstract base classes return
+  `self`; a subclass that leaves `__exit__` or `__aexit__` abstract raises
+  `TypeError` when instantiated, and the inherited bodies return `None`, so a
+  block raising through a `super()` call still raises. `isinstance()`
+  recognises a class that only inherits the two methods, and after the first
+  check deleting a method does not change the answer for a class already
+  checked while a new subclass is refused, which is the per-class cache.
+* `__subclasshook__` is observed through a metaclass that counts reads of a
+  class's `__dict__`: from an MRO of 102 classes to 1,002 the reads grow
+  between 5x and 20x (x10 measured), for both abstract base classes. A class
+  missing a method, or blocking one with `None`, gets `NotImplemented`, and so
+  does every class from the hook a subclass of either ABC inherits.
+* `AbstractContextManager[T]` and the async form are `types.GenericAlias`
+  instances that hold the very argument tuple passed in, 1,000 entries long.
 * Every fenced Python block runs in its own subprocess and working directory,
   and a mutated assertion in one of them is asserted to fail.
 
@@ -68,21 +97,34 @@ Not settled here:
   Argument packing for `callback()` and `push_async_callback()`, and the
   number of exception types given to `suppress()`, are priced O(1) by the
   same model and are not varied.
-* The first `isinstance()` check against the two abstract base classes walks
-  the MRO, read from `_collections_abc._check_methods`; MRO depth is not
-  varied, and a negative first check also consults the ABC's subclass
-  registry, which is `abc`'s cost.
+* A negative first `isinstance()` check against the two abstract base
+  classes goes on to the ABC's registry and subclasses, which is `abc`'s
+  cost and is not measured here.
+* `functools.wraps` copies a fixed set of names besides `__dict__`; their
+  count is `functools`' `w` and is not varied.
+* `ExitStack.__exit__()` and `AsyncExitStack.__aexit__()` re-link each new
+  exception's `__context__` through `_fix_exception_context`, read from
+  Lib/contextlib.py: in both timed shapes the walk stops at the first link,
+  the exception in flight or the frame's own, so it adds O(1) per exit and
+  the quadratic term is the interpreter's. A callback raising an exception
+  with a long `__context__` chain of its own is not measured.
 * The O(k²) unwinding row is timed for the case where every exit raises. A
   stack where only some exits raise, and nested exception groups, are not
   measured.
 * Thread safety is asserted only as visibility of the swapped state from a
-  second thread; races between threads entering at once are not exercised.
+  second thread; races between threads entering at once, and threads of
+  another interpreter, which has its own `sys.stdout`, are not exercised.
+* The O(g) group row is timed with a type that matches the members, not the
+  group itself; a type matching the whole group suppresses it without a
+  split, which is cheaper and not measured.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
+import inspect
 import io
 import os
 import pathlib
@@ -93,10 +135,12 @@ import textwrap
 import threading
 import time
 import tracemalloc
+import types
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import (
     AbstractAsyncContextManager,
     AbstractContextManager,
+    AsyncContextDecorator,
     AsyncExitStack,
     ContextDecorator,
     ExitStack,
@@ -189,6 +233,24 @@ class TestGeneratorContextManagers:
             assert value == "value"
             assert events == ["setup"]
         assert events == ["setup", "cleanup"]
+
+    def test_the_objects_are_the_named_classes(self) -> None:
+        @contextmanager
+        def sync() -> Iterator[None]:
+            yield
+
+        @asynccontextmanager
+        async def asynchronous() -> AsyncIterator[None]:
+            yield
+
+        made = asynchronous()
+        assert type(sync()) is contextlib._GeneratorContextManager  # noqa: SLF001
+        assert type(made) is contextlib._AsyncGeneratorContextManager  # noqa: SLF001
+        made.gen.aclose().close()  # type: ignore[attr-defined]
+        call: Any = contextlib._GeneratorContextManager.__call__  # noqa: SLF001
+        async_call: Any = contextlib._AsyncGeneratorContextManager.__call__  # noqa: SLF001
+        assert call is ContextDecorator.__call__
+        assert async_call is AsyncContextDecorator.__call__
 
     def test_a_second_with_on_the_same_object_raises(self) -> None:
         @contextmanager
@@ -288,6 +350,18 @@ class TestExitStackUnwindsOnce:
             assert order == []
 
         assert order == ["callback", "c", "b", "a"]
+
+    def test_entering_returns_the_stack_itself(self) -> None:
+        stack = ExitStack()
+        with stack as entered:
+            assert entered is stack
+
+        async def main() -> None:
+            async_stack = AsyncExitStack()
+            async with async_stack as async_entered:
+                assert async_entered is async_stack
+
+        asyncio.run(main())
 
     def test_enter_context_returns_what_enter_returned(self) -> None:
         with ExitStack() as stack:
@@ -417,6 +491,7 @@ class TestAsyncExitStack:
             await stack.aclose()
             assert order == []
             assert moved._exit_callbacks is held  # type: ignore[attr-defined]  # noqa: SLF001
+            await moved.aclose()
             await moved.aclose()
 
         asyncio.run(main())
@@ -622,6 +697,17 @@ class TestSingleCleanupHelpers:
 
         assert asyncio.run(main()) is marker
 
+    def test_nullcontext_exits_do_not_suppress(self) -> None:
+        with pytest.raises(ValueError), nullcontext():
+            raise ValueError
+
+        async def main() -> None:
+            async with nullcontext():
+                raise KeyError
+
+        with pytest.raises(KeyError):
+            asyncio.run(main())
+
 
 class TestSuppress:
     """`suppress(*exceptions)` | O(1); an exception group is split in O(g)
@@ -680,9 +766,9 @@ class TestSuppress:
         assert ratio > 20, f"100x the group cost x{ratio:.1f}; a constant split gives x1"
 
 
-class TestProcessWideSwaps:
-    """`redirect_stdout`, `redirect_stderr` and `chdir` | O(1): process-wide
-    state, restored on exit, and the same object nests in itself."""
+class TestGlobalSwaps:
+    """`redirect_stdout`, `redirect_stderr` and `chdir` | O(1): state every
+    thread sees, restored on exit, and the same object nests in itself."""
 
     @staticmethod
     def seen_from_another_thread(read: Callable[[], Any]) -> Any:
@@ -696,7 +782,9 @@ class TestProcessWideSwaps:
         ("redirect", "name"),
         [(redirect_stdout, "stdout"), (redirect_stderr, "stderr")],
     )
-    def test_redirect_restores_nests_and_is_process_wide(self, redirect: Any, name: str) -> None:
+    def test_redirect_restores_nests_and_is_seen_by_other_threads(
+        self, redirect: Any, name: str
+    ) -> None:
         original = getattr(sys, name)
         buffer = io.StringIO()
         manager = redirect(buffer)
@@ -710,7 +798,45 @@ class TestProcessWideSwaps:
         assert getattr(sys, name) is original
         assert buffer.getvalue() == "x"
 
-    def test_chdir_restores_nests_and_is_process_wide(self, tmp_path: pathlib.Path) -> None:
+    @pytest.mark.parametrize("redirect", [redirect_stdout, redirect_stderr])
+    def test_entering_a_redirect_returns_the_new_target(self, redirect: Any) -> None:
+        buffer = io.StringIO()
+
+        with redirect(buffer) as target:
+            assert target is buffer
+
+    def test_chdir_saves_the_directory_once_per_entry(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        start = os.getcwd()
+        real_chdir = os.chdir
+        calls: list[str] = []
+
+        def counting_getcwd() -> str:
+            calls.append("getcwd")
+            return start
+
+        def counting_chdir(path: Any) -> None:
+            calls.append("chdir")
+            real_chdir(path)
+
+        monkeypatch.setattr(os, "getcwd", counting_getcwd)
+        monkeypatch.setattr(os, "chdir", counting_chdir)
+        manager = chdir(tmp_path)
+
+        with manager:
+            assert calls == ["getcwd", "chdir"]
+            with manager:
+                assert calls == ["getcwd", "chdir"] * 2
+            assert calls == ["getcwd", "chdir"] * 2 + ["chdir"]
+
+        assert calls == ["getcwd", "chdir"] * 2 + ["chdir"] * 2
+        monkeypatch.undo()
+        assert os.getcwd() == start
+
+    def test_chdir_restores_nests_and_is_seen_by_other_threads(
+        self, tmp_path: pathlib.Path
+    ) -> None:
         start = os.getcwd()
         manager = chdir(tmp_path)
 
@@ -724,6 +850,29 @@ class TestProcessWideSwaps:
             assert os.path.samefile(self.seen_from_another_thread(os.getcwd), tmp_path)
 
         assert os.getcwd() == start
+
+
+class AsyncRecorder(AsyncContextDecorator):
+    """An async context decorator that records entering and leaving."""
+
+    def __init__(self) -> None:
+        self.events: list[str] = []
+
+    async def __aenter__(self) -> AsyncRecorder:
+        self.events.append("enter")
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        self.events.append("exit")
+
+
+def iterate_async(iterator: AsyncIterator[int]) -> list[int]:
+    """Every item of an async iterator, collected under `asyncio.run()`."""
+
+    async def collect() -> list[int]:
+        return [n async for n in iterator]
+
+    return asyncio.run(collect())
 
 
 class TestBaseClasses:
@@ -793,15 +942,86 @@ class TestBaseClasses:
         async def work() -> None:
             events.append("body")
             await asyncio.sleep(0)
+            events.append("resumed")
 
         coroutine = work()
         events.append("called")
         asyncio.run(coroutine)
 
         if sys.version_info >= (3, 15):
+            assert events == ["called", "enter", "body", "resumed", "exit"]
+        else:
+            assert events == ["enter", "exit", "called", "body", "resumed"]
+
+    def test_a_decorated_async_generator_is_wrapped_across_its_iteration(self) -> None:
+        events: list[str] = []
+
+        class Tracked(ContextDecorator):
+            def __enter__(self) -> Tracked:
+                events.append("enter")
+                return self
+
+            def __exit__(self, *exc: Any) -> None:
+                events.append("exit")
+
+        @Tracked()
+        async def numbers() -> AsyncIterator[int]:
+            events.append("body")
+            yield 1
+
+        async def main() -> list[int]:
+            iterator = numbers()
+            events.append("called")
+            return [n async for n in iterator]
+
+        assert asyncio.run(main()) == [1]
+
+        if sys.version_info >= (3, 15):
             assert events == ["called", "enter", "body", "exit"]
         else:
             assert events == ["enter", "exit", "called", "body"]
+
+    def test_an_async_context_decorator_wraps_a_coroutine_across_its_await(self) -> None:
+        tracked = AsyncRecorder()
+
+        @tracked
+        async def work() -> None:
+            tracked.events.append("body")
+            await asyncio.sleep(0)
+            tracked.events.append("resumed")
+
+        coroutine = work()
+        tracked.events.append("called")
+        asyncio.run(coroutine)
+
+        assert tracked.events == ["called", "enter", "body", "resumed", "exit"]
+
+    def test_an_async_context_decorator_wraps_generators_from_315(self) -> None:
+        tracked = AsyncRecorder()
+        decorate: Any = tracked
+
+        @decorate
+        def numbers() -> Iterator[int]:
+            tracked.events.append("generator")
+            yield 1
+
+        @decorate
+        async def async_numbers() -> AsyncIterator[int]:
+            tracked.events.append("async generator")
+            yield 2
+
+        if sys.version_info >= (3, 15):
+            assert [iterate_async(numbers()), iterate_async(async_numbers())] == [[1], [2]]
+            assert tracked.events == [
+                *("enter", "generator", "exit"),
+                *("enter", "async generator", "exit"),
+            ]
+        else:
+            for make in (numbers, async_numbers):
+                made = make()
+                assert inspect.iscoroutine(made)
+                with pytest.raises(TypeError):
+                    asyncio.run(made)
 
     def test_enter_returns_self(self) -> None:
         class Plain(AbstractContextManager):  # type: ignore[type-arg]
@@ -843,6 +1063,35 @@ class TestBaseClasses:
         assert not isinstance(Unchecked(), AbstractContextManager)
         assert isinstance(Child(), AbstractContextManager), "the answer was not cached"
 
+    def test_an_inherited_abstract_exit_refuses_instantiation(self) -> None:
+        class NoExit(AbstractContextManager):  # type: ignore[type-arg]
+            pass
+
+        class NoAsyncExit(AbstractAsyncContextManager):  # type: ignore[type-arg]
+            pass
+
+        with pytest.raises(TypeError, match="abstract"):
+            NoExit()  # type: ignore[abstract]
+        with pytest.raises(TypeError, match="abstract"):
+            NoAsyncExit()  # type: ignore[abstract]
+
+    def test_the_inherited_exit_bodies_return_none(self) -> None:
+        class Plain(AbstractContextManager):  # type: ignore[type-arg]
+            def __exit__(self, *exc: Any) -> Any:
+                parent: Any = super()
+                return parent.__exit__(*exc)
+
+        class AsyncPlain(AbstractAsyncContextManager):  # type: ignore[type-arg]
+            async def __aexit__(self, *exc: Any) -> Any:
+                parent: Any = super()
+                return await parent.__aexit__(*exc)
+
+        error = ValueError()
+        assert Plain().__exit__(ValueError, error, None) is None
+        assert asyncio.run(AsyncPlain().__aexit__(ValueError, error, None)) is None
+        with pytest.raises(ValueError), Plain():
+            raise ValueError
+
     def test_the_async_abc_is_structural(self) -> None:
         class Async:
             async def __aenter__(self) -> None:
@@ -857,6 +1106,151 @@ class TestBaseClasses:
         del Async.__aexit__
 
         assert isinstance(Async(), AbstractAsyncContextManager), "the answer was not cached"
+
+
+class CountingMeta(type):
+    """Counts reads of a class's `__dict__`, which `_check_methods` makes per MRO entry."""
+
+    reads = 0
+
+    @property
+    def __dict__(cls) -> Any:  # type: ignore[override]
+        CountingMeta.reads += 1
+        return type.__dict__["__dict__"].__get__(cls)
+
+
+def deep_class(depth: int, methods: dict[str, Any]) -> type:
+    """A class `depth` levels below the root that defines `methods`."""
+    cls: type = CountingMeta("Root", (), dict(methods))
+    for level in range(depth):
+        cls = CountingMeta(f"Level{level}", (cls,), {})
+    return cls
+
+
+class TestSubclassHookWalksTheMro:
+    """The structural hook, `AbstractContextManager.__subclasshook__(C)` |
+    O(L) | O(1): for each method it reads class namespaces down the MRO of C
+    until it finds the method, so with both methods defined at the root of a
+    deep chain ten times the depth costs about ten times the reads, where a
+    constant hook gives x1 and a quadratic one x100. The hook is called
+    directly, so `abc`'s caching around it is not part of the count."""
+
+    SYNC = {"__enter__": lambda self: self, "__exit__": lambda self, *exc: None}
+    ASYNC = {"__aenter__": lambda self: self, "__aexit__": lambda self, *exc: None}
+
+    @staticmethod
+    def reads(abc_class: Any, methods: dict[str, Any], depth: int) -> int:
+        cls = deep_class(depth, methods)
+        CountingMeta.reads = 0
+        assert abc_class.__subclasshook__(cls) is True
+        return CountingMeta.reads
+
+    @pytest.mark.parametrize(
+        ("abc_class", "methods"),
+        [(AbstractContextManager, SYNC), (AbstractAsyncContextManager, ASYNC)],
+        ids=["AbstractContextManager", "AbstractAsyncContextManager"],
+    )
+    def test_reads_grow_with_the_mro(self, abc_class: Any, methods: dict[str, Any]) -> None:
+        shallow, deep = self.reads(abc_class, methods, 100), self.reads(abc_class, methods, 1_000)
+
+        assert 5 < deep / shallow < 20, f"10x the MRO took {shallow} then {deep} reads"
+
+    def test_a_class_lacking_a_method_falls_through(self) -> None:
+        class OnlyEnter:
+            def __enter__(self) -> None:
+                return None
+
+        class BlockedExit(OnlyEnter):
+            __exit__ = None
+
+        assert AbstractContextManager.__subclasshook__(OnlyEnter) is NotImplemented
+        assert AbstractContextManager.__subclasshook__(BlockedExit) is NotImplemented
+        assert AbstractAsyncContextManager.__subclasshook__(OnlyEnter) is NotImplemented
+
+    def test_a_subclass_of_either_abc_inherits_a_hook_that_declines(self) -> None:
+        class Duck:
+            def __enter__(self) -> None:
+                return None
+
+            def __exit__(self, *exc: Any) -> None:
+                return None
+
+            async def __aenter__(self) -> None:
+                return None
+
+            async def __aexit__(self, *exc: Any) -> None:
+                return None
+
+        class SubABC(AbstractContextManager):  # type: ignore[type-arg]
+            pass
+
+        class AsyncSubABC(AbstractAsyncContextManager):  # type: ignore[type-arg]
+            pass
+
+        assert AbstractContextManager.__subclasshook__(Duck) is True
+        assert AbstractAsyncContextManager.__subclasshook__(Duck) is True
+        assert SubABC.__subclasshook__(Duck) is NotImplemented
+        assert AsyncSubABC.__subclasshook__(Duck) is NotImplemented
+
+
+class TestClassGetitem:
+    """`AbstractContextManager[T]`, `__class_getitem__()` | O(1) | O(1): a
+    `types.GenericAlias` that keeps the argument tuple it was given rather
+    than copying it, at 1,000 arguments."""
+
+    @pytest.mark.parametrize("cls", [AbstractContextManager, AbstractAsyncContextManager])
+    def test_it_is_a_generic_alias_holding_the_same_tuple(self, cls: Any) -> None:
+        arguments = tuple([int] * 1_000)
+
+        alias = cls.__class_getitem__(arguments)
+
+        assert isinstance(alias, types.GenericAlias)
+        assert alias.__origin__ is cls
+        assert alias.__args__ is arguments
+        assert cls[int] == types.GenericAlias(cls, (int,))
+
+
+class TestDecoratingCopiesMetadata:
+    """`@contextmanager`, `ContextDecorator.__call__(func)` and
+    `AsyncContextDecorator.__call__(func)` | O(u) | O(u): the wrapper is a new
+    function holding every entry of the decorated function's `__dict__`, 1,000
+    of them here, against only `__wrapped__` for a function without
+    attributes."""
+
+    class Sync(ContextDecorator):
+        def __enter__(self) -> None:
+            return None
+
+        def __exit__(self, *exc: Any) -> None:
+            return None
+
+    class Async(AsyncContextDecorator):
+        async def __aenter__(self) -> None:
+            return None
+
+        async def __aexit__(self, *exc: Any) -> None:
+            return None
+
+    @pytest.mark.parametrize(
+        "decorate",
+        [contextmanager, asynccontextmanager, Sync(), Async()],
+        ids=["contextmanager", "asynccontextmanager", "ContextDecorator", "AsyncContextDecorator"],
+    )
+    def test_every_attribute_is_copied_into_a_new_wrapper(self, decorate: Any) -> None:
+        def function() -> None:
+            return None
+
+        bare = decorate(function)
+        assert set(vars(bare)) == {"__wrapped__"}
+
+        for n in range(1_000):
+            setattr(function, f"a{n}", n)
+        wrapper = decorate(function)
+
+        assert wrapper is not function
+        assert wrapper.__wrapped__ is function
+        assert vars(wrapper) == {**vars(function), "__wrapped__": function}
+        assert vars(wrapper) is not vars(function)
 
 
 def _blocks() -> list[tuple[int, str]]:

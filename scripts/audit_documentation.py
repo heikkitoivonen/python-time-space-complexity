@@ -269,6 +269,7 @@ DUNDER_MODULES = {
     "concurrent.futures",
     "concurrent.interpreters",
     "configparser",
+    "contextlib",
     "csv",
     "builtins",
 }
@@ -285,6 +286,14 @@ RETURNED_TYPES = {
     "__future__._Feature": ("__future__._Feature", "_Feature"),
     "argparse._SubParsersAction": ("argparse._SubParsersAction", "_SubParsersAction"),
     "asyncio.loop": ("asyncio.SelectorEventLoop", "loop"),
+    "contextlib._GeneratorContextManager": (
+        "contextlib._GeneratorContextManager",
+        "_GeneratorContextManager",
+    ),
+    "contextlib._AsyncGeneratorContextManager": (
+        "contextlib._AsyncGeneratorContextManager",
+        "_AsyncGeneratorContextManager",
+    ),
 }
 # POSIX start methods read os.WNOHANG at import, so on Windows they raise
 # AttributeError rather than ImportError; they are unavailable there, not broken.
