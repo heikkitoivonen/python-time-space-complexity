@@ -5,8 +5,8 @@ and the three factories by the lookups or arguments they carry. Those claims
 are settled by observation: a counting `__eq__`, `__getitem__` or
 `__getattribute__` shows how many operations a call performs, identity shows
 whether a target was updated in place, and traced allocation shows what a copy
-costs. Timing is used twice, where the claim is about growth that no single
-call exposes.
+costs. Timing is used where the claim is about growth that no single call
+exposes.
 
 Measurement scope:
 
@@ -22,6 +22,31 @@ Measurement scope:
   key records no Python `call` event under `sys.setprofile`; a `lambda` key
   records 1,000, and so does `attrgetter` reading a property. Run in a
   subprocess, so the profile hook cannot reach other tests.
+* The explicit `__call__` performs the lookups the call syntax does, counted
+  the same way, and a `methodcaller` passes 0, 6, 7 and 1,000 kept arguments
+  alike, through the call syntax and `__call__` both; from 3.14 the call syntax
+  takes a separate path in Modules/_operator.c for at most 6.
+* `repr()` is written as a call; for integer keys, string names and string or
+  integer arguments, evaluating that text gives an object with the same repr.
+  Four million characters split over 20 and 1,000 keys, names, dotted
+  components or arguments cost under 10x more in the second shape, where
+  recopying the text before each item would cost 50x. For one million
+  characters over 1,000 the peak stays under five times the text, all of it
+  ASCII. An `itemgetter` or `methodcaller` inside a list it keeps prints as
+  `...` rather than recursing.
+* `itemgetter.__reduce__()` hands out the stored key tuple of a several-key
+  getter on every call, and a copy holds that same tuple; a single key comes
+  in a new one-item tuple, itself unchanged. `attrgetter.__reduce__()` builds
+  a new tuple of names, and new strings for dotted ones, on every call.
+  `methodcaller`'s holds the same argument objects, reducing through the class
+  without keyword arguments and through a `functools.partial` with them.
+  Copies, and pickles at every protocol, of getters over integer keys and
+  string names and of callers with string and integer arguments answer as the
+  original does; a lambda kept as a key or argument cannot be pickled.
+* `__getattribute__` finds what the class defines, and raises `AttributeError`
+  for any other name; setting an attribute raises `AttributeError`. Two
+  getters built alike, and a getter and its copy, are unequal, and each new
+  one misses in an `lru_cache`.
 * `countOf` makes 100 comparisons on a 100-item list whose match is at index 3;
   `indexOf` makes 4 there and 100 before raising `ValueError` when nothing
   matches; `contains` on a list stops at the match as `in` does.
@@ -55,8 +80,14 @@ Not settled here:
   `methodcaller`, follow from Modules/_operator.c storing the keys, the split
   dotted names and the arguments; name and key lengths are treated as O(1).
 * The O(a) term in calling a `methodcaller` or `call` is the argument passing
-  of the eventual call, read from Modules/_operator.c; argument count is not
-  varied.
+  of the eventual call, read from Modules/_operator.c; its growth with the
+  argument count is not timed.
+* The O(k) of `attrgetter.__reduce__()`, one step per name and per component
+  joined, and the O(a) of `methodcaller`'s, one per argument copied into the
+  tuple or the `partial`, are read from Modules/_operator.c; neither is timed.
+* The repr of a kept object is taken as linear in its text; one that computes
+  more is the object's own cost.
+* The cost of `pickle.dumps` of a getter or caller is priced with `pickle`.
 * The reduce folds hold every part at one item, so p and t are not varied
   apart; O(p·t) for `add` follows from each step copying the prefix, and the
   p term of `iconcat`'s O(p + t) from one call per part, empty or not.
@@ -70,8 +101,10 @@ Not settled here:
 from __future__ import annotations
 
 import _operator
+import copy
 import operator
 import pathlib
+import pickle
 import re
 import subprocess
 import sys
@@ -79,7 +112,7 @@ import textwrap
 import time
 import tracemalloc
 from collections.abc import Callable
-from functools import reduce
+from functools import lru_cache, partial, reduce
 from typing import Any
 
 import pytest
@@ -436,6 +469,275 @@ class TestMethodcallerAndCall:
     def test_call(self) -> None:
         assert operator.call(divmod, 7, 2) == (3, 1)
         assert operator.call(dict, a=1) == {"a": 1}
+
+
+class PrebuiltRepr:
+    """An object whose repr is one string built beforehand, so a repr of its
+    holder is priced by the copying alone."""
+
+    def __init__(self, length: int) -> None:
+        self.text = "x" * length
+
+    def __repr__(self) -> str:
+        return self.text
+
+
+def wide_itemgetter(count: int, total: int) -> Any:
+    return operator.itemgetter(*[PrebuiltRepr(total // count)] * count)
+
+
+def wide_attrgetter(count: int, total: int) -> Any:
+    return operator.attrgetter(*["x" * (total // count)] * count)
+
+
+def deep_attrgetter(count: int, total: int) -> Any:
+    return operator.attrgetter(".".join(["x" * (total // count)] * count))
+
+
+def positional_methodcaller(count: int, total: int) -> Any:
+    return operator.methodcaller("m", *[PrebuiltRepr(total // count)] * count)
+
+
+def keyword_methodcaller(count: int, total: int) -> Any:
+    value = PrebuiltRepr(total // count)
+    return operator.methodcaller("m", **{f"k{index}": value for index in range(count)})
+
+
+REPR_SHAPES = [
+    wide_itemgetter,
+    wide_attrgetter,
+    deep_attrgetter,
+    positional_methodcaller,
+    keyword_methodcaller,
+]
+
+
+class TestRepr:
+    """`repr()` | O(r) | O(r): the cost follows the text, not the number of keys,
+    names or arguments it is split over, as recopying the text before each one
+    would; a self-reference prints as `...`."""
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "operator.itemgetter(1)",
+            "operator.itemgetter(1, 0)",
+            "operator.itemgetter((1, 0))",
+            "operator.attrgetter('name')",
+            "operator.attrgetter('name', 'parent.name')",
+            "operator.methodcaller('split')",
+            "operator.methodcaller('split', ',', maxsplit=1)",
+        ],
+    )
+    def test_the_repr_is_written_as_a_call(self, text: str) -> None:
+        assert repr(eval(text)) == text
+
+    @pytest.mark.timing
+    @pytest.mark.parametrize("build", REPR_SHAPES)
+    def test_the_text_before_an_item_is_not_recopied(
+        self, build: Callable[[int, int], Any]
+    ) -> None:
+        few = build(20, 4_000_000)
+        many = build(1_000, 4_000_000)
+
+        few_ns = best_ns(lambda: repr(few))
+        many_ns = best_ns(lambda: repr(many))
+
+        assert many_ns < few_ns * 10, (
+            f"50x the items over the same text cost x{many_ns / few_ns:.1f} "
+            f"({few_ns:.0f}ns to {many_ns:.0f}ns); recopying would give x50"
+        )
+
+    @pytest.mark.parametrize("build", REPR_SHAPES)
+    def test_the_peak_tracks_the_text(self, build: Callable[[int, int], Any]) -> None:
+        subject = build(1_000, 1_000_000)
+        length = len(repr(subject))
+
+        peak = peak_bytes(lambda: repr(subject))
+
+        assert length <= peak < 5 * length, f"a {length:,}-character repr peaked at {peak:,} bytes"
+
+    def test_a_self_reference_prints_as_an_ellipsis(self) -> None:
+        kept: list[Any] = []
+        getter = operator.itemgetter(kept)
+        kept.append(getter)
+        assert repr(getter) == "operator.itemgetter([operator.itemgetter(...)])"
+
+        caller = operator.methodcaller("m", kept, key=kept)
+        kept[:] = [caller]
+        inner = "[operator.methodcaller(...)]"
+        assert repr(caller) == f"operator.methodcaller('m', {inner}, key={inner})"
+        kept.clear()
+
+
+FACTORY_RESULTS: list[tuple[Any, Any]] = [
+    (operator.itemgetter(1), ["a", "b"]),
+    (operator.itemgetter(1, 0), ["a", "b"]),
+    (operator.attrgetter("real"), 5),
+    (operator.attrgetter("real.imag", "real"), 5),
+    (operator.methodcaller("split"), "a b"),
+    (operator.methodcaller("split", ",", 1), "a,b,c"),
+    (operator.methodcaller("split", ",", maxsplit=1), "a,b,c"),
+]
+
+
+class TestCopyingAndPickling:
+    """`copy.copy()` and `__reduce__()` are O(1) for `itemgetter`, which shares
+    its keys, O(k) for `attrgetter` and O(a) for `methodcaller`."""
+
+    @pytest.mark.parametrize(("subject", "target"), FACTORY_RESULTS, ids=repr)
+    def test_copies_and_pickles_answer_as_the_original(self, subject: Any, target: Any) -> None:
+        clones = [copy.copy(subject)]
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            clones.append(pickle.loads(pickle.dumps(subject, protocol)))
+
+        for clone in clones:
+            assert clone is not subject
+            assert type(clone) is type(subject)
+            assert repr(clone) == repr(subject)
+            assert clone(target) == subject(target)
+
+    @pytest.mark.parametrize(
+        "subject",
+        [
+            operator.itemgetter(lambda: None),
+            operator.methodcaller("m", lambda: None),
+            operator.methodcaller("m", key=lambda: None),
+        ],
+        ids=["key", "positional", "keyword"],
+    )
+    def test_what_is_kept_has_to_pickle(self, subject: Any) -> None:
+        with pytest.raises((pickle.PicklingError, AttributeError)):
+            pickle.dumps(subject)
+
+    def test_an_itemgetter_hands_out_its_stored_keys(self) -> None:
+        getter = operator.itemgetter(*range(2_000, 3_000))
+
+        factory, keys = getter.__reduce__()
+
+        assert factory is operator.itemgetter
+        assert keys == tuple(range(2_000, 3_000))
+        assert getter.__reduce__()[1] is keys
+        assert copy.copy(getter).__reduce__()[1] is keys, "the copy rebuilt the keys"
+
+    def test_a_single_key_is_handed_out_as_it_is(self) -> None:
+        key = (1, 0)
+
+        getter = operator.itemgetter(key)
+        _, keys = getter.__reduce__()
+        _, again = getter.__reduce__()
+
+        assert len(keys) == 1 and keys[0] is key
+        assert again == keys and again is not keys
+
+    def test_an_attrgetter_joins_its_names_every_time(self) -> None:
+        getter = operator.attrgetter("name", "parent.name")
+
+        factory, names = getter.__reduce__()
+        _, again = getter.__reduce__()
+
+        assert factory is operator.attrgetter
+        assert names == again == ("name", "parent.name")
+        assert names is not again
+        assert names[1] is not again[1], "the dotted name was stored whole"
+
+    def test_a_methodcaller_reduces_through_its_class(self) -> None:
+        first, second = object(), object()
+        caller = operator.methodcaller("m", first, second)
+
+        factory, args = caller.__reduce__()
+
+        assert factory is operator.methodcaller
+        assert args[0] == "m" and args[1] is first and args[2] is second
+        assert caller.__reduce__()[1] is not args
+
+    def test_keyword_arguments_reduce_through_a_partial(self) -> None:
+        first, second = object(), object()
+        caller = operator.methodcaller("m", first, key=second)
+
+        for subject in (caller, copy.copy(caller)):
+            factory, args = subject.__reduce__()
+
+            assert type(factory) is partial
+            assert factory.func is operator.methodcaller
+            assert factory.args == ("m",)
+            assert factory.keywords["key"] is second and len(factory.keywords) == 1
+            assert len(args) == 1 and args[0] is first
+
+
+class TestEveryGetterAndCaller:
+    """Attribute reading is the generic lookup, and equality is identity."""
+
+    def test_the_dunder_call_does_the_same_lookups(self) -> None:
+        record = CountingDict(a=1, b=2, c=3)
+        CountingDict.lookups = 0
+        assert operator.itemgetter("a", "b", "c").__call__(record) == (1, 2, 3)
+        assert CountingDict.lookups == 3
+
+        obj = Traced()
+        obj.b = Traced()  # type: ignore[attr-defined]
+        obj.b.c = 5  # type: ignore[attr-defined]
+        Traced.lookups = 0
+        assert operator.attrgetter("b.c", "b.c").__call__(obj) == (5, 5)
+        assert Traced.lookups == 4
+
+    @pytest.mark.parametrize("count", [0, 6, 7, 1_000])
+    @pytest.mark.parametrize("keyword", [False, True])
+    def test_a_methodcaller_passes_any_number_of_arguments(self, count: int, keyword: bool) -> None:
+        received: list[tuple[Any, ...]] = []
+
+        class Target(Traced):
+            def method(self, *args: Any, **kwargs: Any) -> None:
+                received.append((args, kwargs))
+
+        # Plain objects are equal only to themselves, so equality is identity here
+        args = () if keyword else tuple(object() for _ in range(count))
+        kwargs = {f"k{index}": object() for index in range(count)} if keyword else {}
+        caller = operator.methodcaller("method", *args, **kwargs)
+        target = Target()
+
+        for call in (caller, caller.__call__):
+            received.clear()
+            Traced.lookups = 0
+
+            call(target)
+
+            assert Traced.lookups == 1
+            assert received == [(args, kwargs)]
+
+    @pytest.mark.parametrize(("subject", "target"), FACTORY_RESULTS, ids=repr)
+    def test_only_the_class_supplies_attributes(self, subject: Any, target: Any) -> None:
+        assert subject.__getattribute__("__call__")(target) == subject(target)
+        with pytest.raises(AttributeError):
+            subject.__getattribute__("missing")
+        with pytest.raises(AttributeError):
+            subject.label = "new"
+
+    def test_equality_is_identity(self) -> None:
+        for build in (
+            lambda: operator.itemgetter(1),
+            lambda: operator.attrgetter("name"),
+            lambda: operator.methodcaller("split"),
+        ):
+            getter = build()
+            assert getter == getter
+            assert getter != build()
+            assert getter != copy.copy(getter)
+            assert hash(getter) == object.__hash__(getter)
+
+    def test_a_getter_built_per_call_misses_in_a_cache(self) -> None:
+        @lru_cache
+        def apply(key: Any) -> Any:
+            return key((1, 2))
+
+        shared = operator.itemgetter(1)
+        for _ in range(5):
+            apply(shared)
+        assert apply.cache_info().misses == 1
+
+        for _ in range(5):
+            apply(operator.itemgetter(1))
+        assert apply.cache_info().misses == 6
 
 
 PROFILE_SCRIPT = """

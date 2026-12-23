@@ -430,6 +430,8 @@ DUNDER_MODULES = {
     "ntpath",
     "nturl2path",
     "numbers",
+    "opcode",
+    "operator",
     "optparse",
     "builtins",
 }
