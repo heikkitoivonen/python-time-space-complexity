@@ -23,7 +23,8 @@ client's share is linear, not that the call returns promptly.
 | `imaplib.IMAP4(host='', port=IMAP4_PORT, timeout=None)` | O(n) | O(n) | Connects, reads the greeting and learns `capabilities` before returning |
 | `imaplib.IMAP4_SSL(host='', port=IMAP4_SSL_PORT, *, ssl_context=None, timeout=None)` | O(n) | O(n) | As `IMAP4`, over TLS from the first byte |
 | `imaplib.IMAP4_stream(command)` | O(n) | O(n) | Runs `command` through the shell and talks IMAP over its standard input and output |
-| `with IMAP4(...) as imap:` | O(n) | O(n) | Leaving the block calls `logout()` |
+| `with imap`, `IMAP4.__enter__()` | O(1) | O(1) | Returns the connection itself and sends nothing |
+| Leaving the `with` block, `IMAP4.__exit__(*args)` | O(n) | O(n) | Calls `logout()` unless it has been called already. A timeout while waiting for the reply is ignored; a `BAD` reply (`IMAP4.error`) or a connection the server has closed (`IMAP4.abort`) raises in place of any exception from the block |
 | `IMAP4.open(host='', port=IMAP4_PORT, timeout=None)`, `IMAP4.shutdown()` | O(1) | O(1) | The constructor calls `open()` and `logout()` calls `shutdown()`; override them to change the transport |
 | `IMAP4.read(size)` | O(size) | O(size) | Reads exactly `size` bytes unless the connection ends first |
 | `IMAP4.readline()` | O(l) | O(l) | A line over 1,000,000 bytes raises `IMAP4.error` |
@@ -41,7 +42,7 @@ client's share is linear, not that the call returns promptly.
 | `IMAP4.capability()`, `IMAP4.namespace()`, `IMAP4.noop()`, `IMAP4.check()` | O(c + n) | O(c + n) | |
 | `IMAP4.enable(capability)` | O(c + n) | O(c + n) | Raises `IMAP4.error` if `ENABLE` is not in `capabilities`; `UTF8=ACCEPT` switches the connection to UTF-8 |
 | `IMAP4.proxyauth(user)` | O(c + n) | O(c + n) | |
-| `IMAP4.logout()` | O(n) | O(n) | Sends `LOGOUT` and closes the connection |
+| `IMAP4.logout()` | O(n) | O(n) | Sends `LOGOUT`, waits for the reply and closes the connection; on a timeout, end of stream or `BAD` reply it raises with the connection still open, for `shutdown()` to close |
 
 ### IMAP4 mailbox commands
 
@@ -88,7 +89,7 @@ client's share is linear, not that the call returns promptly.
 | `IMAP4.utf8_enabled` | O(1) | O(1) | `True` after `enable('UTF8=ACCEPT')` succeeds |
 | `IMAP4.debug` | O(1) | O(1) | Debug level; higher levels write more of the conversation to standard error |
 | `IMAP4.print_log()` | O(l) | O(l) | Prints at most the last ten logged lines to standard error; l = the longest of them |
-| `IMAP4.COMMAND`, for any command in upper case | O(1) | O(1) | An alias for the lower-case method |
+| `IMAP4.COMMAND`, for a command in upper case, `IMAP4.__getattr__(attr)` | O(1) | O(1) | The lower-case method, so `imap.NOOP()` calls `noop()`; an unknown name raises `AttributeError`, as do `EXAMINE` and `MOVE`, which have no method |
 | `IMAP4.error`, `IMAP4.abort`, `IMAP4.readonly` | O(1) | O(1) | `abort` subclasses `error` and means reconnect; `readonly` subclasses `abort` and means the mailbox became read-only |
 
 ### Idler
@@ -96,8 +97,9 @@ client's share is linear, not that the call returns promptly.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `IMAP4.idle(duration=None)` | O(1) | O(1) | Python 3.14+. Returns an `Idler`; nothing is sent until the `with` block starts |
-| `with imap.idle() as idler:` | O(n) | O(n) | Sends `IDLE` on entry and `DONE` on exit; responses not yet yielded move to `untagged_responses` |
-| Iterating an `Idler` | O(n) | O(n) | Yields each untagged response as `(type, [data])` as it arrives, so a loop that keeps none holds one at a time; stops waiting once `duration` seconds have passed since the block started |
+| `with imap.idle() as idler:`, `Idler.__enter__()`, `Idler.__exit__()` | O(n) | O(n) | Sends `IDLE` on entry and `DONE` on exit; responses not yet yielded move to `untagged_responses` |
+| `iter(idler)`, `Idler.__iter__()` | O(1) | O(1) | Returns the `Idler` itself and reads nothing |
+| `next(idler)`, `Idler.__next__()`, iterating an `Idler` | O(n) | O(n) | Yields each untagged response as `(type, [data])` as it arrives, so a loop that keeps none holds one at a time; stops waiting once `duration` seconds have passed since the block started |
 | `Idler.burst(interval=0.1)` | O(n) | O(n) | Yields the next response and any that follow it within `interval` seconds of each other |
 
 ### Module functions

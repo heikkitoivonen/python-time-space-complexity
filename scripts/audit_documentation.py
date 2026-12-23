@@ -351,6 +351,10 @@ DUNDER_MODULES = {
     "graphlib",
     "grp",
     "gzip",
+    "idlelib",
+    "imaplib",
+    "imghdr",
+    "imp",
     "builtins",
 }
 # A class's own row prices its construction, and __annotate__ is annotation metadata.
@@ -375,6 +379,7 @@ RETURNED_TYPES = {
         "_AsyncGeneratorContextManager",
     ),
     "functools.lru_cache": ("functools._lru_cache_wrapper", "lru_cache"),
+    "imaplib.IMAP4.Idler": ("imaplib.Idler", "Idler"),
 }
 # POSIX start methods read os.WNOHANG at import, so on Windows they raise
 # AttributeError rather than ImportError; they are unavailable there, not broken.

@@ -42,12 +42,25 @@ Measurement scope:
   digits built before timing starts.
 * Connection rows are observed on the fake: the constructor leaves
   `capabilities` as a tuple of upper-case names and `PROTOCOL_VERSION`
-  `'IMAP4REV1'`; leaving a `with` block sends `LOGOUT`; upper-case command
-  names alias the methods; `readline()` returns one line; `read()` returns
+  `'IMAP4REV1'`; every upper-case name in `imaplib.Commands` gives the
+  lower-case method except `EXAMINE` and `MOVE`, which raise
+  `AttributeError` as an unknown or mixed-case name does; `readline()` returns
+  one line; `read()` returns
   what it was asked for, or less at the end of the stream; `socket()` returns
   the connection's socket; `IMAP4_stream` talks to a Python script over its
   pipes; `IMAP4_SSL` is an `IMAP4` which, from 3.12, takes no `keyfile` or
   `certfile` and a keyword-only `ssl_context`.
+* Entering a `with` block returns the connection and sends nothing. Leaving
+  it sends `LOGOUT`, closes the socket and lets the block's own exception
+  out; it sends nothing once `logout()` has been called. A timeout while
+  waiting for the reply makes `logout()` raise `TimeoutError` and the block
+  swallow it. A `BAD` reply raises `IMAP4.error`, and the end of the stream
+  or a failed send `IMAP4.abort`, with the block's exception in the
+  `__context__` chain. A connection reset while waiting is an `IMAP4.abort`
+  from 3.14, where `readline()` takes it for the end of the stream, and a
+  swallowed `ConnectionResetError` before; the page leaves that out. In all
+  five cases the socket is open until `shutdown()`. `IMAP4_SSL` and
+  `IMAP4_stream` inherit all three dunders.
 * Session and mailbox rows are observed on the fake: `enable()` raises
   without `ENABLE` in `capabilities` and sets `utf8_enabled` after
   `UTF8=ACCEPT`; `starttls()` wraps the socket with the given context and
@@ -59,7 +72,9 @@ Measurement scope:
   command and returns `OK`.
 * `print_log()` prints at most ten logged lines after twenty commands, and
   `debug = 4` writes the conversation to standard error.
-* On 3.14+, `idle()` sends nothing until its block starts; iterating yields
+* On 3.14+, `idle()` sends nothing until its block starts; entering returns
+  the `Idler`, `iter()` returns it too and reads nothing, and one `next()`
+  takes one of two queued responses; iterating yields
   `('EXISTS', [b'4'])` without storing it in `untagged_responses`; `DONE` is
   sent on exit; two responses that arrive before the continuation and are
   never iterated are in `untagged_responses` after the block; `burst()`
@@ -108,14 +123,12 @@ Not settled here:
 * On 3.14, `readline()` also copies what remains of the last receive, at
   most `io.DEFAULT_BUFFER_SIZE` bytes, on every line; that is a per-line
   constant, not a change of bound, and is not asserted.
+* Attribute names are treated as O(1) long, so `__getattr__()` is O(1): a
+  dictionary lookup and one `str.lower()`, read from Lib/imaplib.py.
 * How much a server pushes between commands, the widths of real `FETCH`
   responses, and `IMAP4_SSL` over a real TLS connection are not varied.
   `setannotation()` and the ACL and quota commands are only sent, since
   their response formats come from extensions the fake does not model.
-* The page-scoped audit lists `imaplib.IMAP4.Idler.burst` as documented but
-  unresolved: the official inventory files `Idler` under `IMAP4`, while the
-  class is `imaplib.Idler` at run time. The page documents it as
-  `Idler.burst()` under `### Idler`, and `TestIdler` runs it.
 """
 
 from __future__ import annotations
@@ -483,6 +496,7 @@ class FakeSocket:
     def __init__(self, server: FakeServer) -> None:
         self.server = server
         self.sent: list[bytes] = []
+        self.closed = False
 
     def recv(self, size: int) -> bytes:
         return self.server.take(size)
@@ -505,7 +519,7 @@ class FakeSocket:
         pass
 
     def close(self) -> None:
-        pass
+        self.closed = True
 
 
 class FakeIMAP4(imaplib.IMAP4):
@@ -517,6 +531,21 @@ class FakeIMAP4(imaplib.IMAP4):
 
     def _create_socket(self, timeout: float | None) -> Any:
         return FakeSocket(self.server)
+
+
+class RecordingIMAP4(FakeIMAP4):
+    """Keeps the exceptions `logout()` raised."""
+
+    def __init__(self, server: FakeServer | None = None) -> None:
+        self.logout_errors: list[Exception] = []
+        super().__init__(server)
+
+    def logout(self) -> tuple[str, list[Any]]:
+        try:
+            return super().logout()
+        except Exception as error:
+            self.logout_errors.append(error)
+            raise
 
 
 def install_fake_network() -> None:
@@ -858,22 +887,27 @@ class TestConnections:
         assert imap.state == "NONAUTH"
         assert server.commands == ["CAPABILITY"]
 
-    def test_leaving_the_block_logs_out(self) -> None:
-        server = FakeServer()
-
-        with FakeIMAP4(server) as imap:
-            imap.login("user", "password")
-
-        assert server.commands[-1] == "LOGOUT"
-        assert imap.state == "LOGOUT"
-
-    def test_upper_case_names_alias_the_methods(self) -> None:
+    def test_upper_case_names_give_the_methods(self) -> None:
         imap = FakeIMAP4()
+        without_a_method = {"EXAMINE", "MOVE"}
 
         assert imap.NOOP == imap.noop
         assert imap.NOOP()[0] == "OK"
-        with pytest.raises(AttributeError):
-            _ = imap.NOTACOMMAND
+        # xatom() adds the names it is given to Commands, so skip any of those.
+        names = {name for name in imaplib.Commands if not name.startswith("X")}
+        assert without_a_method < names
+        for name in names - without_a_method:
+            assert getattr(imap, name) == getattr(imap, name.lower()), name
+
+    @pytest.mark.parametrize("name", ["NOTACOMMAND", "Noop", "EXAMINE", "MOVE"])
+    def test_names_without_a_method_raise(self, name: str) -> None:
+        with pytest.raises(AttributeError, match="Unknown IMAP4 command"):
+            getattr(FakeIMAP4(), name)
+
+    def test_the_other_clients_inherit_the_dunders(self) -> None:
+        for client in (imaplib.IMAP4_SSL, imaplib.IMAP4_stream):
+            for name in ("__enter__", "__exit__", "__getattr__"):
+                assert inspect.getattr_static(client, name) is imaplib.IMAP4.__dict__[name]
 
     def test_read_readline_send_and_socket(self) -> None:
         server = FakeServer()
@@ -930,6 +964,136 @@ class TestConnections:
         assert imap.noop()[0] == "OK"
         assert imap.logout()[0] == "BYE"
         assert imap.process.returncode == 0  # type: ignore[attr-defined]
+
+
+class TestLeavingTheWithBlock:
+    """`__enter__` | O(1): the connection itself. `__exit__` | O(n): a
+    `logout()` whose timeout is swallowed and whose `IMAP4.error` is not.
+    `RecordingIMAP4` records what `logout()` raised, so a swallowed error is
+    shown to have been there to swallow."""
+
+    def test_entering_returns_the_connection_and_sends_nothing(self) -> None:
+        server = FakeServer()
+        imap = FakeIMAP4(server)
+        sent = list(server.commands)
+
+        with imap as entered:
+            assert entered is imap
+            assert server.commands == sent
+
+    def test_leaving_logs_out_and_closes(self) -> None:
+        server = FakeServer()
+
+        with FakeIMAP4(server) as imap:
+            imap.login("user", "password")
+            sock: Any = imap.socket()
+
+        assert server.commands[-1] == "LOGOUT"
+        assert imap.state == "LOGOUT"
+        assert sock.closed
+
+    def test_leaving_after_logout_sends_nothing(self) -> None:
+        server = FakeServer()
+
+        with FakeIMAP4(server) as imap:
+            sock: Any = imap.socket()
+            imap.logout()
+            sent = list(sock.sent)
+
+        assert server.commands[-1] == "LOGOUT"
+        assert sock.sent == sent
+
+    def test_leaving_lets_the_blocks_exception_out(self) -> None:
+        server = FakeServer()
+
+        with pytest.raises(KeyError), FakeIMAP4(server):
+            raise KeyError("from the block")
+
+        assert server.commands[-1] == "LOGOUT"
+
+    @staticmethod
+    def _break_logout(imap: FakeIMAP4, failure: str) -> None:
+        """Make the reply to `LOGOUT` fail in one of five ways."""
+        server = imap.server
+        sock: Any = imap.socket()
+
+        def silent(server: FakeServer, tag: bytes, args: bytes, by_uid: bool) -> None:
+            if failure == "bad reply":
+                server.write(tag + b" BAD no\r\n")
+            elif failure == "timeout":
+                server.timeout = 0.1  # FakeServer.take() raises TimeoutError
+            elif failure == "reset":
+                server.take = reset  # type: ignore[method-assign]
+
+        def reset(size: int) -> bytes:
+            raise ConnectionResetError("reset by peer")
+
+        def broken_pipe(data: bytes) -> None:
+            raise BrokenPipeError("broken pipe")
+
+        server.handlers[b"LOGOUT"] = silent
+        if failure == "failed send":
+            sock.sendall = broken_pipe
+
+    def test_a_timeout_is_swallowed(self) -> None:
+        with RecordingIMAP4() as imap:
+            sock: Any = imap.socket()
+            self._break_logout(imap, "timeout")
+
+        assert [type(error) for error in imap.logout_errors] == [TimeoutError]
+        assert not sock.closed
+        imap.shutdown()
+        assert sock.closed
+
+    def test_a_reset_is_an_abort_from_3_14_and_swallowed_before(self) -> None:
+        imap = RecordingIMAP4()
+        sock: Any = imap.socket()
+        try:
+            with imap:
+                self._break_logout(imap, "reset")
+        except imaplib.IMAP4.abort:
+            assert sys.version_info >= (3, 14)
+        else:
+            assert sys.version_info < (3, 14)
+
+        expected = imaplib.IMAP4.abort if sys.version_info >= (3, 14) else ConnectionResetError
+        assert [type(error) for error in imap.logout_errors] == [expected]
+        assert not sock.closed
+        imap.shutdown()
+        assert sock.closed
+
+    @pytest.mark.parametrize(
+        ("failure", "raised"),
+        [
+            ("bad reply", imaplib.IMAP4.error),
+            ("end of stream", imaplib.IMAP4.abort),
+            ("failed send", imaplib.IMAP4.abort),
+        ],
+    )
+    def test_an_imap4_error_replaces_the_blocks_exception(
+        self, failure: str, raised: type[Exception]
+    ) -> None:
+        imap = RecordingIMAP4()
+        sock: Any = imap.socket()
+
+        with pytest.raises(raised) as caught, imap:
+            self._break_logout(imap, failure)
+            raise KeyError("from the block")
+
+        assert caught.type is raised
+        assert imap.logout_errors == [caught.value]
+        context = caught.value.__context__
+        while context is not None and not isinstance(context, KeyError):
+            context = context.__context__
+        assert isinstance(context, KeyError)
+        assert not sock.closed
+        imap.shutdown()
+        assert sock.closed
+
+    @pytest.mark.parametrize("failure", ["bad reply", "end of stream", "failed send"])
+    def test_an_imap4_error_raises_out_of_a_clean_block(self, failure: str) -> None:
+        with pytest.raises(imaplib.IMAP4.error), FakeIMAP4() as imap:
+            self._break_logout(imap, failure)
 
 
 class TestSessionAndMailboxCommands:
@@ -1127,6 +1291,21 @@ class TestIdler:
         imap.idle(duration=1)  # type: ignore[attr-defined]
 
         assert server.commands == sent
+
+    def test_the_idler_is_its_own_context_and_iterator(self) -> None:
+        server, imap = self._idling([b"* 4 EXISTS", b"* 1 RECENT"])
+        idler = imap.idle(duration=5)  # type: ignore[attr-defined]
+
+        with idler as entered:
+            assert entered is idler
+            unread = list(server._out)
+            assert iter(idler) is idler
+            assert list(server._out) == unread
+            assert next(idler) == ("EXISTS", [b"4"])
+            assert b"".join(server._out) == b"* 1 RECENT\r\n"
+            assert next(idler) == ("RECENT", [b"1"])
+            with pytest.raises(StopIteration):
+                next(idler)  # nothing more before the socket times out
 
     def test_responses_are_yielded_not_stored(self) -> None:
         server, imap = self._idling([b"* 4 EXISTS"])
