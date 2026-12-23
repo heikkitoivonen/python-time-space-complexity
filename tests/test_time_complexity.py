@@ -69,6 +69,15 @@ Measurement scope:
 * `struct_time` is asserted to have nine indexable items for timestamps 0,
   1e9 and 2e9, eleven named fields, `tm_zone` and `tm_gmtoff` outside the
   tuple, and to accept nine to eleven items and reject eight and twelve.
+  Two instances with the same nine items and different zones and offsets are
+  equal, hash alike and equal the plain tuple, and repr() is those nine items
+  and nothing else. `__reduce__()` hands back all eleven field objects, the
+  last two in a dict; `copy.copy()`, `copy.deepcopy()` and a pickle at every
+  protocol keep all eleven, where `struct_time(moment)` and
+  `struct_time(tuple(moment))` leave the last two None. From 3.13
+  `__replace__()` takes each of the eleven names in turn and shares the other
+  ten objects, takes none, and raises TypeError for an unknown name or a
+  positional argument; before 3.13 it is asserted absent.
   `asctime()` and `ctime()` are 24 characters across four-digit years, and
   `asctime()` 21 for year 1 and 25 for year 10,000.
 * On Linux, every Unix-only name the page lists is asserted present, and
@@ -101,21 +110,25 @@ Not settled here:
   exists.
 * `struct_time.n_fields`, `n_sequence_fields` and `n_unnamed_fields` are
   runtime attributes absent from the official documentation, so the page does
-  not list them.
+  not list them. `struct_time.tm_day`, in the 3.11 documentation, is a
+  misspelling of `tm_mday`: no such attribute exists.
 
-Axes not varied: non-C locales for `strftime()` and `strptime()`, formats
-with non-ASCII text, directives whose output is empty, timestamps before the
+Axes not varied: the size of a `struct_time`'s items, which the module fills
+with small ints and strings, non-C locales for `strftime()` and `strptime()`,
+formats with non-ASCII text, directives whose output is empty, timestamps before the
 epoch, and any interpreter but the pinned one except for the version-gated
-warning.
+warning and `__replace__()`.
 """
 
 from __future__ import annotations
 
 import _strptime
+import copy
 import datetime
 import math
 import os
 import pathlib
+import pickle
 import re
 import signal
 import subprocess
@@ -523,6 +536,88 @@ class TestStructTime:
         for bad in (nine[:8], (*nine, "X", 60, 0)):
             with pytest.raises(TypeError):
                 time.struct_time(bad)
+
+    @staticmethod
+    def distinct(zone: str = "ZONE", offset: str = "80000") -> time.struct_time:
+        """An instance whose fields are eleven distinct objects. The items are
+        equal, and not identical, from one call to the next."""
+        items = [int(f"7{index:04d}") for index in range(9)]
+        return time.struct_time((*items, zone, int(offset)))
+
+    def test_equality_and_hash_see_the_nine_items_alone(self) -> None:
+        east, west = self.distinct("EAST", "80000"), self.distinct("WEST", "90000")
+        assert (east.tm_zone, east.tm_gmtoff) != (west.tm_zone, west.tm_gmtoff)
+
+        assert east == west == tuple(east)
+        assert hash(east) == hash(west) == hash(tuple(east))
+        for index in range(9):
+            items = list(east)
+            items[index] += 1
+            other = time.struct_time((*items, "EAST", 80_000))
+            assert other != east
+            assert hash(other) == hash(tuple(items))
+
+    def test_repr_shows_the_nine_items_and_nothing_else(self) -> None:
+        for moment in (time.gmtime(0), time.localtime(10**9), self.distinct()):
+            fields = ", ".join(
+                f"{name}={value!r}" for name, value in zip(self.NINE, moment, strict=True)
+            )
+            assert repr(moment) == f"time.struct_time({fields})"
+
+    def test_reduce_hands_back_all_eleven_fields(self) -> None:
+        moment = self.distinct()
+
+        cls, arguments = moment.__reduce__()
+        assert cls is time.struct_time
+        assert isinstance(arguments, tuple)
+        items, others = arguments
+
+        assert type(items) is tuple and len(items) == 9
+        assert all(new is old for new, old in zip(items, moment, strict=True))
+        assert type(others) is dict and set(others) == {"tm_zone", "tm_gmtoff"}
+        assert all(value is getattr(moment, name) for name, value in others.items())
+
+    def test_a_copy_and_a_pickle_keep_the_zone_and_offset(self) -> None:
+        for moment in (time.gmtime(0), time.localtime(10**9), self.distinct()):
+            assert moment.tm_zone is not None and moment.tm_gmtoff is not None
+            twins = [copy.copy(moment), copy.deepcopy(moment)]
+            for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+                twins.append(pickle.loads(pickle.dumps(moment, protocol)))
+            for twin in twins:
+                assert twin is not moment and type(twin) is time.struct_time
+                assert twin == moment
+                assert (twin.tm_zone, twin.tm_gmtoff) == (moment.tm_zone, moment.tm_gmtoff)
+
+    def test_the_constructor_does_not_keep_them(self) -> None:
+        moment = self.distinct()
+
+        for rebuilt in (time.struct_time(moment), time.struct_time(tuple(moment))):
+            assert rebuilt == moment
+            assert rebuilt.tm_zone is None and rebuilt.tm_gmtoff is None
+
+    @pytest.mark.skipif(sys.version_info >= (3, 13), reason="__replace__ is 3.13+")
+    def test_replace_is_absent_before_313(self) -> None:
+        assert not hasattr(time.struct_time, "__replace__")
+
+    @pytest.mark.skipif(sys.version_info < (3, 13), reason="__replace__ is 3.13+")
+    def test_replace_takes_any_field_and_shares_the_others(self) -> None:
+        moment: Any = self.distinct()
+        names = (*self.NINE, "tm_zone", "tm_gmtoff")
+        before = {name: getattr(moment, name) for name in names}
+
+        for changed in (None, *names):
+            value = object()
+            changes = {} if changed is None else {changed: value}
+            twin = copy.replace(moment, **changes)  # type: ignore[attr-defined]
+            assert twin is not moment and type(twin) is time.struct_time
+            for name in names:
+                assert getattr(twin, name) is (value if name == changed else before[name]), name
+                assert getattr(moment, name) is before[name], name
+
+        with pytest.raises(TypeError, match="unexpected field name"):
+            moment.__replace__(tm_nanosecond=1)
+        with pytest.raises(TypeError, match="no positional arguments"):
+            moment.__replace__(2026)
 
     def test_mktime_inverts_localtime(self) -> None:
         assert time.mktime(time.localtime(1_000_000_000)) == 1_000_000_000

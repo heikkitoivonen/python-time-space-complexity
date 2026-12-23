@@ -514,6 +514,8 @@ DUNDER_MODULES = {
     "textwrap",
     "this",
     "threading",
+    "time",
+    "timeit",
     "builtins",
 }
 # A class's own row prices its construction, and __annotate__ is annotation metadata.
