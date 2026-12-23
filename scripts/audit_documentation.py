@@ -367,6 +367,7 @@ DUNDER_MODULES = {
     "imghdr",
     "imp",
     "inspect",
+    "io",
     "ipaddress",
     "builtins",
 }
