@@ -913,7 +913,7 @@
   case: worst
   time: {key: "O(p + q)", accept: ["O(q + p)"]}
   space: {key: "O(p + q)", accept: ["O(q + p)"]}
-  source: {page: docs/stdlib/itertools.md, row: "| `product(iter1, iter2, ...)` | O(k + Σnᵢ + k×n₁×n₂×...×nₖ) total | O(k + Σnᵢ) init + O(k) per item |"}
+  source: {page: docs/stdlib/itertools.md, row: "| `product(iter1, iter2, ...)`, `product.__next__()` | O(k + Σnᵢ + k×n₁×n₂×...×nₖ) total | O(k + Σnᵢ) init + O(k) per item |"}
 
 - id: sequencematcher-create
   stratum: tail

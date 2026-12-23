@@ -381,6 +381,7 @@ DUNDER_MODULES = {
     "inspect",
     "io",
     "ipaddress",
+    "itertools",
     "json",
     "json.decoder",
     "json.encoder",
@@ -418,6 +419,8 @@ RETURNED_TYPES = {
     ),
     "functools.lru_cache": ("functools._lru_cache_wrapper", "lru_cache"),
     "imaplib.IMAP4.Idler": ("imaplib.Idler", "Idler"),
+    "itertools.tee": ("itertools._tee", "tee"),
+    "itertools._grouper": ("itertools._grouper", "group"),
 }
 # POSIX start methods read os.WNOHANG at import, so on Windows they raise
 # AttributeError rather than ImportError; they are unavailable there, not broken.
