@@ -26,6 +26,7 @@ primitive's waiter queue, which is the O(q) term in the wait rows.
 | `Thread.join(timeout=None)` | O(w) | O(1) | Immediate on a finished thread; a timeout that expires returns with the thread still alive |
 | `Thread.is_alive()` | O(1) | O(1) | |
 | `Thread.name`, `Thread.ident`, `Thread.native_id`, `Thread.daemon` | O(1) | O(1) | `ident` and `native_id` are None until started |
+| `repr(thread)`, `Thread.__repr__()` | O(ℓ) | O(ℓ) | ℓ = the name's length. Shows the name and the status, without waiting for the thread; not the target or its arguments |
 | `Thread.getName()`, `Thread.setName()`, `Thread.isDaemon()`, `Thread.setDaemon()` | O(1) | O(1) | Deprecated aliases; each call emits a DeprecationWarning |
 
 ### Timer
@@ -47,6 +48,9 @@ primitive's waiter queue, which is the O(q) term in the wait rows.
 | `RLock.acquire(blocking=True, timeout=-1)` | O(w) | O(1) | Immediate for the owner, which only increments a count |
 | `RLock.release()` | O(1) | O(1) | Frees the lock only when the count returns to zero |
 | `RLock.locked()` | O(1) | O(1) | Python 3.14+ |
+| `with lock:`, `Lock.__enter__()`, `Lock.__exit__(exc_type, exc_value, exc_tb)`, `RLock.__enter__()`, `RLock.__exit__(exc_type, exc_value, exc_tb)` | O(w) | O(1) | `acquire()` with no timeout, then `release()`, also when the block raises. `with lock as x` sets x to `True`, not the lock |
+| `repr(lock)`, `Lock.__repr__()`, `RLock.__repr__()` | O(1) | O(1) | Says whether the lock is held, without waiting for it; for an `RLock`, also the owner's ident and the count |
+| `pickle.dumps(lock)`, `copy.copy(lock)` | O(1) | O(1) | Raises `TypeError`, as does pickling or deep-copying a `Condition`, `Event`, `Semaphore` or `Barrier` |
 
 ### Condition
 
@@ -55,11 +59,13 @@ primitive's waiter queue, which is the O(q) term in the wait rows.
 | `Condition(lock=None)` | O(1) | O(1) | Wraps the lock given, or a new `RLock` |
 | `Condition.acquire()`, `Condition.release()` | O(w) | O(1) | The underlying lock's own methods |
 | `Condition.locked()` | O(1) | O(1) | Python 3.14+; the underlying lock's |
+| `with condition:`, `Condition.__enter__()`, `Condition.__exit__(exc_type, exc_value, exc_tb)` | O(w) | O(1) | Enters and leaves the underlying lock, so `with condition as x` sets x to `True`, not the condition |
 | `Condition.wait(timeout=None)` | O(w + q) | O(1) | Releases the lock, waits, re-acquires |
 | `Condition.wait_for(predicate, timeout=None)` | O(w + q + c·f) | O(f) | c = predicate calls: one before waiting and one per wakeup |
 | `Condition.notify(n=1)` | O(n) | O(1) | Wakes the n oldest waiters |
 | `Condition.notify_all()` | O(q) | O(1) | |
 | `Condition.notifyAll()` | O(q) | O(1) | Deprecated alias; each call emits a DeprecationWarning |
+| `repr(condition)`, `Condition.__repr__()` | O(1) | O(1) | The underlying lock's `repr()` and the number of waiters, without waiting |
 
 ### Semaphore and BoundedSemaphore
 
@@ -69,6 +75,8 @@ primitive's waiter queue, which is the O(q) term in the wait rows.
 | `Semaphore.acquire(blocking=True, timeout=None)` | O(w + q) | O(1) | Immediate while the counter is positive |
 | `Semaphore.release(n=1)` | O(n) | O(1) | Adds n to the counter and wakes up to n waiters |
 | `BoundedSemaphore.release(n=1)` | O(n) | O(1) | As `Semaphore.release()`, but raises ValueError past the initial value |
+| `with semaphore:`, `Semaphore.__enter__()`, `Semaphore.__exit__(exc_type, exc_value, exc_tb)` | O(w) | O(1) | `acquire()` with no timeout, then `release()`, also when the block raises; `with semaphore as x` sets x to `True`. The same for a `BoundedSemaphore` |
+| `repr(semaphore)`, `Semaphore.__repr__()`, `BoundedSemaphore.__repr__()` | O(1) | O(1) | The counter, without waiting; for a `BoundedSemaphore`, also the initial value |
 
 ### Event
 
@@ -80,6 +88,7 @@ primitive's waiter queue, which is the O(q) term in the wait rows.
 | `Event.is_set()` | O(1) | O(1) | |
 | `Event.isSet()` | O(1) | O(1) | Deprecated alias; each call emits a DeprecationWarning |
 | `Event.wait(timeout=None)` | O(w + q) | O(1) | Immediate once set |
+| `repr(event)`, `Event.__repr__()` | O(1) | O(1) | Says whether the event is set, without waiting |
 
 ### Barrier
 
@@ -89,20 +98,23 @@ primitive's waiter queue, which is the O(q) term in the wait rows.
 | `Barrier.wait(timeout=None)` | O(w + q + f) | O(f) | The last of the parties runs the action, f, and wakes the others; a timeout that expires breaks the barrier |
 | `Barrier.reset()`, `Barrier.abort()` | O(w + q) | O(1) | Wake every waiter; a party still waiting for the barrier to fill raises BrokenBarrierError. w includes a running action, which holds the barrier's lock |
 | `Barrier.parties`, `Barrier.n_waiting`, `Barrier.broken` | O(1) | O(1) | |
+| `repr(barrier)`, `Barrier.__repr__()` | O(1) | O(1) | `n_waiting` and `parties`, or that the barrier is broken, without waiting |
 
 ### local
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `local()` | O(1) | O(1) | |
-| `local` attribute access | O(1) | O(1) | Each thread that touches the object gets its own attribute dict; the first access in a thread also re-runs a subclass's `__init__` with the original arguments, at that `__init__`'s own cost |
+| `data.x`, `local.__getattribute__(name)`, `data.x = value`, `local.__setattr__(name, value)`, `del data.x`, `local.__delattr__(name)` | O(1) | O(1) | Uses the calling thread's own attribute dict, which the `local` drops when that thread ends |
+| The first such access in each further thread | O(f) | O(f) | Makes that thread's dict, then re-runs a subclass's `__init__`, f, with the original arguments; O(1) without one |
 
 ### Iterator wrappers
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `serialize_iterator(iterable)` | O(1) | O(1) | Python 3.15+. Calls `iter()` once and pairs the iterator with a new `Lock`; nothing is consumed yet |
-| `next()` on a `serialize_iterator`, `serialize_iterator.send(value)`, `serialize_iterator.throw(...)`, `serialize_iterator.close()` | O(w + g) | O(g) | Python 3.15+. One call at a time, through a non-reentrant lock; `send()`, `throw()` and `close()` raise `AttributeError` when the wrapped iterator lacks them |
+| `iter()` on a `serialize_iterator`, `serialize_iterator.__iter__()` | O(1) | O(1) | Python 3.15+. Returns the wrapper itself |
+| `next()` on a `serialize_iterator`, `serialize_iterator.__next__()`, `serialize_iterator.send(value)`, `serialize_iterator.throw(...)`, `serialize_iterator.close()` | O(w + g) | O(g) | Python 3.15+. One call at a time, through a non-reentrant lock; `send()`, `throw()` and `close()` raise `AttributeError` when the wrapped iterator lacks them |
 | `synchronized_iterator(func)` | O(1) | O(1) | Python 3.15+. Returns a wrapper that calls `func` and wraps each iterator it returns in a `serialize_iterator`; usable as a decorator on a generator function |
 | `concurrent_tee(iterable, n=2)` | O(k) | O(k) | Python 3.15+. Returns a tuple of k = n iterators sharing one lock; `()` for 0, `ValueError` for a negative n |
 | `next()` on a `concurrent_tee` iterator | O(w + g) for the copy that takes an item from the source; O(1) for a copy reaching an item already taken, or O(w) if it arrives while that item is being taken | O(d) across the copies | Python 3.15+. Each item is taken from the source once and kept until the furthest-behind copy has passed it. Each copy is safe only in one thread; share one copy between threads through `serialize_iterator` |
@@ -263,7 +275,7 @@ order = []
 
 def worker(name):
     ready.wait()  # O(w + q) - immediate once set
-    with slots:  # O(w + q) - at most two workers inside at once
+    with slots:  # O(w) - at most two workers inside at once
         order.append(name)
     finish.wait()  # O(w + q) - the last arrival wakes the other two
 

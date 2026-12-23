@@ -510,6 +510,10 @@ DUNDER_MODULES = {
     "tabnanny",
     "tarfile",
     "tempfile",
+    "termios",
+    "textwrap",
+    "this",
+    "threading",
     "builtins",
 }
 # A class's own row prices its construction, and __annotate__ is annotation metadata.

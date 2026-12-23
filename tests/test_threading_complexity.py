@@ -16,7 +16,10 @@ Measurement scope:
   and a Thread without a target runs nothing. ``join()`` on a finished
   thread returns in under 2.5 seconds with a five-second timeout, and on a
   blocked one returns after its 50 ms timeout with the thread still alive.
-  Timeout measurements allow 5 ms of native-clock rounding.
+  Timeout measurements allow 5 ms of native-clock rounding. ``repr()`` of a
+  thread is taken before it starts, while it is blocked and after it ends,
+  never calls the ``repr()`` of its target or argument, and grows by the
+  100,000 characters its name does.
 * Each of the eight deprecated aliases emits exactly one DeprecationWarning
   per call; on 3.14 so does an argument to ``RLock()``, which raises
   TypeError from 3.15.
@@ -33,6 +36,18 @@ Measurement scope:
   Releasing an unheld lock raises RuntimeError; a ``with`` block whose body
   raises leaves the lock free; an RLock held three times by its owner
   refuses another thread until the third release.
+* ``with`` on a Lock, an RLock, a Condition over either and both semaphores
+  binds ``as`` to True, is still waiting after 50 ms while another thread
+  holds the primitive, and frees it when the block ends or raises. Five
+  threads entering a Semaphore(0) are each removed from index 0 of its deque.
+* The ``repr()`` of each primitive is taken in a second thread while the first
+  holds the lock it is built on, and shows the state its row names: a
+  Condition with three waiters, a Barrier with one of three parties waiting
+  and then broken, an RLock held twice.
+* A Lock and an RLock raise TypeError from ``pickle.dumps()`` at protocols 2
+  and up, ``copy.copy()`` and ``copy.deepcopy()``; Condition, Event, both
+  semaphores and Barrier from ``pickle.dumps()`` and ``copy.deepcopy()``.
+  Protocols 0 and 1 refuse both locks with a TypeError or a PicklingError.
 * Event, Semaphore, BoundedSemaphore and Barrier each hold a Condition. A
   Condition's ``acquire``, ``release`` and (3.14) ``locked`` act on the
   wrapped lock, and a waiting thread leaves that lock free. ``notify(2)`` on
@@ -66,14 +81,19 @@ Measurement scope:
 * A ``local`` subclass's ``__init__`` runs once at construction and once
   more in each of three threads on their first attribute access, with the
   original argument, and a value assigned in one thread is not seen in
-  another.
+  another. The first access reruns it whether it reads, assigns or deletes,
+  with the same positional and keyword objects, and the next two do not.
+  ``vars()`` is one dict per thread, which every read, assignment and delete
+  goes to, and a value held only there is freed once its thread has ended
+  while the ``local`` is still in use.
 * The 3.15 iterator wrappers. ``serialize_iterator()`` calls ``iter()`` once
-  and ``next()`` zero times, and holds a plain ``Lock``. A generator stalled
+  and ``next()`` zero times, and holds a plain ``Lock``; ``iter()`` returns the
+  wrapper itself. A generator stalled
   inside its own step raises ValueError ("already executing") for a second
   thread's ``next()``; through the wrapper the second thread is still
   waiting 50 ms later, and both get an item once the step finishes.
-  ``send()``, ``throw()`` and ``close()`` reach a generator, and ``send()``
-  on a list iterator raises AttributeError. ``synchronized_iterator()``
+  ``send()``, ``throw()`` and ``close()`` reach a generator, and each
+  raises AttributeError on a list iterator. ``synchronized_iterator()``
   calls nothing until its wrapper is called, keeps the function's name and
   returns a new ``serialize_iterator`` per call. ``concurrent_tee()`` returns
   ``()`` for 0 copies, raises ValueError for -1 and returns a tuple of 5 for
@@ -136,7 +156,18 @@ Not settled here:
   ``WeakSet`` and its methods (an import, not API), the ``Lock`` aliases
   ``acquire_lock``, ``release_lock`` and ``locked_lock`` (undocumented C
   spellings of the documented methods) and the struct-sequence fields of
-  ``ExceptHookArgs``, which the record's row covers.
+  ``ExceptHookArgs``, which the record's row covers. That record's
+  ``__repr__``, ``__reduce__`` and (3.13) ``__replace__``, which every struct
+  sequence has, are left off too.
+* That ``copy.copy()`` of a Condition, Event, Semaphore or Barrier succeeds,
+  and gives an object sharing the original's lock: the page says only that
+  pickling and deep-copying raise. Thread, Event, Barrier and ``local`` have
+  no ``__enter__``, which the page leaves unsaid.
+* That a successful read of an ordinary attribute of a ``local`` is one lookup
+  in the thread's dict, found by the thread's key, is read from
+  Modules/_threadmodule.c (``_ldict``, ``local_getattro``,
+  ``local_setattro``); the tests observe which dict it reaches, not its cost at
+  different sizes.
 
 Every helper thread here is a daemon, so a failing assertion that leaves one
 blocked cannot hang the interpreter at exit.
@@ -144,8 +175,10 @@ blocked cannot hang the interpreter at exit.
 
 from __future__ import annotations
 
+import copy
 import functools
 import pathlib
+import pickle
 import re
 import subprocess
 import sys
@@ -154,6 +187,7 @@ import threading
 import time
 import tracemalloc
 import warnings
+import weakref
 from collections import deque
 from collections.abc import Callable, Iterator
 from typing import Any, cast
@@ -312,6 +346,39 @@ class TestThreadsStartAndJoin:
         thread.name = "renamed"
         thread.daemon = False
         assert (thread.name, thread.daemon) == ("renamed", False)
+
+    def test_repr_shows_the_name_and_status_and_not_the_target(self, gate: threading.Event) -> None:
+        """A callable whose own repr() is counted stands in for the target and an
+        argument, so a repr that reached either would be seen. The running
+        thread is blocked while the repr is taken: one that waited would hang."""
+
+        class Target:
+            reprs = 0
+
+            def __call__(self, argument: object) -> None:
+                gate.wait()
+
+            def __repr__(self) -> str:
+                Target.reprs += 1
+                return "Target()"
+
+        target = Target()
+        assert (repr(target), Target.reprs) == ("Target()", 1)
+        thread = threading.Thread(target=target, name="named", args=(target,), daemon=True)
+        assert repr(thread) == "<Thread(named, initial daemon)>"
+        thread.start()
+        try:
+            assert wait_until(lambda: _all_queued(gate, 1))
+            shown = repr_from_another_thread(thread)
+            assert shown == f"<Thread(named, started daemon {thread.ident})>"
+        finally:
+            gate.set()
+            join_all([thread])
+        assert repr(thread) == f"<Thread(named, stopped daemon {thread.ident})>"
+        assert Target.reprs == 1
+
+        lengths = [len(repr(threading.Thread(name="x" * size))) for size in (10, 100_010)]
+        assert lengths[1] - lengths[0] == 100_000
 
 
 class TestDeprecatedAndVersionGatedNames:
@@ -599,6 +666,227 @@ def start_waiters(
         threads.append(spawn(wait, index))
         assert wait_until(functools.partial(_queued, condition, arrived, index + 1))
     return threads
+
+
+LOCKS: list[Callable[[], Any]] = [
+    threading.Lock,
+    threading.RLock,
+    threading.Condition,
+    lambda: threading.Condition(threading.Lock()),
+    threading.Semaphore,
+    threading.BoundedSemaphore,
+]
+LOCK_IDS = ["Lock", "RLock", "Condition", "Condition-Lock", "Semaphore", "BoundedSemaphore"]
+
+
+def free_to_another_thread(primitive: Any) -> bool:
+    """Whether a new thread can take the primitive at once; an RLock's owner always can."""
+    result: list[bool] = []
+
+    def attempt() -> None:
+        taken = primitive.acquire(blocking=False)
+        result.append(taken)
+        if taken:
+            primitive.release()
+
+    join_all([spawn(attempt)])
+    return result[0]
+
+
+class TestWithStatementsAcquireAndRelease:
+    """`with lock:` | O(w): `acquire()` with no timeout, then `release()`, for
+    Lock, RLock, Condition and both semaphores alike.
+
+    ``as`` binds the acquire's result, the entered block is held against another
+    thread, a held primitive keeps the entry waiting, and a block that raises
+    still frees it.
+    """
+
+    @pytest.mark.parametrize("build", LOCKS, ids=LOCK_IDS)
+    def test_entry_returns_true_and_leaving_releases_even_on_an_error(
+        self, build: Callable[[], Any]
+    ) -> None:
+        primitive = build()
+
+        with primitive as entered:
+            assert entered is True
+            assert not free_to_another_thread(primitive)
+        assert free_to_another_thread(primitive)
+
+        with pytest.raises(LookupError, match="in the body"), primitive:
+            assert not free_to_another_thread(primitive)
+            raise LookupError("in the body")
+        assert free_to_another_thread(primitive)
+
+    @pytest.mark.parametrize("build", LOCKS, ids=LOCK_IDS)
+    def test_entry_waits_for_the_holder(self, build: Callable[[], Any]) -> None:
+        primitive = build()
+        trying = threading.Event()
+        entered: list[bool] = []
+
+        def enter() -> None:
+            trying.set()
+            with primitive:
+                entered.append(True)
+
+        assert primitive.acquire(blocking=False)
+        thread = spawn(enter)
+        try:
+            assert trying.wait(WAIT)
+            assert not wait_until(lambda: bool(entered), timeout=SHORT)
+        finally:
+            primitive.release()
+        join_all([thread])
+        assert entered == [True]
+        assert free_to_another_thread(primitive)
+
+    def test_waiters_entering_a_semaphore_leave_from_the_front_of_its_queue(self) -> None:
+        """Five entries queue up; each is taken off the front, by the release
+        of the one before it, so an entry has no O(q) term where a timed
+        acquire has one."""
+        semaphore = threading.Semaphore(0)
+        queue = RecordingDeque()
+        cast("Any", condition_of(semaphore))._waiters = queue
+        entered: list[bool] = []
+
+        def enter() -> None:
+            with semaphore:
+                entered.append(True)
+
+        threads = [spawn(enter) for _ in range(5)]
+        try:
+            assert wait_until(lambda: len(queue) == 5)
+        finally:
+            semaphore.release()
+        join_all(threads)
+
+        assert entered == [True] * 5
+        assert queue.removed_at == [0] * 5
+
+
+def repr_from_another_thread(primitive: object) -> str:
+    """The repr as a second thread sees it; one that waited for a lock would not finish."""
+    result: list[str] = []
+    join_all([spawn(lambda: result.append(repr(primitive)))])
+    return result[0]
+
+
+class TestReprsShowStateWithoutWaiting:
+    """`repr()` of every primitive | O(1), taken from a second thread while this
+    one holds the lock the primitive is built on."""
+
+    def test_a_lock_says_whether_it_is_held(self) -> None:
+        lock = threading.Lock()
+
+        assert repr(lock).startswith("<unlocked ")
+        with lock:
+            assert repr_from_another_thread(lock).startswith("<locked ")
+
+    def test_an_rlock_adds_its_owner_and_count(self) -> None:
+        rlock = threading.RLock()
+
+        assert repr(rlock).startswith("<unlocked ")
+        assert " owner=0 count=0 " in repr(rlock)
+        with rlock, rlock:
+            shown = repr_from_another_thread(rlock)
+        assert shown.startswith("<locked ")
+        assert f" owner={threading.get_ident()} count=2 " in shown
+
+    def test_a_condition_shows_its_lock_and_its_waiter_count(self) -> None:
+        lock = threading.Lock()
+        condition = threading.Condition(lock)
+        woke: list[int] = []
+        threads = start_waiters(condition, 3, woke)
+        try:
+            with condition:
+                locked = repr(lock)
+                shown = repr_from_another_thread(condition)
+        finally:
+            with condition:
+                condition.notify_all()
+        join_all(threads)
+
+        assert locked.startswith("<locked ")
+        assert shown == f"<Condition({locked}, 3)>"
+        assert repr(condition).endswith(", 0)>")
+
+    def test_a_semaphore_shows_its_counter(self) -> None:
+        plain = threading.Semaphore(3)
+        bounded = threading.BoundedSemaphore(3)
+        for semaphore, value in ((plain, "value=2>"), (bounded, "value=2/3>")):
+            semaphore.acquire()
+            with condition_of(semaphore):
+                assert repr_from_another_thread(semaphore).endswith(value)
+
+    def test_an_event_says_whether_it_is_set(self) -> None:
+        event = threading.Event()
+        with condition_of(event):
+            assert repr_from_another_thread(event).endswith(": unset>")
+        event.set()
+        with condition_of(event):
+            assert repr_from_another_thread(event).endswith(": set>")
+
+    def test_a_barrier_shows_its_waiters_or_that_it_is_broken(self) -> None:
+        barrier = threading.Barrier(3)
+        outcomes: list[str] = []
+
+        def wait() -> None:
+            try:
+                barrier.wait()
+            except threading.BrokenBarrierError:
+                outcomes.append("broken")
+
+        thread = spawn(wait)
+        try:
+            assert wait_until(lambda: barrier.n_waiting == 1)
+            with condition_of(barrier):
+                assert repr_from_another_thread(barrier).endswith(": waiters=1/3>")
+        finally:
+            barrier.abort()
+        join_all([thread])
+        assert outcomes == ["broken"]
+        with condition_of(barrier):
+            assert repr_from_another_thread(barrier).endswith(": broken>")
+
+
+class TestLocksRefuseToBePickled:
+    """`pickle.dumps(lock)`, `copy.copy(lock)` | O(1) | Raises TypeError."""
+
+    @pytest.mark.parametrize("build", [threading.Lock, threading.RLock], ids=["Lock", "RLock"])
+    def test_a_lock_is_neither_pickled_nor_copied(self, build: Callable[[], Any]) -> None:
+        lock = build()
+
+        for protocol in range(2, pickle.HIGHEST_PROTOCOL + 1):
+            with pytest.raises(TypeError, match="cannot pickle"):
+                pickle.dumps(lock, protocol)
+        for protocol in (0, 1):
+            with pytest.raises((TypeError, pickle.PicklingError), match="pickle"):
+                pickle.dumps(lock, protocol)
+        for duplicate in (copy.copy, copy.deepcopy):
+            with pytest.raises(TypeError, match="cannot pickle"):
+                duplicate(lock)
+
+    @pytest.mark.parametrize(
+        "build",
+        [
+            threading.Condition,
+            threading.Event,
+            threading.Semaphore,
+            threading.BoundedSemaphore,
+            lambda: threading.Barrier(2),
+        ],
+        ids=["Condition", "Event", "Semaphore", "BoundedSemaphore", "Barrier"],
+    )
+    def test_what_is_built_on_a_lock_is_neither_pickled_nor_deep_copied(
+        self, build: Callable[[], Any]
+    ) -> None:
+        primitive = build()
+
+        for protocol in range(2, pickle.HIGHEST_PROTOCOL + 1):
+            with pytest.raises(TypeError, match="cannot pickle"):
+                pickle.dumps(primitive, protocol)
+        with pytest.raises(TypeError, match="cannot pickle"):
+            copy.deepcopy(primitive)
 
 
 class TestConditionQueuesItsWaiters:
@@ -1084,6 +1372,95 @@ class TestLocalIsPerThread:
         assert seen == [False]
         assert data.value == 1
 
+    def test_reads_writes_and_deletes_go_to_one_dict_per_thread(self) -> None:
+        """`vars()` hands out the dict itself, the same one every time in a thread."""
+        data = threading.local()
+        own = vars(data)
+
+        data.value = 1
+        assert own == {"value": 1}
+        own["value"] = 2
+        assert data.value == 2
+
+        seen: list[object] = []
+
+        def worker() -> None:
+            seen.append(vars(data) is own)
+            data.value = 3
+            seen.append(dict(vars(data)))
+            del data.value
+            seen.append(dict(vars(data)))
+
+        join_all([spawn(worker)])
+
+        assert seen == [False, {"value": 3}, {}]
+        assert vars(data) is own
+        assert own == {"value": 2}
+        del data.value
+        assert own == {}
+        with pytest.raises(AttributeError):
+            _ = data.value
+
+    @pytest.mark.parametrize(
+        "access",
+        [
+            lambda context: context.user,
+            lambda context: setattr(context, "user", "other"),
+            lambda context: delattr(context, "user"),
+        ],
+        ids=["get", "set", "delete"],
+    )
+    def test_any_first_access_reruns_init_with_the_original_arguments_once(
+        self, access: Callable[[Any], object]
+    ) -> None:
+        inits: list[object] = []
+
+        class Context(threading.local):
+            def __init__(self, user: object, *, role: object) -> None:
+                inits.append((user, role))
+                self.user = user
+
+        user, role = object(), object()
+        context = Context(user, role=role)
+        counts: list[int] = []
+
+        def worker() -> None:
+            for _ in range(3):
+                access(context)
+                counts.append(len(inits))
+                context.user = user
+
+        join_all([spawn(worker)])
+
+        assert counts == [2, 2, 2]
+        assert inits == [(user, role)] * 2
+
+    def test_a_thread_s_values_go_when_it_ends_and_the_local_stays(
+        self, gate: threading.Event
+    ) -> None:
+        class Value:
+            pass
+
+        data = threading.local()
+        data.value = kept = Value()
+        refs: list[weakref.ref[Value]] = []
+
+        def worker() -> None:
+            data.value = Value()
+            refs.append(weakref.ref(data.value))
+            gate.wait()
+
+        thread = spawn(worker)
+        try:
+            assert wait_until(lambda: bool(refs))
+            assert refs[0]() is not None
+        finally:
+            gate.set()
+        join_all([thread])
+
+        assert wait_until(lambda: refs[0]() is None)
+        assert data.value is kept
+
 
 THREADING: Any = threading
 NEEDS_315 = pytest.mark.skipif(
@@ -1138,6 +1515,7 @@ class TestIteratorWrappersSerializeEachStep:
 
         assert (source.iters, source.nexts) == (1, 0)
         assert type(wrapped._lock) is type(threading.Lock())
+        assert iter(wrapped) is wrapped
         assert list(wrapped) == list(range(10))
 
     def test_a_second_thread_waits_where_a_bare_generator_raises(
@@ -1193,8 +1571,10 @@ class TestIteratorWrappersSerializeEachStep:
         wrapped.close()
         with pytest.raises(StopIteration):
             next(wrapped)
-        with pytest.raises(AttributeError):
-            THREADING.serialize_iterator([1, 2]).send(None)
+        plain = THREADING.serialize_iterator([1, 2])
+        for missing in (lambda: plain.send(None), lambda: plain.throw(KeyError()), plain.close):
+            with pytest.raises(AttributeError):
+                missing()
 
     def test_synchronized_iterator_wraps_each_call_and_calls_nothing_up_front(self) -> None:
         calls: list[int] = []
@@ -1223,8 +1603,8 @@ class TestIteratorWrappersSerializeEachStep:
         source = CountingIterable(100)
         copies = THREADING.concurrent_tee(source, 3)
         lock = CountingLock()
-        for copy in copies:
-            copy.lock = lock
+        for clone in copies:
+            clone.lock = lock
 
         assert [next(copies[0]) for _ in range(10)] == list(range(10))
         assert (source.nexts, lock.entered) == (10, 10)
