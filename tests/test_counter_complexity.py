@@ -17,7 +17,8 @@ Measurement scope:
   mapping's items once and adds its values; keyword arguments add the same
   way. In a timing test, `update()` with 20,000, 200,000 and 2,000,000 items
   over 1,000 keys costs under 25x per 10x step.
-* A missing key reads as 0 without being inserted, a count taken to zero stays
+* A missing key reads as 0 without being inserted, through one
+  `__missing__` call that a hit never makes; a count taken to zero stays
   in the counter, `del` on a missing key does not raise and `get()` returns
   `None`. A timing test holds 10,000 lookups under 3x from a 1,000-key to a
   200,000-key counter.
@@ -42,12 +43,22 @@ Measurement scope:
   key and one membership probe per right key, at 10 and 1,000 keys a side,
   overlapping and disjoint. `&` visits the left operand's items once, makes
   one lookup in the right per left key, and never visits the right's items.
-  Results drop non-positive counts.
+  Results drop non-positive counts. On 3.15+, `^` walks both operands the way
+  `+` does and keeps the nonzero absolute differences; `Counter` has no
+  `__xor__` or `__ixor__` before 3.15. `+c` and `-c` visit the counter's
+  items once, at 10 and 1,000 keys. With a plain `dict` on either side, `|`
+  returns a `dict` holding the right operand's value for a shared key, and
+  `+`, `-`, `&` and (3.15+) `^` raise `TypeError`.
 * `+=`, `-=` and `|=` with a one-key operand visit all 1,000 items of the
-  counter they update, and `&=` visits them twice; `update()` and `subtract()`
-  with the same operand visit none of them.
-* `==` makes two lookups per key of each operand when the two agree; a missing
-  key counts as zero against a `Counter`, not against a `dict`.
+  counter they update, and `&=` visits them twice; `update()` and
+  `subtract()` with the same operand visit none of them. On 3.15+, `^=` with
+  a three-key operand that cancels one key, gives another a negative
+  difference before its absolute value is taken, and adds a third visits the operand's items once and the 1,000-key
+  counter's twice, the second scan also seeing the added key.
+* `==`, `<=` and `>=` make two lookups per key of each operand when the two
+  agree, and `<` and `>` four, at 10 and 1,000 keys; a missing key counts as
+  zero against a `Counter`, not against a `dict`, and the four ordering
+  operators raise `TypeError` against a `dict`.
 * A 1,000-key counter's `sys.getsizeof` is within 1,000 bytes of the `dict`
   holding the same items.
 * Every fenced Python block runs in its own subprocess, and a mutated
@@ -64,6 +75,9 @@ Not settled here:
   not measured; only the two monotone orders are.
 * Count magnitudes, key types and insertion order other than the shapes named
   above are not varied.
+* `+`, `-`, `|`, `^`, `==` and the ordering operators are counted with one
+  tally shared by both operands: the totals are pinned, not how they split
+  between the operands.
 """
 
 from __future__ import annotations
@@ -72,6 +86,7 @@ import builtins
 import collections
 import copy
 import heapq
+import operator
 import pathlib
 import pickle
 import re
@@ -209,6 +224,19 @@ class TestMissingKeysReadAsZero:
         assert counter["absent"] == 0
         assert "absent" not in counter and len(counter) == 1
         assert counter.get("absent") is None
+
+    def test_only_a_miss_calls_missing_and_it_stores_nothing(self) -> None:
+        calls: list[Any] = []
+
+        class Recording(Counter):
+            def __missing__(self, key: Any) -> int:
+                calls.append(key)
+                return super().__missing__(key)
+
+        counter = Recording(a=2)
+        assert counter["a"] == 2 and calls == []
+        assert counter["absent"] == 0 and calls == ["absent"]
+        assert "absent" not in counter and len(counter) == 1
 
     def test_a_count_taken_to_zero_stays(self) -> None:
         counter = Counter(a=2)
@@ -408,6 +436,7 @@ class TestElementsTotalsAndCopies:
     def test_copies_and_pickles_keep_the_class(self) -> None:
         counter = CounterSubclass("aab")
         assert counter.__reduce__() == (CounterSubclass, ({"a": 2, "b": 1},))
+        assert type(counter.__reduce__()[1][0]) is dict
         for result in (counter.copy(), copy.copy(counter), pickle.loads(pickle.dumps(counter))):
             assert type(result) is CounterSubclass and result == counter
 
@@ -471,6 +500,73 @@ class TestBinaryOperatorsWalkTheirOperands:
         assert dict(+counter) == {"a": 1}
         assert dict(-counter) == {"b": 2}
 
+    @pytest.mark.parametrize("operator", ["+", "-"])
+    @pytest.mark.parametrize("size", [10, 1_000])
+    def test_unary_operators_visit_each_item_once(self, operator: str, size: int) -> None:
+        counter = observed({key: key - size // 2 for key in range(size)})
+        result = counter.__pos__() if operator == "+" else counter.__neg__()
+
+        assert counter.tally.visits == size
+        assert len(result) == size // 2 - (1 if operator == "+" else 0)
+        assert all(count > 0 for count in result.values())
+
+    def test_a_plain_dict_makes_or_a_dict_union(self) -> None:
+        counter = Counter(x=3, y=1)
+        assert type(counter | {"x": 0}) is dict
+        assert type({"x": 0} | counter) is dict
+        assert counter | {"x": 0, "z": -1} == {"x": 0, "y": 1, "z": -1}
+        assert {"x": 0, "z": -1} | counter == {"x": 3, "y": 1, "z": -1}
+
+    @pytest.mark.parametrize("operator", ["+", "-", "&", "^"])
+    def test_a_plain_dict_makes_the_other_operators_raise(self, operator: str) -> None:
+        if operator == "^" and sys.version_info < (3, 15):
+            pytest.skip("version: Counter.__xor__ is new in 3.15")
+        apply = {
+            "+": lambda a, b: a + b,
+            "-": lambda a, b: a - b,
+            "&": lambda a, b: a & b,
+            "^": lambda a, b: a ^ b,
+        }[operator]
+        counter = Counter(x=1)
+        for left, right in ((counter, {"x": 1}), ({"x": 1}, counter)):
+            with pytest.raises(TypeError, match="unsupported operand"):
+                apply(left, right)
+
+    def test_symmetric_difference_is_new_in_3_15(self) -> None:
+        added = sys.version_info >= (3, 15)
+        assert ("__xor__" in vars(Counter)) is added
+        assert ("__ixor__" in vars(Counter)) is added
+
+    @pytest.mark.skipif(
+        sys.version_info < (3, 15), reason="version: Counter.__xor__ is new in 3.15"
+    )
+    @pytest.mark.parametrize("left_size", [10, 1_000])
+    @pytest.mark.parametrize("right_size", [10, 1_000])
+    @pytest.mark.parametrize("overlap", [False, True])
+    def test_symmetric_difference_walks_both_operands_once(
+        self, left_size: int, right_size: int, overlap: bool
+    ) -> None:
+        offset = 0 if overlap else left_size
+        left = observed(dict.fromkeys(range(left_size), 2))
+        right = observed(dict.fromkeys(range(offset, offset + right_size), 3))
+        tally = Tally()
+        left.tally = right.tally = tally
+
+        result = operator.xor(left, right)
+
+        assert tally.visits == left_size + right_size
+        assert tally.lookups == left_size
+        assert tally.probes == right_size
+        keys = set(range(left_size)) | set(range(offset, offset + right_size))
+        assert len(result) == len(keys)
+
+    @pytest.mark.skipif(
+        sys.version_info < (3, 15), reason="version: Counter.__xor__ is new in 3.15"
+    )
+    def test_symmetric_difference_keeps_nonzero_absolute_differences(self) -> None:
+        result = operator.xor(Counter(a=-2, b=3, e=1), Counter(b=1, c=-4, d=0, e=1))
+        assert dict(result) == {"a": 2, "b": 2, "c": 4}
+
 
 class TestInPlaceOperatorsRescanTheCounter:
     """`+=`, `-=` and `|=` are O(n + m) and `&=` O(n), because each scans the
@@ -492,6 +588,19 @@ class TestInPlaceOperatorsRescanTheCounter:
         method(other)
 
         assert counter.tally.visits == scans * self.SIZE
+
+    @pytest.mark.skipif(
+        sys.version_info < (3, 15), reason="version: Counter.__ixor__ is new in 3.15"
+    )
+    def test_in_place_symmetric_difference_scans_every_key_twice(self) -> None:
+        counter = observed(dict.fromkeys(range(self.SIZE), 5))
+        other = observed({0: 5, 1: 8, -1: 2})
+        assert operator.ixor(counter, other) is counter
+
+        # The second scan also sees the one key `other` added.
+        assert counter.tally.visits == 2 * self.SIZE + 1
+        assert other.tally.visits == 3
+        assert dict(counter) == {1: 3, **dict.fromkeys(range(2, self.SIZE), 5), -1: 2}
 
     @pytest.mark.parametrize("method", ["update", "subtract"])
     def test_update_and_subtract_touch_only_the_operand(self, method: str) -> None:
@@ -522,6 +631,32 @@ class TestComparisons:
 
         assert left == right
         assert tally.lookups == 4 * size
+
+    @pytest.mark.parametrize(("operator", "per_key"), [("<=", 4), (">=", 4), ("<", 8), (">", 8)])
+    @pytest.mark.parametrize("size", [10, 1_000])
+    def test_ordering_looks_up_each_key_of_both_operands(
+        self, operator: str, per_key: int, size: int
+    ) -> None:
+        left = observed(dict.fromkeys(range(size), 1))
+        right = observed(dict.fromkeys(range(size), 1))
+        tally = Tally()
+        left.tally = right.tally = tally
+
+        method = {"<=": left.__le__, ">=": left.__ge__, "<": left.__lt__, ">": left.__gt__}
+        assert method[operator](right) is (operator in ("<=", ">="))
+        assert tally.lookups == per_key * size
+
+    @pytest.mark.parametrize("operator", ["<=", "<", ">=", ">"])
+    def test_ordering_against_a_plain_dict_raises(self, operator: str) -> None:
+        compare = {
+            "<=": lambda a, b: a <= b,
+            "<": lambda a, b: a < b,
+            ">=": lambda a, b: a >= b,
+            ">": lambda a, b: a > b,
+        }[operator]
+        for left, right in ((Counter(x=1), {"x": 2}), ({"x": 1}, Counter(x=2))):
+            with pytest.raises(TypeError, match="not supported between"):
+                compare(left, right)
 
     def test_missing_counts_as_zero_only_against_a_counter(self) -> None:
         assert Counter(x=1, y=0) == Counter(x=1)

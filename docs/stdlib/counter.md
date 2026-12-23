@@ -18,9 +18,9 @@ a key, comparing keys or counts, and rendering or pickling one key and count as 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `Counter(iterable=None, /, **kwds)` | O(t + m) | O(n) | Counts an iterable's items, or copies a mapping's counts; memory follows the distinct keys, not the items |
-| `c[key]` | O(1) | O(1) | A missing key reads as 0 and is not inserted |
+| `c[key]`, `Counter.__missing__(key)` | O(1) | O(1) | A missing key reads as 0 and is not inserted |
 | `c[key] = count`, `c[key] += 1` | O(1) amortized | O(1) amortized | |
-| `del c[key]` | O(1) | O(1) | A missing key is not an error |
+| `del c[key]`, `Counter.__delitem__(key)` | O(1) | O(1) | A missing key is not an error |
 | `Counter.update(iterable=None, /, **kwds)` | O(t + m) amortized | O(u) amortized | Adds counts; a mapping adds its values rather than counting its keys |
 | `Counter.subtract(iterable=None, /, **kwds)` | O(t + m) amortized | O(u) amortized | A key the counter lacks is created at minus the count subtracted; zero and negative counts are kept |
 | `Counter.total()` | O(n) | O(1) | Sums every count, zero and negative ones included |
@@ -29,20 +29,22 @@ a key, comparing keys or counts, and rendering or pickling one key and count as 
 | `Counter.elements()` | O(1) to create, O(n + e) to exhaust | O(1) | Lazy; skips keys whose count is zero or negative |
 | `Counter.copy()`, `copy.copy(c)` | O(n) | O(n) | Shallow; the copy has the counter's class |
 | `Counter.fromkeys(iterable, v=None)` | O(1) | O(1) | Always raises `NotImplementedError` |
-| `repr(c)`, `str(c)` | O(n log n) | O(n) | Sorts the items with `most_common()`; counts that cannot be ordered are listed in insertion order instead |
-| `pickle.dumps(c)` | O(n) | O(n) | Pickled as the class and a plain `dict` of counts |
+| `repr(c)`, `str(c)`, `Counter.__repr__()` | O(n log n) | O(n) | Sorts the items with `most_common()`; counts that cannot be ordered are listed in insertion order instead |
+| `pickle.dumps(c)`, `Counter.__reduce__()` | O(n) | O(n) | Pickled as the class and a plain `dict` of counts |
 
 ### Multiset operations
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `c + other`, `c - other`, `c \| other` | O(n + m) | O(n + m) | A new `Counter` of sums, differences or maxima; keys whose result is not positive are left out |
-| `c & other` | O(n) | O(min(n, m)) | Walks only the left operand, looking each key up in `other` |
-| `+c`, `-c` | O(n) | O(n) | `+c` keeps the positive counts, `-c` negates the negative ones |
-| `c += other`, `c -= other`, `c \|= other` | O(n + m) | O(n + m) | Updates `c`, then scans all of it to delete non-positive counts |
-| `c &= other` | O(n) | O(n) | Walks `c`, looking each key up in `other`, then deletes non-positive counts |
-| `c == other`, `c != other` | O(n + m) | O(1) | Against a `Counter`, a missing key counts as zero; against a plain `dict` it is `dict` equality |
-| `c <= other`, `c < other`, `c >= other`, `c > other` | O(n + m) | O(1) | Multiset inclusion; a missing key counts as zero |
+| `c + other`, `Counter.__add__(other)`, `c - other`, `Counter.__sub__(other)`, `c \| other`, `Counter.__or__(other)` | O(n + m) | O(n + m) | A new `Counter` of sums, differences or maxima; keys whose result is not positive are left out. With a plain `dict` on either side, `\|` is `dict` union and `+`, `-` and `&` raise `TypeError` |
+| `c & other`, `Counter.__and__(other)` | O(n) | O(min(n, m)) | Walks only the left operand, looking each key up in `other` |
+| `c ^ other`, `Counter.__xor__(other)` | O(n + m) | O(n + m) | Python 3.15+; a new `Counter` of the absolute differences of the counts; keys whose difference is zero are left out |
+| `+c`, `Counter.__pos__()`, `-c`, `Counter.__neg__()` | O(n) | O(n) | `+c` keeps the positive counts, `-c` negates the negative ones |
+| `c += other`, `Counter.__iadd__(other)`, `c -= other`, `Counter.__isub__(other)`, `c \|= other`, `Counter.__ior__(other)` | O(n + m) | O(n + m) | Updates `c`, then scans all of it to delete non-positive counts |
+| `c &= other`, `Counter.__iand__(other)` | O(n) | O(n) | Walks `c`, looking each key up in `other`, then deletes non-positive counts |
+| `c ^= other`, `Counter.__ixor__(other)` | O(n + m) | O(n + m) | Python 3.15+; updates `c` to the absolute differences, then scans all of it to delete zero counts |
+| `c == other`, `Counter.__eq__(other)`, `c != other`, `Counter.__ne__(other)` | O(n + m) | O(1) | Against a `Counter`, a missing key counts as zero; against a plain `dict` it is `dict` equality |
+| `c <= other`, `Counter.__le__(other)`, `c < other`, `Counter.__lt__(other)`, `c >= other`, `Counter.__ge__(other)`, `c > other`, `Counter.__gt__(other)` | O(n + m) | O(1) | Multiset inclusion; a missing key counts as zero; a plain `dict` operand raises `TypeError` |
 
 ### Inherited from dict
 
@@ -139,7 +141,9 @@ assert repr(c) == "Counter({'a': 5, 'b': 2, 'r': 2, 'c': 1, 'd': 1})"  # O(n log
 
 The binary operators build a new `Counter` and leave out every key whose result is not positive.
 `+`, `-` and `|` walk both operands. `&` walks only its left operand and looks each key up in the
-right, so put the smaller counter on the left; the result is the same either way.
+right, so put the smaller counter on the left; the counts are the same either way. A plain `dict`
+on either side is not counted: `|` becomes `dict` union, the right operand's value winning for a
+shared key, and the other operators raise `TypeError`.
 
 ```python
 from collections import Counter
@@ -151,11 +155,19 @@ assert a + b == Counter(x=4, y=3, z=4)  # O(n + m)
 assert a - b == Counter(x=2)  # O(n + m) - y would be -1, so it is left out
 assert a | b == Counter(x=3, y=2, z=4)  # O(n + m) - the larger count
 assert a & b == Counter(x=1, y=1)  # O(n) - walks a only
-assert b & a == Counter(x=1, y=1)  # O(m) - walks b, same result
+assert b & a == Counter(x=1, y=1)  # O(m) - walks b, same counts
 
 assert a <= a + b and not a <= b  # O(n + m) - multiset inclusion
 assert Counter(x=1, y=0) == Counter(x=1)  # O(n + m) - a missing key counts as zero
 assert Counter(x=1, y=0) != {'x': 1}  # a plain dict compares as a dict
+
+assert a | {'x': 0} == {'x': 0, 'y': 1}  # dict union: the right operand's value, not the maximum
+try:
+    a + {'x': 1}
+except TypeError as error:
+    assert 'unsupported operand' in str(error)
+else:
+    raise AssertionError('+ accepted a dict')
 ```
 
 ### In-place Operators Rescan the Counter
@@ -244,6 +256,7 @@ assert not are_anagrams('hello', 'world')
 - **Python 3.7+**: Keys keep insertion order, so equal counts in `most_common()` keep it too
 - **Python 3.10+**: `total()` and the `<`, `<=`, `>`, `>=` operators; `==` treats a missing key as
   a zero count
+- **Python 3.15+**: `^` and `^=`, the symmetric difference of two counters
 
 ## Related Modules
 

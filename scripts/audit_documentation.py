@@ -257,6 +257,7 @@ DUNDER_MODULES = {
     "codecs",
     "codeop",
     "collections.ChainMap",
+    "collections.Counter",
     "collections.UserDict",
     "collections.UserList",
     "collections.UserString",
