@@ -21,7 +21,6 @@ most two; c = characters in the source `untokenize()` produces.
 |-----------|------|-------|-------|
 | `generate_tokens(readline)` | O(n) | O(L) | Lazy. Calls `readline` for one line at a time, never ahead of the token being yielded, and drops each line once the next begins unless a token spans them. Stopping after k tokens costs the lines read to reach them |
 | `tokenize(readline)` | O(n) | O(L) | `detect_encoding()` first, then decodes each line as it is read. The first token yielded is `ENCODING` |
-| `TokenInfo`, `TokenInfo.type`, `TokenInfo.string`, `TokenInfo.start`, `TokenInfo.end`, `TokenInfo.line`, `TokenInfo.exact_type` | O(1) | O(1) | Tokens on one line share one `line` string, so a list of every token holds each line once: O(t + n), not O(t·L) |
 | `TokenError` | — | — | Raised from inside the stream, so the tokens of the lines before the fault have already been yielded. Up to 3.11 it is raised only for an EOF inside a string, a bracket or a backslash continuation, and a malformed token is yielded as `ERRORTOKEN` with tokenizing continuing; from 3.12 an unterminated string or a NUL byte raises it too. An inconsistent dedent raises `IndentationError` instead, on every version |
 | `tok_name` | O(1) | O(1) | Token type to its name; `exact_type` names the operator itself |
 
@@ -29,6 +28,16 @@ From 3.12 an f-string is tokenized into its parts, `FSTRING_START`, an
 `FSTRING_MIDDLE` per run of literal text, the expression's own tokens and
 `FSTRING_END`, where 3.11 yields one `STRING`; 3.14 does the same for
 t-strings. That raises t for the same n.
+
+### TokenInfo
+
+| Operation | Time | Space | Notes |
+|-----------|------|-------|-------|
+| `TokenInfo`, `TokenInfo.type`, `TokenInfo.string`, `TokenInfo.start`, `TokenInfo.end`, `TokenInfo.line`, `TokenInfo.exact_type` | O(1) | O(1) | Tokens on one line share one `line` string, so a list of every token is O(t + n), not O(t·L) |
+| `repr(token)`, `TokenInfo.__repr__()` | O(L) | O(L) | Writes out the whole `line` as well as `string`, so printing every token repeats each line once per token on it: O(t·L) |
+| `token == other` | O(L) | O(1) | Compares all five fields as a tuple does, and equals a plain tuple of the same five, so the same text at another position is unequal |
+| `copy.copy(token)`, `TokenInfo.__getnewargs__()` | O(1) | O(1) | The fields as a plain tuple; the copy shares each of them. Pickling writes the strings out, O(L), but a list of tokens pickled in one call writes a shared `line` once |
+| `copy.replace(token, ...)`, `TokenInfo.__replace__(...)` | O(1) | O(1) | Python 3.13+; a new token sharing every field not replaced. `token._replace(...)` does the same on every version |
 
 ### Encodings
 
@@ -51,7 +60,7 @@ the line holding the next token; `tokenize()` adds the line or two that settle
 the encoding. Scanning for one name near the top of a file costs the lines up
 to it, not the file. A list of every token is larger than
 the tokens: each carries its line, but the tokens on one line carry the same
-string, so the list holds each line once.
+string, so the list grows with the source and not with a line per token.
 
 ```python
 import io
