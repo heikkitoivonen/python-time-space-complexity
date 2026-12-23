@@ -78,7 +78,10 @@ Not settled here:
   pass in kilobytes too.
 * `struct_rusage.n_fields`, `n_sequence_fields` and `n_unnamed_fields` are
   the counts every struct sequence carries, not documented API, and the page
-  does not price them.
+  does not price them. Nor does it price the `__repr__()`, `__reduce__()` and,
+  from 3.13, `__replace__()` that the type has as a struct sequence: a
+  snapshot is a fixed sixteen numbers, so they give a reader nothing to choose
+  between. docs/stdlib/os.md prices the same methods for its own types.
 * That the kernel sends `SIGXCPU` past the CPU-time soft limit is POSIX
   behaviour the page names only in its related-modules line; triggering it
   takes a second of CPU and is not run.

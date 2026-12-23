@@ -466,6 +466,12 @@ DUNDER_MODULES = {
     "queue",
     "quopri",
     "random",
+    "readline",
+    "reprlib",
+    "resource",
+    "rlcompleter",
+    "runpy",
+    "sched",
     "builtins",
 }
 # A class's own row prices its construction, and __annotate__ is annotation metadata.

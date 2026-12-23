@@ -43,7 +43,7 @@ process: on Linux, `getrusage(RUSAGE_SELF)` sums the counters of every thread.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `resource.getpagesize()` | O(1) | O(1) | Bytes in one system page |
-| `resource.error` | O(1) | O(1) | A deprecated alias of `OSError` |
+| `resource.error` | O(1) | O(1) | A deprecated alias of `OSError`, which the [exceptions](../builtins/exceptions.md) page prices |
 
 ## Measuring Usage
 
