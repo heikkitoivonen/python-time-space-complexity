@@ -256,6 +256,10 @@ DUNDER_MODULES = {
     "code",
     "codecs",
     "codeop",
+    "colorsys",
+    "compileall",
+    "compression",
+    "compression.zstd",
     "csv",
     "builtins",
 }

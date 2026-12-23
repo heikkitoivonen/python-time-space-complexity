@@ -59,13 +59,16 @@ sees; libzstd's own working memory is not counted.
 | `zstd.open(file, /, mode='rb', *, level=None, options=None, zstd_dict=None, encoding=None, errors=None, newline=None)` | O(1) | O(1) | Reads and writes nothing yet; text modes wrap the `ZstdFile` in `io.TextIOWrapper` |
 | `zstd.ZstdFile(file, /, mode='rb', *, level=None, options=None, zstd_dict=None)` | O(1) | O(1) | Binary only; closes `file` on `close()` only if it opened it |
 | `ZstdFile.read(size=-1)`, `ZstdFile.read1(size=-1)`, `ZstdFile.readinto(b)`, `ZstdFile.readinto1(b)` | O(r) | O(r) | `read()` with no size is O(m). Concatenated frames are read in turn, each boundary passed recopying up to one 128 KiB read buffer of input |
-| `ZstdFile.readline(size=-1)`, iterating a `ZstdFile` | O(r) | O(r) | r = the line's length |
+| `iter(f)`, `ZstdFile.__iter__()` | O(1) | O(1) | Returns the file itself; raises `ValueError` once it is closed |
+| `ZstdFile.readline(size=-1)`, `next(f)`, `ZstdFile.__next__()`, iterating a `ZstdFile` | O(r) | O(r) | r = the line's length; `next()` returns one line |
 | `ZstdFile.peek(size=-1)` | O(1) | O(1) | Returns what is buffered, decompressing more only when nothing is; `size` is ignored |
 | `ZstdFile.seek(offset, whence=io.SEEK_SET)` | O(k) | O(1) | Emulated by decompressing: forward from the current position, or from the start of the file for a backward seek past the read buffer. The first `SEEK_END` decompresses to the end to learn the size, which is then kept |
 | `ZstdFile.tell()` | O(1) | O(1) | Uncompressed position |
 | `ZstdFile.write(data)` | O(c) | O(c) | Compresses and writes what is ready at once |
 | `ZstdFile.flush(mode=ZstdFile.FLUSH_BLOCK)` | O(1) | O(1) | Ends a block, so everything written so far can be decompressed |
-| `ZstdFile.close()` | O(1) | O(1) | Ends the frame in write mode |
+| `with zstd.ZstdFile(...) as f`, `ZstdFile.__enter__()` | O(1) | O(1) | Returns the file itself; raises `ValueError` once it is closed |
+| `ZstdFile.close()`, `ZstdFile.__exit__(exc_type, exc_value, traceback)` | O(1) | O(1) | Ends the frame in write mode. Leaving a `with` block calls `close()` and does not suppress an exception |
+| `ZstdFile.__del__()` | O(1) | O(1) | A file collected while still open calls `close()`, so a written frame is still ended; an error from that `close()` is not raised |
 | `ZstdFile.mode`, `ZstdFile.name`, `ZstdFile.closed`, `ZstdFile.fileno()`, `ZstdFile.readable()`, `ZstdFile.writable()`, `ZstdFile.seekable()` | O(1) | O(1) | `mode` is `'rb'` or `'wb'`; `name` is the underlying file's |
 | `ZstdFile.FLUSH_BLOCK`, `ZstdFile.FLUSH_FRAME` | O(1) | O(1) | The compressor's modes |
 
@@ -77,7 +80,8 @@ sees; libzstd's own working memory is not counted.
 | `zstd.finalize_dict(zstd_dict, /, samples, dict_size, level)` | O(s) | O(s) | Turns raw content into a regular dictionary tuned for `level` |
 | `zstd.ZstdDict(dict_content, /, *, is_raw=False)` | O(d) | O(d) | Copies the content; raises `ValueError` for bytes that are not a dictionary unless `is_raw` |
 | `ZstdDict.dict_content` | O(d) | O(d) | A new `bytes` copy on every access |
-| `ZstdDict.dict_id`, `len(zd)` | O(1) | O(1) | `dict_id` is 0 for a raw-content dictionary |
+| `ZstdDict.dict_id`, `len(zd)`, `ZstdDict.__len__()` | O(1) | O(1) | `dict_id` is 0 for a raw-content dictionary; `len()` is d, the content's length |
+| `repr(zd)`, `ZstdDict.__repr__()` | O(1) | O(1) | `<ZstdDict dict_id=... dict_size=...>`: the id and d, not the content |
 | `ZstdDict.as_digested_dict`, `ZstdDict.as_undigested_dict` | O(1) | O(1) | Pass as `zstd_dict`; the cost arrives when it is used (see the one-shot rows) |
 
 ### Frames
@@ -86,6 +90,8 @@ sees; libzstd's own working memory is not counted.
 |-----------|------|-------|-------|
 | `zstd.get_frame_info(frame_buffer)` | O(1) | O(1) | Reads the frame header only |
 | `FrameInfo.decompressed_size`, `FrameInfo.dictionary_id` | O(1) | O(1) | `decompressed_size` is `None` when the header does not record it |
+| `repr(info)`, `FrameInfo.__repr__()` | O(1) | O(1) | `FrameInfo(decompressed_size=..., dictionary_id=...)` |
+| `info.dictionary_id = 0`, `FrameInfo.__setattr__(name, value)` | O(1) | O(1) | Refuses: assigning any attribute raises `AttributeError`, so `copy.copy()`, `copy.deepcopy()` and `pickle.loads()` of a `FrameInfo` raise it too |
 | `zstd.get_frame_size(frame_buffer)` | O(b) | O(1) | Walks the frame's block headers without decompressing |
 
 ### Parameters, Constants and Exceptions
@@ -97,6 +103,11 @@ sees; libzstd's own working memory is not counted.
 | `CompressionParameter.compression_level`, `window_log`, `hash_log`, `chain_log`, `search_log`, `min_match`, `target_length`, `strategy`, `enable_long_distance_matching`, `ldm_hash_log`, `ldm_min_match`, `ldm_bucket_size_log`, `ldm_hash_rate_log`, `content_size_flag`, `checksum_flag`, `dict_id_flag`, `nb_workers`, `job_size`, `overlap_log` | O(1) | O(1) | Compression parameters |
 | `DecompressionParameter.window_log_max` | O(1) | O(1) | Caps the window a frame may ask the decompressor for |
 | `zstd.Strategy` (`fast`, `dfast`, `greedy`, `lazy`, `lazy2`, `btlazy2`, `btopt`, `btultra`, `btultra2`) | O(1) | O(1) | Fastest to strongest; only the order is stable across libzstd versions |
+| `repr(zstd.Strategy.fast)`, `CompressionParameter.__repr__()`, `DecompressionParameter.__repr__()`, `Strategy.__repr__()` | O(1) | O(1) | From `enum.Enum`: `<Class.name: value>` |
+| `str(zstd.Strategy.fast)`, `CompressionParameter.__str__()`, `DecompressionParameter.__str__()`, `Strategy.__str__()` | O(1) | O(1) | `int`'s own, so the number, not the name |
+| `format(zstd.Strategy.fast, spec)`, `CompressionParameter.__format__(spec)`, `DecompressionParameter.__format__(spec)`, `Strategy.__format__(spec)` | O(w) | O(w) | w = the formatted text's length, or the spec's precision where that is larger; `int`'s own, so it formats the number, not the name |
+| `dir(zstd.Strategy.fast)`, `CompressionParameter.__dir__()`, `DecompressionParameter.__dir__()`, `Strategy.__dir__()` | O(1) | O(1) | From `enum.Enum`: the sorted names of the class and of `int` |
+| `copy.copy(zstd.Strategy.fast)`, `copy.deepcopy(zstd.Strategy.fast)`, `pickle.dumps(zstd.Strategy.fast)`, `CompressionParameter.__copy__()`, `CompressionParameter.__deepcopy__(memo)`, `CompressionParameter.__reduce_ex__(protocol)`, `DecompressionParameter.__copy__()`, `DecompressionParameter.__deepcopy__(memo)`, `DecompressionParameter.__reduce_ex__(protocol)`, `Strategy.__copy__()`, `Strategy.__deepcopy__(memo)`, `Strategy.__reduce_ex__(protocol)` | O(1) | O(1) | From `enum.Enum`: a copy is the member itself, and a pickle stores the class and the value, so loading it returns the same member |
 | `zstd.COMPRESSION_LEVEL_DEFAULT` | O(1) | O(1) | 3 |
 | `zstd.zstd_version`, `zstd.zstd_version_info` | O(1) | O(1) | The runtime libzstd's version, as a string and a tuple |
 | `zstd.ZstdError` | O(1) | O(1) | Raised for malformed or truncated compressed data; an out-of-range level or parameter raises `ValueError` |
