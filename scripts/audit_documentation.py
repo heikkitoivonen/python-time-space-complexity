@@ -247,6 +247,13 @@ DUNDER_MODULES = {
     "binhex",
     "bisect",
     "bz2",
+    "calendar",
+    "cgi",
+    "cgitb",
+    "chunk",
+    "cmath",
+    "cmd",
+    "code",
     "csv",
     "builtins",
 }

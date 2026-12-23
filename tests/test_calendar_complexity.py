@@ -55,7 +55,23 @@ Measurement scope:
   version. The enums, the 3.12 constants, `weekday()` returning a `Day`, and
   the `January`/`February` deprecation warnings are guarded on
   `sys.version_info`, and the plain-int weekday constants on the versions
-  before.
+  before. `IllegalMonthError(13)` and `IllegalWeekdayError(7)` define their
+  own `__str__`, and the messages are compared whole.
+* 3.12+: `Day` and `Month` take `__repr__` from `enum.global_enum_repr`,
+  `__str__` and `__format__` from `int`, and `__dir__`, `__copy__`,
+  `__deepcopy__` and `__reduce_ex__` from `enum.Enum`, all by identity. For
+  every member, `repr()` is `calendar.NAME`, `str()`, an f-string and
+  `format(member, '03')` match the value's, and `format()` with a width or an
+  `f` precision of 10, 1,000 and 100,000 returns that many characters, plus
+  the digits and the point for a precision. `__dir__()` returns a sorted list
+  holding `name`, `value`, `bit_length` and `to_bytes`, the same for every
+  unmodified member of a class; an attribute set on one member joins its own
+  listing, and is outside the bound. `copy.copy()` and `copy.deepcopy()`
+  return the member, and at every pickle protocol `__reduce_ex__` gives the
+  class and the value as a plain `int`, and loading returns the same member. `inspect.signature()` is
+  `(*values)`; `__signature__` is a classmethod of `enum.Enum` returning that
+  text on 3.12 and 3.13, and an `enum.property` of `enum.EnumType` giving
+  a `Signature` from 3.14.
 * 3.15 only: `standalone_month_name` and `standalone_month_abbr` hold 13
   names with `''` at 0, equal to `month_name` and `month_abbr` in the C
   locale, and join the per-access counting test above. Substituted name
@@ -103,16 +119,21 @@ Not settled here:
   attempted.
 * CSS class names and caller-supplied week lists are taken at their normal
   sizes; their lengths are not varied.
+* A `format()` spec for a `Day` or `Month` member is priced as a fixed-size
+  string, and `w` as the length of the result. A large precision with a
+  presentation type whose output can stay short, such as `g`, is not measured.
 """
 
 from __future__ import annotations
 
 import calendar
+import copy
 import datetime
 import enum
 import inspect
 import locale
 import pathlib
+import pickle
 import re
 import subprocess
 import sys
@@ -728,6 +749,86 @@ class TestConstants:
             assert calendar.February == 2  # type: ignore[attr-defined]
 
 
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="added in 3.12")
+class TestDayAndMonthDunders:
+    """The `Day` and `Month` dunder rows: where each comes from, what it
+    returns, and that a copy or a pickle gives back the member itself."""
+
+    @staticmethod
+    def classes() -> list[Any]:
+        return [calendar.Day, calendar.Month]  # type: ignore[attr-defined]
+
+    def test_where_each_dunder_comes_from(self) -> None:
+        for cls in self.classes():
+            assert cls.__repr__ is enum.global_enum_repr
+            assert cls.__str__ is int.__repr__
+            assert cls.__format__ is int.__format__
+            for name in ("__dir__", "__copy__", "__deepcopy__", "__reduce_ex__"):
+                assert getattr(cls, name) is getattr(enum.Enum, name), (cls, name)
+
+    def test_repr_names_the_module_and_str_the_number(self) -> None:
+        for cls in self.classes():
+            for member in cls:
+                assert repr(member) == f"calendar.{member.name}"
+                assert str(member) == str(member.value)
+                assert f"{member}" == str(member.value)
+                assert format(member, "03") == format(member.value, "03")
+
+    @pytest.mark.parametrize("size", [10, 1_000, 100_000])
+    def test_format_output_follows_the_spec(self, size: int) -> None:
+        for cls in self.classes():
+            for member in cls:
+                assert len(format(member, f">{size}")) == size
+                assert len(format(member, f".{size}f")) == len(str(member.value)) + 1 + size
+
+    def test_dir_is_the_same_sorted_list_for_every_member(self) -> None:
+        for cls in self.classes():
+            listings = [dir(member) for member in cls]
+            first = listings[0]
+
+            assert all(member.__dir__() == sorted(member.__dir__()) for member in cls)
+            assert {"name", "value", "bit_length", "to_bytes"} <= set(first)
+            assert all(listing == first for listing in listings)
+
+    def test_an_attribute_set_on_one_member_joins_only_its_listing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monday, tuesday = calendar.MONDAY, calendar.TUESDAY
+        monkeypatch.setattr(monday, "extra", 1, raising=False)
+
+        assert "extra" in dir(monday)
+        assert "extra" not in dir(tuesday)
+
+    def test_a_copy_is_the_member_and_a_pickle_loads_the_same_member(self) -> None:
+        for cls in self.classes():
+            for member in cls:
+                assert copy.copy(member) is member
+                assert copy.deepcopy(member) is member
+                for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+                    reduced = member.__reduce_ex__(protocol)
+                    assert reduced == (cls, (member.value,))
+                    assert type(reduced[1][0]) is int
+                    assert pickle.loads(pickle.dumps(member, protocol)) is member
+
+    def test_the_signature_is_values(self) -> None:
+        for cls in self.classes():
+            assert str(inspect.signature(cls)) == "(*values)"
+
+    @pytest.mark.skipif(sys.version_info >= (3, 14), reason="a metaclass property from 3.14")
+    def test_signature_is_an_enum_classmethod_returning_text_before_314(self) -> None:
+        for cls in self.classes():
+            assert isinstance(inspect.getattr_static(enum.Enum, "__signature__"), classmethod)
+            assert "__signature__" not in vars(cls)
+            assert cls.__signature__() == "(*values)"
+
+    @pytest.mark.skipif(sys.version_info < (3, 14), reason="a metaclass property from 3.14")
+    def test_signature_is_a_metaclass_property_from_314(self) -> None:
+        assert "__signature__" not in vars(enum.Enum)
+        assert isinstance(inspect.getattr_static(enum.EnumType, "__signature__"), enum.property)
+        for cls in self.classes():
+            assert isinstance(cls.__signature__, inspect.Signature)
+
+
 class TestIllegalMonths:
     """`IllegalMonthError` is a `ValueError` raised by `monthrange()` and the
     `Calendar` methods for a month outside 1-12."""
@@ -757,6 +858,15 @@ class TestIllegalMonths:
     def test_every_calendar_method_raises_it(self, name: str, bad: int) -> None:
         with pytest.raises(calendar.IllegalMonthError):
             list(getattr(calendar.Calendar(), name)(2024, bad))
+
+    def test_each_message_names_the_rejected_value(self) -> None:
+        for cls in (calendar.IllegalMonthError, calendar.IllegalWeekdayError):
+            assert "__str__" in vars(cls)
+
+        assert str(calendar.IllegalMonthError(13)) == "bad month number 13; must be 1-12"
+        assert str(calendar.IllegalWeekdayError(7)) == (
+            "bad weekday number 7; must be 0 (Monday) to 6 (Sunday)"
+        )
 
 
 def _blocks() -> list[tuple[int, str]]:

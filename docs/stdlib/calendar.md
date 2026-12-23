@@ -7,11 +7,11 @@ cells for a month and twelve months for a year.
 
 With default arguments every operation on this page is O(1). What a caller can grow is the text
 layout: `w` is the character width a `TextCalendar` method is given (its `width`, `w` or `n`
-argument), `l` is the lines per week, and `c` is the spaces between month columns. `m`, the months
-per row, is taken as at most 12. Years, months and days are priced as machine-size integers, a
-week as the seven days the grids produce, day and month names, CSS class names and the stylesheet
-URL as fixed-size strings, and each `strftime()` or `setlocale()`
-call as O(1).
+argument) or the length of the text `format()` makes of a `Day` or `Month` member, `l` is the
+lines per week, and `c` is the spaces between month columns. `m`, the months per row, is taken as
+at most 12. Years, months and days are priced as machine-size integers, a week as the seven days
+the grids produce, day and month names, CSS class names, the stylesheet URL and format specs as
+fixed-size strings, and each `strftime()` or `setlocale()` call as O(1).
 
 ## Complexity Reference
 
@@ -103,7 +103,18 @@ call as O(1).
 | `calendar.standalone_month_name`, `calendar.standalone_month_abbr` | O(1) | O(1) | Python 3.15+. The form of a month name used on its own, which some languages inflect differently; formatted on access with `%OB` and `%Ob`, or the same objects as `month_name` and `month_abbr` where the C library lacks those. The formatters' month headings use them from 3.15 |
 | `calendar.MONDAY`, `calendar.TUESDAY`, `calendar.WEDNESDAY`, `calendar.THURSDAY`, `calendar.FRIDAY`, `calendar.SATURDAY`, `calendar.SUNDAY` | O(1) | O(1) | 0 to 6; `Day` members from Python 3.12, plain integers before |
 | `calendar.JANUARY`, `calendar.FEBRUARY`, `calendar.MARCH`, `calendar.APRIL`, `calendar.MAY`, `calendar.JUNE`, `calendar.JULY`, `calendar.AUGUST`, `calendar.SEPTEMBER`, `calendar.OCTOBER`, `calendar.NOVEMBER`, `calendar.DECEMBER` | O(1) | O(1) | 1 to 12; Python 3.12+ |
+
+### Day and Month
+
+| Operation | Time | Space | Notes |
+|-----------|------|-------|-------|
 | `calendar.Day`, `calendar.Month` | O(1) | O(1) | `IntEnum`s behind those constants; `weekday()` returns a `Day`. Python 3.12+ |
+| `repr(calendar.MONDAY)`, `Day.__repr__()`, `Month.__repr__()` | O(1) | O(1) | Python 3.12+; `'calendar.MONDAY'`, the module and member name, from `enum.global_enum_repr()` |
+| `str(calendar.MONDAY)`, `Day.__str__()`, `Month.__str__()` | O(1) | O(1) | Python 3.12+; `int`'s own, so the number, `'0'`, not the name |
+| `format(calendar.MONDAY, spec)`, `Day.__format__(spec)`, `Month.__format__(spec)` | O(w) | O(w) | Python 3.12+; `int`'s own, so it formats the number, not the name |
+| `dir(calendar.MONDAY)`, `Day.__dir__()`, `Month.__dir__()` | O(1) | O(1) | Python 3.12+; from `enum.Enum`: the sorted names of the class and of `int` |
+| `copy.copy(calendar.MONDAY)`, `copy.deepcopy(calendar.MONDAY)`, `pickle.dumps(calendar.MONDAY)`, `Day.__copy__()`, `Day.__deepcopy__(memo)`, `Day.__reduce_ex__(protocol)`, `Month.__copy__()`, `Month.__deepcopy__(memo)`, `Month.__reduce_ex__(protocol)` | O(1) | O(1) | Python 3.12+; from `enum.Enum`: a copy is the member itself, and a pickle stores the class and the value, so loading it returns the same member |
+| `inspect.signature(calendar.Day)`, `Day.__signature__`, `Month.__signature__` | O(1) | O(1) | Python 3.12+; `(*values)`. A classmethod of `enum.Enum` returning that text on 3.12 and 3.13, a `Signature` the metaclass supplies from 3.14 |
 
 ### Exceptions
 
@@ -111,6 +122,7 @@ call as O(1).
 |-----------|------|-------|-------|
 | `calendar.IllegalMonthError`, `IllegalMonthError.month` | O(1) | O(1) | A `ValueError` raised by `monthrange()` and the `Calendar` methods for a month outside 1-12; `month` holds the value |
 | `calendar.IllegalWeekdayError`, `IllegalWeekdayError.weekday` | O(1) | O(1) | A `ValueError` raised by `setfirstweekday()` for a weekday outside 0-6; `weekday` holds the value |
+| `str(error)`, `IllegalMonthError.__str__()`, `IllegalWeekdayError.__str__()` | O(1) | O(1) | The message names the rejected value: `bad month number 13; must be 1-12` |
 
 ## Dates and Leap Years
 
