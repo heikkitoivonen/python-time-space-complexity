@@ -387,8 +387,12 @@ DUNDER_MODULES = {
     "json.scanner",
     "json.tool",
     "keyword",
+    "lib2to3",
     "linecache",
     "locale",
+    "logging",
+    "logging.config",
+    "logging.handlers",
     "builtins",
 }
 # A class's own row prices its construction, and __annotate__ is annotation metadata.
