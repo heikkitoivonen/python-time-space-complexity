@@ -62,12 +62,30 @@ Measurement scope:
   either way and after 10,000 draws. ``getstate()``/``setstate()`` round-trip.
   ``Random(x)`` is that seed on a new instance; two instances do not disturb
   each other, and the module functions are one seeded instance.
+* Copying: ``copy.copy()``, ``copy.deepcopy()`` and a pickle round trip at
+  every protocol each give a generator that continues the original's
+  sequence, ``gauss()`` spare first, and that further draws from the original
+  do not move. ``__reduce__()`` returns the class, no arguments and the
+  ``getstate()`` tuple; its state is 625 integers and the default-protocol
+  pickle 3,000 to 5,000 bytes for seeds of 1 and 1,000,000 characters, fresh
+  and after 10,000 draws, with and without a spare. A subclass that requires
+  an argument cannot be copied, and an instance attribute is gone from the
+  copy.
+* ``Random.__init_subclass__()``: a metaclass that counts reads of each
+  class's ``__dict__`` sees one to four per class over 10 and 100 mixins,
+  which is the walk of the MRO. Which method ``randrange()``, ``randint()``,
+  ``choice()``, ``sample()`` and ``shuffle()`` draw from is counted for
+  subclasses defining neither, either or both, in one class or two, and for
+  a method assigned afterwards. Drawing from ``random()`` averages under
+  2.2 draws at 10 values and at 2**52 + 1, where nearly half are rejected; it
+  warns at 2**53 values and not at 2**53 - 1, and overflows at 2**1024.
 * ``SystemRandom``: ``random._urandom`` replaced by a recorder shows one call
   per ``random()``, ``uniform()`` and ``expovariate()``, one of ceil(w/8)
   bytes per ``getrandbits(w)``, one of b bytes per ``randbytes(b)``, and
   ``shuffle()`` of 1,000 elements making between 999 and 2,000 calls.
-  ``seed()`` returns ``None`` and ``getstate()``/``setstate()`` raise
-  ``NotImplementedError``.
+  ``seed()`` returns ``None``, and ``getstate()``, ``setstate()``, the pickle
+  methods, ``pickle.dumps()`` at every protocol, ``copy.copy()`` and
+  ``copy.deepcopy()`` raise ``NotImplementedError``.
 * Threads: two threads drawing from the seeded module stream consume exactly
   its first 200 values between them; per-thread seeded instances reproduce;
   eight threads' 4,000 concurrent draws are all in range; and the ``gauss()``
@@ -95,6 +113,10 @@ Not settled here:
 * ``main()`` is varied in argument count at a fixed argument length, not in
   the length of one argument. Its hidden ``--test N`` option, suppressed from
   the help, runs the module's self-test and is outside the row.
+* The copying rows are for ``Random`` itself. A subclass that overrides
+  ``getstate()`` or ``setstate()`` adds whatever its own state costs.
+* ``Random.__init_subclass__()`` also leaves a class that defines the private
+  ``_randbelow()`` alone; the page describes the public methods only.
 * The ``gauss()`` spare race is modelled by restoring the state between two
   calls, not by racing threads, whose interleaving a test cannot force.
 * That each ``Random`` method costs what the matching module function costs
@@ -111,7 +133,9 @@ Not settled here:
 
 from __future__ import annotations
 
+import copy
 import pathlib
+import pickle
 import random
 import re
 import subprocess
@@ -120,13 +144,15 @@ import textwrap
 import threading
 import timeit
 import tracemalloc
+import warnings
+from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from typing import Any, overload
 
 import pytest
 
 PAGE = pathlib.Path(__file__).resolve().parent.parent / "docs" / "stdlib" / "random.md"
-EXPECTED_BLOCKS = 10
+EXPECTED_BLOCKS = 12
 
 
 class CountingRandom(random.Random):
@@ -161,6 +187,33 @@ class CountingRandom(random.Random):
         self.random_calls = 0
         self.getrandbits_calls = 0
         self.widths.clear()
+
+
+class FloatsOnly(random.Random):
+    """Overrides `random()` alone, so integers are drawn from it."""
+
+    calls = 0
+
+    def random(self) -> float:
+        self.calls += 1
+        return super().random()
+
+
+class BitsOnly(random.Random):
+    """Overrides `getrandbits()` alone."""
+
+    calls = 0
+
+    def getrandbits(self, k: int, /) -> int:
+        self.calls += 1
+        return super().getrandbits(k)
+
+
+class NeedsAnArgument(random.Random):
+    """Its constructor cannot be called the way a copy calls it."""
+
+    def __init__(self, seed: int) -> None:
+        super().__init__(seed)
 
 
 def draws_for(operation: Callable[[CountingRandom], Any], seed: int = 7) -> int:
@@ -817,6 +870,219 @@ class TestSeedingAndState:
 
         assert [random.random(), random.randint(1, 100)] == first
 
+    def test_the_pickle_methods_are_getstate_and_setstate(self) -> None:
+        rng = random.Random(3)
+        rng.gauss(0.0, 1.0)
+        state = rng.__getstate__()
+        other = random.Random(4)
+        other.__setstate__(state)  # type: ignore[attr-defined]
+
+        assert state == rng.getstate() == other.getstate()
+
+
+class TestCopyingAndPickling:
+    """`copy.copy(rng)`, `copy.deepcopy(rng)`, `pickle.dumps(rng)`,
+    `pickle.loads(data)`, `Random.__reduce__()` | O(1) | O(1)."""
+
+    DUPLICATES: dict[str, Callable[[random.Random], random.Random]] = {
+        "copy": copy.copy,
+        "deepcopy": copy.deepcopy,
+        **{
+            f"pickle{protocol}": (lambda rng, p=protocol: pickle.loads(pickle.dumps(rng, p)))
+            for protocol in range(pickle.HIGHEST_PROTOCOL + 1)
+        },
+    }
+
+    @staticmethod
+    def _draw(rng: random.Random) -> list[float]:
+        return [rng.gauss(0.0, 1.0), *(rng.random() for _ in range(1_000)), rng.getrandbits(64)]
+
+    @pytest.mark.parametrize("name", sorted(DUPLICATES))
+    def test_a_copy_continues_the_sequence_independently(self, name: str) -> None:
+        """The spare comes first, then enough draws to regenerate the Twister's words."""
+        rng = random.Random(5)
+        rng.gauss(0.0, 1.0)
+        spare = rng.getstate()[2]
+        duplicate = self.DUPLICATES[name](rng)
+
+        assert type(duplicate) is random.Random
+        assert duplicate is not rng
+        assert duplicate.getstate()[2] == spare is not None
+
+        expected = self._draw(rng)  # moves the original only
+        assert expected[0] == spare
+        assert self._draw(duplicate) == expected
+
+    def test_the_reduction_is_the_class_and_the_state(self) -> None:
+        rng = random.Random(5)
+        rng.gauss(0.0, 1.0)
+
+        assert rng.__reduce__() == (random.Random, (), rng.getstate())
+
+    @pytest.mark.parametrize("length", [1, 1_000_000])
+    @pytest.mark.parametrize("drawn", [0, 10_000])
+    def test_the_pickle_is_a_fixed_size(self, length: int, drawn: int) -> None:
+        rng = random.Random("x" * length)
+        for _ in range(drawn):
+            rng.random()
+
+        for spare in (False, True):
+            if spare:
+                rng.gauss(0.0, 1.0)
+            state: Any = rng.__reduce__()[2]
+            assert len(state[1]) == 625
+            assert (state[2] is not None) == spare
+            assert 3_000 < len(pickle.dumps(rng)) < 5_000
+
+    def test_the_copy_is_built_with_no_arguments(self) -> None:
+        rng = NeedsAnArgument(3)
+        for duplicate in (copy.copy, copy.deepcopy, lambda r: pickle.loads(pickle.dumps(r))):
+            with pytest.raises(TypeError, match="missing 1 required positional argument"):
+                duplicate(rng)
+
+    def test_instance_attributes_are_not_carried_over(self) -> None:
+        rng = FloatsOnly(3)
+        rng.random()
+        rng.label = "first"  # type: ignore[attr-defined]
+        for duplicate in (copy.copy(rng), copy.deepcopy(rng), pickle.loads(pickle.dumps(rng))):
+            assert type(duplicate) is FloatsOnly
+            assert vars(rng).keys() - vars(duplicate).keys() == {"calls", "label"}
+            assert duplicate.getstate() == rng.getstate()
+
+
+class TestSubclassing:
+    """`class Source(random.Random): ...`, `Random.__init_subclass__()` |
+    O(m) | O(1) | picks which method integers are drawn from."""
+
+    INTEGERS: dict[str, Callable[[random.Random], Any]] = {
+        "randrange": lambda rng: rng.randrange(1_000),
+        "randrange step": lambda rng: rng.randrange(0, 1_000, 3),
+        "randint": lambda rng: rng.randint(1, 1_000),
+        "choice": lambda rng: rng.choice(range(1_000)),
+        "sample": lambda rng: rng.sample(range(1_000), 5),
+        "shuffle": lambda rng: rng.shuffle(list(range(100))),
+    }
+
+    @staticmethod
+    def _source(kind: type[random.Random], operation: Callable[[random.Random], Any]) -> set[str]:
+        """Which of the two methods an operation calls on an instance of `kind`.
+
+        Recorders on the instance shadow the methods without a new subclass,
+        so the choice made when `kind` was created is the one observed.
+        """
+        rng = kind(1)
+        used: set[str] = set()
+        for name in ("random", "getrandbits"):
+
+            def recording(
+                *args: Any, _name: str = name, _original: Any = getattr(rng, name)
+            ) -> Any:
+                used.add(_name)
+                return _original(*args)
+
+            setattr(rng, name, recording)
+        operation(rng)
+        return used
+
+    @pytest.mark.parametrize("name", sorted(INTEGERS))
+    def test_the_nearest_override_picks_the_source_of_integers(self, name: str) -> None:
+        class Neither(random.Random):
+            pass
+
+        class FloatsThenPlain(FloatsOnly):
+            pass
+
+        class FloatsThenBits(FloatsOnly):
+            def getrandbits(self, k: int, /) -> int:
+                return super().getrandbits(k)
+
+        class BitsThenFloats(BitsOnly):
+            def random(self) -> float:
+                return super().random()
+
+        operation = self.INTEGERS[name]
+        for cls in (random.Random, Neither, BitsOnly, CountingRandom, FloatsThenBits):
+            assert self._source(cls, operation) == {"getrandbits"}, cls.__name__
+        for cls in (FloatsOnly, FloatsThenPlain, BitsThenFloats):
+            assert self._source(cls, operation) == {"random"}, cls.__name__
+
+    def test_choices_and_the_distributions_always_draw_floats(self) -> None:
+        operations: list[Callable[[random.Random], Any]] = [
+            lambda rng: rng.choices(range(1_000), k=5),
+            lambda rng: rng.choices(range(3), weights=[1, 2, 3], k=5),
+            lambda rng: rng.gauss(0.0, 1.0),
+            *TestDistributions.CLOSED_FORM.values(),
+            *TestDistributions.REJECTION.values(),
+        ]
+        if sys.version_info >= (3, 12):
+            operations += [
+                lambda rng: rng.binomialvariate(5, 0.5),
+                lambda rng: rng.binomialvariate(1_000, 0.5),
+            ]
+        for operation in operations:
+            for cls in (random.Random, FloatsOnly, BitsOnly):
+                assert self._source(cls, operation) == {"random"}
+
+    def test_a_method_not_overridden_reads_the_inherited_twister(self) -> None:
+        """Only the overridden method is counted; the other never reaches it."""
+        floats, bits = FloatsOnly(8), BitsOnly(8)
+
+        assert floats.randbytes(16) == random.Random(8).randbytes(16)
+        floats.getrandbits(64)
+        assert floats.calls == 0
+
+        assert bits.choices(range(1_000), k=5) == random.Random(8).choices(range(1_000), k=5)
+        bits.uniform(0.0, 1.0)
+        assert bits.calls == 0
+
+    def test_a_method_assigned_after_creation_changes_nothing(self) -> None:
+        class Late(random.Random):
+            pass
+
+        Late.random = FloatsOnly.random  # type: ignore[method-assign]
+
+        assert self._source(Late, self.INTEGERS["randrange"]) == {"getrandbits"}
+
+    def test_the_hook_walks_the_mro(self) -> None:
+        reads: list[str] = []
+
+        class Recording(type):
+            @property
+            def __dict__(cls) -> Any:  # type: ignore[override]
+                reads.append(cls.__name__)
+                return type.__dict__["__dict__"].__get__(cls)
+
+        for size in (10, 100):
+            mixins = [Recording(f"Mixin{index}", (), {}) for index in range(size)]
+            reads.clear()
+            Recording("Source", (*mixins, random.Random), {})
+            per_class = Counter(reads)
+
+            assert set(per_class) == {"Source", *(mixin.__name__ for mixin in mixins)}
+            assert max(per_class.values()) <= 4, per_class
+
+    @pytest.mark.parametrize("values", [10, 2**52 + 1])
+    def test_integers_from_floats_take_a_constant_mean(self, values: int) -> None:
+        """2**52 + 1 is the worst case: nearly half of the 2**53 floats are rejected."""
+        rng = FloatsOnly(6)
+        assert all(0 <= rng.randrange(values) < values for _ in range(5_000))
+
+        mean = rng.calls / 5_000
+        assert 1.0 <= mean < 2.2, f"{mean} draws per value"
+        if values > 2**52:
+            assert mean > 1.8, f"{mean} draws per value"
+
+    def test_floats_run_out_at_2_to_the_53(self) -> None:
+        rng = FloatsOnly(6)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            rng.randrange(2**53 - 1)
+            BitsOnly(6).randrange(2**1024)
+        with pytest.warns(UserWarning, match="does not supply"):
+            rng.randrange(2**53)
+        with pytest.warns(UserWarning), pytest.raises(OverflowError):
+            rng.randrange(2**1024)
+
 
 class TestRandomInstances:
     """`Random(x)` | O(s) | O(s): an independent generator; the module
@@ -894,6 +1160,26 @@ class TestSystemRandom:
             source.getstate()
         with pytest.raises(NotImplementedError):
             source.setstate(random.getstate())
+
+    @pytest.mark.parametrize(
+        "operation",
+        [
+            copy.copy,
+            copy.deepcopy,
+            lambda source: source.__reduce__(),
+            lambda source: source.__getstate__(),
+            lambda source: source.__setstate__(random.getstate()),
+            *(
+                lambda source, p=protocol: pickle.dumps(source, p)
+                for protocol in range(pickle.HIGHEST_PROTOCOL + 1)
+            ),
+        ],
+    )
+    def test_it_cannot_be_copied_or_pickled(
+        self, operation: Callable[[random.SystemRandom], Any]
+    ) -> None:
+        with pytest.raises(NotImplementedError, match="does not have state"):
+            operation(random.SystemRandom())
 
 
 class TestThreads:

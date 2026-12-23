@@ -3,12 +3,14 @@
 The `random` module draws pseudo-random numbers from a Mersenne Twister written in C, and builds
 integers, sequence operations and distributions in Python on top of it. The module-level functions
 are bound methods of one hidden `random.Random` instance, so each also exists as a `Random` method
-at the same cost, and the generator's whole state is a fixed 624 words whatever it has produced.
+at the same cost, and the generator's whole state is 624 words, a position and one spare `gauss()`
+value, whatever it has produced.
 
 `n` is the length of the population passed in, `k` the number of values drawn or returned, `w`
 the bit width of the widest integer an operation handles - its operands as well as its result -
 `b` a byte count, `s` the size of a seed - its length for a str, bytes or bytearray, its bit width
-for an int - and `a` the characters in the command-line arguments.
+for an int - `a` the characters in the command-line arguments, and `m` the classes in the MRO of a
+`Random` subclass.
 Costs are counted in generator draws and element accesses, and indexing a sequence is priced at
 O(1). A sequence index fits a word, because `len()` has to return one; an integer passed as a
 bound has no such limit, so the rows that take one carry `w`. "Expected" marks a rejection loop:
@@ -61,14 +63,16 @@ the number of draws is not bounded, but its mean is a small constant.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `random.seed(a=None, version=2)`, `Random.seed(a=None, version=2)` | O(s) | O(s) | With the default `version=2`, a str, bytes or bytearray seed costs its length in both time and space |
-| `random.getstate()`, `Random.getstate()` | O(1) | O(1) | A tuple holding the 624-word Twister state plus a position, and the `gauss()` spare |
-| `random.setstate(state)`, `Random.setstate(state)` | O(1) | O(1) | Restores exactly what `getstate()` captured |
+| `random.getstate()`, `Random.getstate()`, `Random.__getstate__()` | O(1) | O(1) | A tuple holding the 624-word Twister state plus a position, and the `gauss()` spare |
+| `random.setstate(state)`, `Random.setstate(state)`, `Random.__setstate__(state)` | O(1) | O(1) | Restores exactly what `getstate()` captured |
 
 ### Random
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `random.Random(x=None)` | O(s) | O(s) | An independent generator, seeded as `seed()` is. Every function above is also a method of it, at the same cost |
+| `copy.copy(rng)`, `copy.deepcopy(rng)`, `pickle.dumps(rng)`, `pickle.loads(data)`, `Random.__reduce__()` | O(1) | O(1) | Takes the class and the `getstate()` tuple, so the copy continues the same sequence independently; other instance attributes are dropped |
+| `class Source(random.Random): ...`, `Random.__init_subclass__()` | O(m) | O(1) | Runs once per subclass, to pick whether `randrange()`, `choice()`, `sample()` and `shuffle()` draw from `getrandbits()` or `random()` |
 
 ### SystemRandom
 
@@ -80,6 +84,7 @@ the number of draws is not bounded, but its mean is a small constant.
 | `SystemRandom.randbytes(b)` | O(b) | O(b) | One `os.urandom(b)` call |
 | `SystemRandom.seed(a=None)` | O(1) | O(1) | Does nothing |
 | `SystemRandom.getstate()`, `SystemRandom.setstate(state)` | O(1) | O(1) | Raise `NotImplementedError`: there is no state to save |
+| `copy.copy(source)`, `copy.deepcopy(source)`, `pickle.dumps(source)`, `SystemRandom.__reduce__()`, `SystemRandom.__getstate__()`, `SystemRandom.__setstate__(state)` | O(1) | O(1) | Raise `NotImplementedError` too, so a `SystemRandom` cannot be copied or pickled; create another one instead |
 
 ### Command line
 
@@ -258,6 +263,38 @@ random.setstate(state)  # O(1)
 assert random.random() == x
 ```
 
+### Copying and Pickling
+
+Copying or pickling a `Random` takes its `getstate()` tuple, 625 integers and the `gauss()` spare,
+so the cost does not depend on the seed or on how much has been drawn, and the pickle stays under
+5 KB at the default protocol. The copy starts at the same point and then advances on its own. It is
+rebuilt by calling the class with no arguments and restoring the state, so a subclass whose
+`__init__` requires an argument cannot be rebuilt, and attributes set on the instance are not
+carried over.
+
+```python
+import copy
+import pickle
+import random
+
+rng = random.Random(42)
+rng.gauss(0.0, 1.0)  # leaves a spare in the generator
+
+clone = copy.copy(rng)  # O(1)
+restored = pickle.loads(pickle.dumps(rng))  # O(1)
+
+expected = [rng.gauss(0.0, 1.0), rng.random()]  # the spare, then the next draw
+assert [clone.gauss(0.0, 1.0), clone.random()] == expected
+assert [restored.gauss(0.0, 1.0), restored.random()] == expected
+
+try:
+    copy.copy(random.SystemRandom())
+except NotImplementedError:
+    pass
+else:
+    raise AssertionError('SystemRandom has no state to copy')
+```
+
 ### Independent Streams
 
 Each `Random` instance has its own state, so a seeded instance per thread or per task gives each
@@ -294,6 +331,40 @@ except NotImplementedError:
     pass
 else:
     raise AssertionError('SystemRandom has no state to return')
+```
+
+### Subclassing Random
+
+`choices()` and the distributions draw from `random()`. `randrange()`, `randint()`, `choice()`,
+`sample()` and `shuffle()` draw from `getrandbits()`, unless the nearest class in the MRO to define
+either method defines only `random()`. They then draw floats instead: choosing among 2**53 values or
+more issues a `UserWarning`, and a count too large for a float raises `OverflowError`. The choice is
+made when the subclass is created, so a method assigned to it later does not change it. Override
+both methods to route every draw through the subclass: `getrandbits()` and `randbytes()` still read
+the inherited Twister when only `random()` is overridden, as `choices()` and the distributions do
+when only `getrandbits()` is.
+
+```python
+import random
+
+class Floats(random.Random):  # O(m), once
+    calls = 0
+
+    def random(self):
+        self.calls += 1
+        return super().random()
+
+class Both(Floats):
+    def getrandbits(self, k):
+        return super().getrandbits(k)
+
+floats = Floats(1)
+floats.shuffle(list(range(100)))  # O(n) expected, from random()
+assert floats.calls >= 99
+
+both = Both(1)
+both.shuffle(list(range(100)))  # O(n) expected, from getrandbits()
+assert both.calls == 0
 ```
 
 ## Common Patterns
