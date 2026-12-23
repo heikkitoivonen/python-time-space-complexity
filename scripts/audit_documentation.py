@@ -22,7 +22,12 @@ from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
 from functools import cache
 from pathlib import Path
-from types import ModuleType
+from types import (
+    ClassMethodDescriptorType,
+    MethodDescriptorType,
+    ModuleType,
+    WrapperDescriptorType,
+)
 from typing import Any
 
 BUILTIN_CONSTANTS = {"False", "True", "None", "Ellipsis", "NotImplemented", "__debug__"}
@@ -247,6 +252,7 @@ DUNDER_MODULES = {
     "binhex",
     "bisect",
     "bz2",
+    "cProfile",
     "calendar",
     "cgi",
     "cgitb",
@@ -276,7 +282,10 @@ DUNDER_MODULES = {
     "contextvars",
     "copy",
     "copyreg",
+    "crypt",
     "csv",
+    "ctypes",
+    "ctypes.wintypes",
     "curses",
     "curses.ascii",
     "curses.has_key",
@@ -551,6 +560,28 @@ def field_owner(cls: type, member: str) -> type:
     )
 
 
+def unbound_extension_path(obj: Any, cls: type) -> tuple[str, str] | None:
+    """Name an extension type no module binds by the module and name its C code gives it.
+
+    Only C code makes method and slot descriptors, and an extension type's module and
+    qualified name come from its C definition, so ``_ctypes._CData.__reduce__`` is one
+    name however many ctypes types inherit it. It names one definition as long as no two
+    extension types share it, and only while nothing is bound under it. A Python class
+    gets no such name: two calls to one class factory make distinct classes under one
+    qualified name.
+    """
+    descriptors = (MethodDescriptorType, WrapperDescriptorType, ClassMethodDescriptorType)
+    if not isinstance(obj, descriptors) or obj.__objclass__ is not cls:
+        return None
+    vacant = object()
+    target: Any = sys.modules.get(cls.__module__)
+    for part in cls.__qualname__.split("."):
+        target = inspect.getattr_static(target, part, vacant)
+        if target is vacant:
+            return cls.__module__, cls.__qualname__
+    return None
+
+
 def api_record(name: str, obj: Any, kind: str, owner: type | None = None) -> dict[str, str]:
     """Attach stable identities while keeping unrelated equal-valued attributes distinct."""
     definition = definition_path(obj) if callable(obj) else None
@@ -560,6 +591,8 @@ def api_record(name: str, obj: Any, kind: str, owner: type | None = None) -> dic
         member = name.rsplit(".", 1)[-1]
         defining = field_owner(owner, member)
         owner_path = definition_path(defining)
+        if owner_path is None and defining is not owner:
+            owner_path = unbound_extension_path(obj, defining)
         if owner_path is not None:
             definition = (owner_path[0], f"{owner_path[1]}.{member}")
     canonical = ".".join(part for part in definition if part) if definition else name
@@ -1132,7 +1165,12 @@ def preferred_occurrence(item: dict[str, Any]) -> tuple[bool, bool, int, str]:
 
 
 def occurrence_covered(root: Path, item: dict[str, Any], texts: dict[Path, str]) -> bool:
-    """Accept name evidence at any public alias's documentation location."""
+    """Accept name evidence at any public alias's documentation location.
+
+    A dunder may also be spelled with the class that defines it, ``_CData.__reduce__`` for
+    every ctypes type that inherits it, on the page of the occurrence it covers. A builtin's
+    spelling, ``object.__hash__``, belongs to the builtin's page.
+    """
     module, name = item["module"], item["name"]
     path = documentation_page(root, module, name)
     if not path.is_file():
@@ -1143,8 +1181,17 @@ def occurrence_covered(root: Path, item: dict[str, Any], texts: dict[Path, str])
         name.startswith(qualified + ".") and path.stem == stem
         for qualified, stem in CLASS_PAGES.items()
     )
-    return (name == module and path.stem == module.lower()) or documents_name(
-        texts[path], module, name, dedicated
+    definition = item.get("definition", "")
+    defined = (
+        item.get("dunder")
+        and definition.endswith("." + name.rsplit(".", 1)[-1])
+        and not item.get("canonical", "").startswith("builtins.")
+        and mentions(texts[path], definition)
+    )
+    return (
+        (name == module and path.stem == module.lower())
+        or bool(defined)
+        or documents_name(texts[path], module, name, dedicated)
     )
 
 

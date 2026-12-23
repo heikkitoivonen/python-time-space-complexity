@@ -357,7 +357,12 @@ listed under documented-but-unresolved rather than as misses, and the gate
 stays green over them, so read that list before trusting a pass.
 
 Name a dunder in the row that already prices its operation, or give it a row of
-its own. A dunder that refuses work is often the most useful row about it:
+its own. An inherited dunder may be named under the non-builtin class that
+defines it, when the audit resolves that class: `_SimpleCData.__repr__()` covers
+each simple ctypes type that inherits it. The audit also resolves an extension
+type's C methods while nothing is bound under the type's name, so
+`_CData.__reduce__()` covers each ctypes type that inherits it. A dunder that
+refuses work is often the most useful row about it:
 `reader.dialect.__reduce_ex__(protocol)` raising `TypeError` is what tells a reader the
 dialect cannot be pickled or copied. A dunder added in a later release
 (`DictReader.__class_getitem__`, 3.12) carries the version in its Notes, earns

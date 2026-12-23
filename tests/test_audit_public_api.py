@@ -1299,3 +1299,146 @@ def test_the_bytearray_page_covers_each_dunder_only_through_its_own_mention(dund
     # Another class's dunder does not stand in for it, while a bare one does.
     assert not audit.documents_name(f"`bytes.{dunder}()`", "builtins", name, dedicated=True)
     assert audit.documents_name(f"`{dunder}()`", "builtins", name, dedicated=True)
+
+
+def make_hidden_base() -> type:
+    """A Python class no module binds; each call makes a distinct one, one qualified name."""
+
+    class Hidden:
+        def __iter__(self) -> "Hidden":
+            return self
+
+    return Hidden
+
+
+def test_a_python_base_no_module_binds_keeps_a_name_per_inheriting_class() -> None:
+    class First(make_hidden_base()):
+        pass
+
+    class Second(make_hidden_base()):
+        pass
+
+    first, second = First.__mro__[1], Second.__mro__[1]
+    assert first is not second
+    assert first.__qualname__ == second.__qualname__
+    assert audit.definition_path(first) is None
+    records = [
+        audit.api_record(f"probe.{cls.__name__}.__iter__", vars(base)["__iter__"], "method", cls)
+        for cls, base in ((First, first), (Second, second))
+    ]
+    assert [record["identity"] for record in records] == [
+        "probe.First.__iter__",
+        "probe.Second.__iter__",
+    ]
+
+
+def test_an_extension_method_inherited_from_an_unbound_base_has_one_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import _io
+
+    base = _io._IOBase
+
+    class First(base):
+        pass
+
+    class Second(base):
+        pass
+
+    # No module binds the base once _io's binding is gone, as no module binds _CData.
+    monkeypatch.delattr(_io, "_IOBase")
+    assert audit.definition_path(base) is None
+    for member in ("__iter__", "__enter__"):
+        value = vars(base)[member]
+        records = [
+            audit.api_record(f"probe.{cls.__name__}.{member}", value, "method", cls)
+            for cls in (First, Second)
+        ]
+        assert {record["identity"] for record in records} == {f"_io._IOBase.{member}"}
+        assert {record["definition"] for record in records} == {f"_IOBase.{member}"}
+    # Anything else bound under the name would share it, so the name is not used.
+    for impostor in (type("_IOBase", (), {}), None):
+        monkeypatch.setattr(_io, "_IOBase", impostor, raising=False)
+        records = [
+            audit.api_record(
+                f"probe.{cls.__name__}.__iter__", vars(base)["__iter__"], "method", cls
+            )
+            for cls in (First, Second)
+        ]
+        assert [record["identity"] for record in records] == [
+            "probe.First.__iter__",
+            "probe.Second.__iter__",
+        ]
+
+
+def test_a_dunder_is_covered_by_its_defining_class_on_its_own_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stdlib = tmp_path / "docs" / "stdlib"
+    stdlib.mkdir(parents=True)
+    page = stdlib / "probe.md"
+    page.write_text("`Child.__class_getitem__()`\n")
+    # Another page's mention does not cover it.
+    (stdlib / "other.md").write_text("`IterMixin.__iter__()`\n")
+
+    class Child(IterMixin):
+        def __class_getitem__(cls, item: object) -> type:
+            return cls
+
+        # Bound to definitions under another name, and a builtin's.
+        __len__ = Parent.inherited
+        __hash__ = object.__hash__
+
+    def inspect(name: str) -> tuple[str, dict]:
+        module = ModuleType(name)
+        if name == "probe":
+            vars(module).update(Child=Child)
+        return name, audit.inspect_public_api(module, manifest["apis"])
+
+    monkeypatch.setattr(audit, "inspect_module", inspect)
+    monkeypatch.setattr(audit, "DUNDER_MODULES", {"probe", "other"})
+    manifest = public_manifest({"probe": "module", "other": "module", "probe.Child": "class"})
+
+    def missing() -> set[str]:
+        report = audit.generate_api_report(tmp_path, ["probe", "other"], manifest)
+        return {item["name"] for page in report["pages"] for item in page["missing"]}
+
+    dunders = {"probe.Child.__iter__", "probe.Child.__len__", "probe.Child.__hash__"}
+    assert missing() == dunders
+    page.write_text(
+        "`Child.__class_getitem__()`, `IterMixin.__iter__()`, `Parent.inherited()`, "
+        "`object.__hash__()`\n"
+    )
+    assert missing() == dunders - {"probe.Child.__iter__"}
+    page.write_text(
+        "`Child.__class_getitem__()`, `Child.__iter__()`, `Child.__len__()`, `Child.__hash__()`\n"
+    )
+    assert missing() == set()
+
+
+def test_ctypes_data_dunders_have_one_identity_across_modules() -> None:
+    import ctypes
+    import ctypes.wintypes
+
+    data = ctypes.Structure.__mro__[1]
+    assert data.__qualname__ == "_CData"
+    assert audit.definition_path(data) is None
+    _, root = audit.inspect_module("ctypes")
+    _, wintypes = audit.inspect_module("ctypes.wintypes")
+    assert not root["errors"]
+    assert not wintypes["errors"]
+    identities = {item["name"]: item["identity"] for item in root["items"] + wintypes["items"]}
+    for member in ("__reduce__", "__setstate__", "__hash__", "__ctypes_from_outparam__"):
+        inheriting = set()
+        for name in identities:
+            *path, last = name.split(".")
+            cls: object = ctypes
+            for part in path[1:]:
+                cls = getattr(cls, part, None)
+            if last == member and isinstance(cls, type) and audit.field_owner(cls, member) is data:
+                inheriting.add(name)
+        assert {f"ctypes.Structure.{member}", f"ctypes.Array.{member}"} <= inheriting
+        if sys.version_info >= (3, 14):
+            # The 3.14 inventory is the first to document ctypes.wintypes.
+            assert f"ctypes.wintypes.LPBOOL.{member}" in inheriting
+        assert {identities[name] for name in inheriting} == {f"_ctypes._CData.{member}"}
