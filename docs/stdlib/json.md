@@ -68,6 +68,7 @@ limit has been disabled, an `int` longer than `sys.get_int_max_str_digits()` dig
 |-----------|------|-------|-------|
 | `json.JSONDecodeError(msg, doc, pos)` | O(p + len(msg)) | O(len(msg)) | Counts the newlines before `pos` to fill `lineno` and `colno`, which any parse that raises it pays, and formats `msg` into the message; keeps a reference to `doc`, not a copy. A `ValueError` subclass |
 | `JSONDecodeError.msg`, `JSONDecodeError.doc`, `JSONDecodeError.pos`, `JSONDecodeError.lineno`, `JSONDecodeError.colno` | O(1) | O(1) | Set when the error is built |
+| `JSONDecodeError.__reduce__()` | O(1) | O(1) | Returns `(type(error), (msg, doc, pos))`, the error's own objects. Pickling then writes the whole document, O(n + len(msg)); unpickling reads it back and calls the constructor, which counts the newlines again. `copy.copy()` calls the constructor too, O(p + len(msg)), and shares `doc`. Other attributes, `__notes__` included, are not carried |
 
 ### Command Line
 
