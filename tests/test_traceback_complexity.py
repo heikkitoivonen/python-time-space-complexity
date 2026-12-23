@@ -41,6 +41,27 @@ Measurement scope:
   200,000-line source file peaks more than 20x apart, and from a warm cache
   under 2x apart.
 * `capture_locals=True` calls `repr()` once per local and stores the result.
+* A counting `linecache.getline` shows that iterating a deferred frame,
+  indexing its first field and comparing it with a tuple read the source line
+  once, and that `len()`, `repr()`, `.filename` and comparing two frames read
+  none. Frames differing only in columns, end line or source line are equal;
+  those differing in file, line number, function or locals are not. Comparing
+  two frames with 10 and 1,000 captured locals makes 10 and 1,000 string
+  comparisons.
+* Two `TracebackException` objects of a two-link chain with 10 and 300 frames
+  per traceback make 20 and 600 frame comparisons when equal, and no more than
+  one traceback's when the outer message differs; a difference in the third
+  frame ends it after three. Message, type, notes, cause
+  and group members are each changed alone. A chain twice as long as the
+  recursion limit raises `RecursionError`.
+* `str()` of a `TracebackException` leaves a counting `__str__` at the one
+  call construction made, and from 3.12 includes the suggestion.
+* An extracted frame, a `StackSummary`, a stack frame and a
+  `TracebackException` round-trip through `pickle` before 3.13.3 and raise
+  `TypeError` from it, as does one whose only frames are its cause's; a
+  frameless one and a summary rebuilt from tuples pickle on every version.
+  `copy.copy()` and `copy.deepcopy()` of all four compare equal, and a
+  shallow copy shares its frames, stack and chain.
 * Frames that run after 10 and after 20,000 generated statements:
   `extract_tb()` of a raise there costs more than 50x as much for the long
   one, and `extract_stack(limit=1)` from a generator suspended there more
@@ -105,18 +126,28 @@ Not settled here:
   as unresolved: they are attributes of traceback objects, which exist only
   once something has raised. The row covers them; `tb_next`, `tb_frame` and
   `tb_lineno` are read above, `tb_lasti` is not.
+* `StackSummary` defines no dunder methods of its own; those inherited from
+  `list` are asserted to be the list's own objects and are priced on its page.
+* The bounds of copying and pickling follow from the objects each one visits
+  and are not measured. The `repr()` lengths of captured locals are not varied,
+  in comparing or in pickling. A deferred frame whose recorded range spans
+  several lines is not exercised. Pickling at protocols 0 and 1, which `__slots__`
+  rules out for a `FrameSummary`, and pickling an exception whose class cannot
+  be imported by name, are not covered by the page.
 * `print_last()` printing a real last exception depends on the interpreter
   recording an unhandled one; it is asserted with the attribute set by hand.
 """
 
 from __future__ import annotations
 
+import copy
 import gc
 import importlib
 import importlib.machinery
 import io
 import linecache
 import pathlib
+import pickle
 import re
 import subprocess
 import sys
@@ -136,7 +167,10 @@ import pytest
 TracebackException: Any = traceback.TracebackException
 
 PAGE = pathlib.Path(__file__).parent.parent / "docs" / "stdlib" / "traceback.md"
-EXPECTED_BLOCKS = 9
+EXPECTED_BLOCKS = 10
+
+# From 3.13.3 a frame extracted from a traceback or a stack holds its code object.
+EXTRACTED_FRAMES_PICKLE = sys.version_info < (3, 13, 3)
 
 # Blocks that need a newer interpreter than the oldest supported one, keyed by
 # a line only they contain.
@@ -217,6 +251,19 @@ class CountingFrames:
         pair = next(self._pairs)
         self.taken += 1
         return pair
+
+
+@pytest.fixture
+def getline_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, int]]:
+    calls: list[tuple[str, int]] = []
+    original = linecache.getline
+
+    def counting(filename: str, lineno: int, module_globals: Any = None) -> str:
+        calls.append((filename, lineno))
+        return original(filename, lineno, module_globals)
+
+    monkeypatch.setattr(linecache, "getline", counting)
+    return calls
 
 
 class TestExtractingIsLinearInFrames:
@@ -567,18 +614,6 @@ class TestStackSummary:
     """`StackSummary` and `FrameSummary`: deferred and cached source lines,
     `repr()` of captured locals, and recursion collapsed in the output."""
 
-    @pytest.fixture
-    def getline_calls(self, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, int]]:
-        calls: list[tuple[str, int]] = []
-        original = linecache.getline
-
-        def counting(filename: str, lineno: int, module_globals: Any = None) -> str:
-            calls.append((filename, lineno))
-            return original(filename, lineno, module_globals)
-
-        monkeypatch.setattr(linecache, "getline", counting)
-        return calls
-
     def test_lookup_lines_false_defers_reads(self, getline_calls: list[tuple[str, int]]) -> None:
         error = deep_error(3)
 
@@ -697,6 +732,216 @@ class TestStackSummary:
             assert from_stack.end_lineno is None
 
 
+class TestStackSummaryIsAList:
+    """`len(summary)`, `summary[i]` and iterating are the list's own, and a
+    slice, a `copy()` and a concatenation are plain lists; `copy.copy()`
+    keeps the type."""
+
+    def test_its_container_dunders_are_inherited_from_list(self) -> None:
+        assert issubclass(traceback.StackSummary, list)
+        for name in ("__len__", "__getitem__", "__iter__", "__eq__", "__contains__", "__add__"):
+            assert getattr(traceback.StackSummary, name) is getattr(list, name), name
+
+    def test_slices_copies_and_sums_are_plain_lists(self) -> None:
+        summary = traceback.extract_tb(deep_error(5).__traceback__)
+
+        for result in (summary[1:3], summary.copy(), summary + summary):
+            assert type(result) is list
+            assert not hasattr(result, "format")
+
+        rebuilt = traceback.StackSummary.from_list(summary[1:3])
+        assert rebuilt[0] is summary[1]
+        assert rebuilt.format() == summary.format()[1:3]
+
+    def test_copy_copy_is_a_stack_summary_of_the_same_frames(self) -> None:
+        summary = traceback.extract_tb(deep_error(5).__traceback__)
+
+        copied = copy.copy(summary)
+
+        assert type(copied) is traceback.StackSummary
+        assert copied is not summary
+        assert all(a is b for a, b in zip(copied, summary, strict=True))
+
+
+class TestFrameSummaryActsAsAFourTuple:
+    """`iter(frame)`, `frame[i]`, `len(frame)`, `frame == other`,
+    `repr(frame)`: which of them read a deferred source line, and what
+    equality leaves out."""
+
+    @staticmethod
+    def deferred() -> traceback.FrameSummary:
+        error = deep_error(3)
+        return traceback.StackSummary.extract(
+            traceback.walk_tb(error.__traceback__), lookup_lines=False
+        )[-1]
+
+    def test_it_unpacks_indexes_and_has_length_four(self) -> None:
+        frame: Any = traceback.FrameSummary("a.py", 7, "f", line="  x = 1  ")
+        expected = ("a.py", 7, "f", "x = 1")
+
+        assert tuple(frame) == expected
+        assert tuple(frame[i] for i in range(4)) == expected
+        assert frame[-1] == "x = 1" and frame[1:3] == (7, "f")
+        assert len(frame) == 4
+        with pytest.raises(IndexError):
+            frame[4]
+        assert repr(frame) == "<FrameSummary file a.py, line 7 in f>"
+
+    @pytest.mark.parametrize(
+        "operation",
+        [
+            iter,
+            lambda frame: frame[0],
+            lambda frame: frame == ("a.py", 1, "f", "x"),
+        ],
+        ids=["iter", "getitem", "eq-tuple"],
+    )
+    def test_these_read_a_deferred_line_once(
+        self, getline_calls: list[tuple[str, int]], operation: Callable[[Any], Any]
+    ) -> None:
+        frame = self.deferred()
+        assert getline_calls == []
+
+        operation(frame)
+        assert getline_calls == [(frame.filename, frame.lineno)]
+
+        operation(frame)
+        assert len(getline_calls) == 1
+
+    def test_these_leave_a_deferred_line_alone(self, getline_calls: list[tuple[str, int]]) -> None:
+        frame, same = self.deferred(), self.deferred()
+
+        assert len(frame) == 4
+        assert "recurse" in repr(frame)
+        assert frame.filename == __file__
+        assert frame == same
+        assert getline_calls == []
+
+    def test_equality_ignores_the_columns_and_the_source_line(self) -> None:
+        def make(**changes: Any) -> Any:
+            fields: dict[str, Any] = {"filename": "a.py", "lineno": 7, "name": "f", "line": "x"}
+            fields |= {"locals": {"n": 1}, "colno": 1, "end_colno": 2, "end_lineno": 7}
+            return traceback.FrameSummary(**(fields | changes))
+
+        frame = make()
+
+        assert frame == make(colno=5, end_colno=9, end_lineno=8, line="other")
+        for different in ({"filename": "b.py"}, {"lineno": 8}, {"name": "g"}, {"locals": {"n": 2}}):
+            assert frame != make(**different), different
+
+    def test_equality_with_a_tuple_compares_the_four_values(self) -> None:
+        frame: Any = traceback.FrameSummary("a.py", 7, "f", line="x", locals={"n": "1"})
+
+        assert frame == ("a.py", 7, "f", "x")
+        assert ("a.py", 7, "f", "x") == frame
+        assert frame != ("a.py", 7, "f", "y")
+        assert frame != ["a.py", 7, "f", "x"]
+
+    def test_it_is_not_hashable_but_its_tuple_is(self) -> None:
+        frame = traceback.FrameSummary("a.py", 7, "f", line="x")
+
+        with pytest.raises(TypeError, match="unhashable"):
+            hash(frame)
+        assert len({tuple(frame), ("a.py", 7, "f", "x")}) == 1
+
+    def test_comparing_captured_locals_visits_each_one(self) -> None:
+        compared: list[int] = []
+
+        class CountingStr(str):
+            __slots__ = ()
+            __hash__ = str.__hash__
+
+            def __eq__(self, other: object) -> bool:
+                compared.append(1)
+                return str.__eq__(self, other)
+
+        class Local:
+            def __repr__(self) -> str:
+                return CountingStr("<local>")
+
+        def frame(count: int) -> traceback.FrameSummary:
+            captured: Any = {f"name{i}": Local() for i in range(count)}
+            return traceback.FrameSummary("a.py", 7, "f", line="x", locals=captured)
+
+        for count in (10, 1_000):
+            compared.clear()
+            assert frame(count) == frame(count)
+            assert len(compared) == count
+
+
+class TestPicklingAndCopying:
+    """`pickle.dumps()` of a frame, a summary and a `TracebackException`:
+    refused from 3.13.3 for extracted frames, and never for frames made from
+    tuples."""
+
+    @staticmethod
+    def extracted() -> list[Any]:
+        error = TestFormatting.chain_of_three()
+        summary = traceback.extract_tb(error.__traceback__)
+        return [
+            summary[-1],
+            summary,
+            traceback.extract_stack()[-1],
+            traceback.TracebackException.from_exception(error),
+        ]
+
+    def test_extracted_frames_pickle_only_before_3_13_3(self) -> None:
+        for record in self.extracted():
+            if EXTRACTED_FRAMES_PICKLE:
+                restored = pickle.loads(pickle.dumps(record))
+                assert type(restored) is type(record)
+                assert restored == record
+            else:
+                with pytest.raises(TypeError, match="cannot pickle code objects"):
+                    pickle.dumps(record)
+
+    def test_one_frame_in_a_cause_is_enough_to_refuse(self) -> None:
+        error = ValueError("outer")
+        assert error.__traceback__ is None
+        frameless = traceback.TracebackException.from_exception(error)
+        assert pickle.loads(pickle.dumps(frameless)) == frameless
+
+        error.__cause__ = deep_error(3)
+        with_cause = traceback.TracebackException.from_exception(error, limit=1)
+        assert len(with_cause.stack) == 0
+        assert with_cause.__cause__ is not None and len(with_cause.__cause__.stack) == 1
+        if EXTRACTED_FRAMES_PICKLE:
+            assert pickle.loads(pickle.dumps(with_cause)) == with_cause
+        else:
+            with pytest.raises(TypeError, match="cannot pickle code objects"):
+                pickle.dumps(with_cause)
+
+    def test_a_summary_rebuilt_from_tuples_pickles(self) -> None:
+        error = deep_error(5)
+        summary = TracebackException.from_exception(error, capture_locals=True).stack
+        assert summary[-1].locals and summary[-1].colno is not None
+        assert summary[-1].end_colno is not None
+
+        rebuilt = traceback.StackSummary.from_list(map(tuple, summary))  # type: ignore[arg-type]
+        restored = pickle.loads(pickle.dumps(rebuilt))
+
+        assert type(restored) is traceback.StackSummary
+        assert [tuple(frame) for frame in restored] == [tuple(frame) for frame in summary]
+        for frame in (*rebuilt, *restored):
+            assert frame.colno is None and frame.end_colno is None and frame.locals is None
+
+    def test_every_record_can_be_copied(self) -> None:
+        for record in self.extracted():
+            for duplicate in (copy.copy, copy.deepcopy):
+                copied = duplicate(record)
+                assert copied is not record
+                assert type(copied) is type(record)
+                assert copied == record
+
+    def test_a_copied_traceback_exception_shares_what_it_holds(self) -> None:
+        record = self.extracted()[-1]
+
+        copied = copy.copy(record)
+
+        assert copied.stack is record.stack
+        assert copied.__context__ is record.__context__ is not None
+
+
 class TestSourceFiles:
     """`linecache` reads a whole file the first time a line from it is
     needed, O(s), and serves later lookups from its cache."""
@@ -813,6 +1058,116 @@ class TestTracebackException:
 
         assert summary.__notes__ == ["while loading"]
         assert "".join(summary.format()).endswith("ValueError: bottom\nwhile loading\n")
+
+    def test_str_is_the_message_stored_at_construction(self) -> None:
+        calls: list[int] = []
+
+        class Counted(Exception):
+            def __str__(self) -> str:
+                calls.append(1)
+                return f"call {len(calls)}"
+
+        summary = TracebackException.from_exception(raised(lambda: self._raise(Counted())))
+        assert len(calls) == 1
+
+        assert str(summary) == "call 1"
+        assert str(summary) is str(summary)
+        assert len(calls) == 1
+
+    @staticmethod
+    def _raise(error: BaseException) -> None:
+        raise error
+
+    def test_str_includes_the_suggestion_from_3_12(self) -> None:
+        error = raised(lambda: types.SimpleNamespace(timeout=5).timeuot)
+
+        text = str(TracebackException.from_exception(error))
+
+        assert text.startswith(str(error))
+        assert ("Did you mean" in text) is (sys.version_info >= (3, 12))
+        assert "Did you mean" not in str(error)
+
+    def test_the_same_failure_twice_is_equal(self) -> None:
+        first, repeat = (TracebackException.from_exception(deep_error(5)) for _ in range(2))
+        elsewhere = TracebackException.from_exception(deep_error(6))
+
+        assert first == repeat
+        assert first != elsewhere
+        assert first != "ValueError: bottom"
+        with pytest.raises(TypeError, match="unhashable"):
+            hash(first)
+
+    def test_equality_compares_message_type_notes_chain_and_members(self) -> None:
+        def build(
+            error: BaseException, note: str = "", cause: BaseException | None = None
+        ) -> traceback.TracebackException:
+            if note:
+                error.add_note(note)
+            error.__cause__ = cause
+            return traceback.TracebackException.from_exception(error)
+
+        def group(member: Exception) -> ExceptionGroup[Exception]:
+            return ExceptionGroup("batch", [member])
+
+        plain = build(ValueError("a"))
+        assert plain == build(ValueError("a"))
+        assert plain != build(ValueError("b"))
+        assert plain != build(TypeError("a"))
+        assert plain != build(ValueError("a"), note="while loading")
+        assert plain != build(ValueError("a"), cause=KeyError("k"))
+        caused = build(ValueError("a"), cause=KeyError("k"))
+        assert caused == build(ValueError("a"), cause=KeyError("k"))
+        assert caused != build(ValueError("a"), cause=KeyError("other"))
+        assert build(group(ValueError("a"))) == build(group(ValueError("a")))
+        assert build(group(ValueError("a"))) != build(group(ValueError("b")))
+
+    def test_equality_compares_every_frame_and_stops_at_a_difference(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        compared: list[int] = []
+        original = traceback.FrameSummary.__eq__
+
+        def counting(self: Any, other: object) -> bool:
+            compared.append(1)
+            return original(self, other)
+
+        def build(frames: int, message: str = "outer") -> Any:
+            error = deep_error(frames)
+            error.args = (message,)
+            error.__cause__ = deep_error(frames)
+            return TracebackException.from_exception(error)
+
+        monkeypatch.setattr(traceback.FrameSummary, "__eq__", counting)
+        for frames in (10, 300):
+            compared.clear()
+            assert build(frames) == build(frames)
+            assert len(compared) == 2 * frames, "both tracebacks in the chain, once each"
+
+            compared.clear()
+            assert build(frames) != build(frames, message="other")
+            assert len(compared) <= frames, "a different message ends it before the cause"
+
+            compared.clear()
+            different = build(frames)
+            different.stack[2].name = "elsewhere"
+            assert build(frames) != different
+            assert len(compared) == 3, "the third frame differs"
+
+    def test_comparing_a_very_long_chain_raises_recursion_error(self) -> None:
+        def chain(links: int) -> Any:
+            error: BaseException | None = None
+            for index in range(links):
+                outer = ValueError(index)
+                outer.__cause__ = error
+                error = outer
+            return TracebackException.from_exception(error)
+
+        links = 2 * sys.getrecursionlimit()
+
+        assert chain(20) == chain(20)
+        first, second = chain(links), chain(links)
+        with pytest.raises(RecursionError):
+            _ = first == second
 
     def test_format_chain_false_is_this_exception_alone(self) -> None:
         summary = traceback.TracebackException.from_exception(TestFormatting.chain_of_three())

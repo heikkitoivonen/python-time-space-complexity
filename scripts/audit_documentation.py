@@ -520,6 +520,8 @@ DUNDER_MODULES = {
     "token",
     "tokenize",
     "tomllib",
+    "trace",
+    "traceback",
     "builtins",
 }
 # A class's own row prices its construction, and __annotate__ is annotation metadata.
