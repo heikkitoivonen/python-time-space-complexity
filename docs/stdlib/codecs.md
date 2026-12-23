@@ -12,8 +12,8 @@ an incremental or stream call, `t` the undecoded tail an incremental decoder kee
 `read()`, `r` the registered search functions, `m` the entries in a mapping or table, and `f` the
 length of the slice an encoding or decoding error covers (`exc.end - exc.start`). Linear bounds on
 encoding and decoding, whole or incremental, are for the standard text codecs other than
-`punycode`, which is priced in its own section. Encoding names are short, so normalizing one is
-priced at O(1). A search function or error
+`punycode`, and other than `utf-7` decoded in pieces; each is priced in its own section. Encoding
+names are short, so normalizing or formatting one is priced at O(1). A search function or error
 handler you supply adds its own cost to every call that reaches it.
 
 ## Complexity Reference
@@ -43,6 +43,8 @@ handler you supply adds its own cost to every call that reaches it.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `codecs.CodecInfo(encode, decode, streamreader=None, streamwriter=None, incrementalencoder=None, incrementaldecoder=None, name=None)` | O(1) | O(1) | What a search function returns; unpacks as the 4-tuple `(encode, decode, streamreader, streamwriter)` |
+| `repr(info)`, `CodecInfo.__repr__()` | O(1) | O(1) | The class, the codec name and the object's address |
+| `copy.copy(info)`, `CodecInfo.__getnewargs__()` | O(1) | O(1) | Python 3.13+; returns the four tuple fields, so `copy.copy()` rebuilds a `CodecInfo` with the same attributes. Before 3.13 `copy.copy()` raises `TypeError`, and so does unpickling at protocol 2 or higher |
 | `CodecInfo.name`, `CodecInfo.encode`, `CodecInfo.decode`, `CodecInfo.incrementalencoder`, `CodecInfo.incrementaldecoder`, `CodecInfo.streamreader`, `CodecInfo.streamwriter` | O(1) | O(1) | Attribute reads |
 
 ### Codec
@@ -83,6 +85,9 @@ handler you supply adds its own cost to every call that reaches it.
 | `StreamWriter.write(object)` | O(n) | O(n) | Encodes the whole argument, then makes one `stream.write()` |
 | `StreamWriter.writelines(list)` | O(n) | O(n) | n = total characters; joins the list into one string first |
 | `StreamWriter.reset()`, `StreamWriter.seek(offset, whence=0)` | O(1) | O(1) | |
+| `stream_writer.close()`, `stream_writer.tell()`, `StreamWriter.__getattr__(name)` | O(1) | O(1) | A name the writer lacks is read from the wrapped stream; a method reached this way costs what the stream's does |
+| `with stream_writer:`, `StreamWriter.__enter__()`, `StreamWriter.__exit__(type, value, tb)` | O(1) | O(1) | Returns the writer itself; leaving the block closes the wrapped stream, at the cost of its `close()` |
+| `pickle.dumps(stream_writer)`, `StreamWriter.__reduce_ex__(protocol)` | O(1) | O(1) | Raises `TypeError` at every protocol, so `copy.copy()` fails too |
 
 ### StreamReader
 
@@ -90,10 +95,14 @@ handler you supply adds its own cost to every call that reaches it.
 |-----------|------|-------|-------|
 | `codecs.StreamReader(stream, errors='strict')` | O(1) | O(1) | Reads nothing |
 | `StreamReader.read(size=-1, chars=-1, firstline=False)` | O(n + b) | O(n + b) | n = bytes taken from the stream. It takes `size` bytes at a time until it holds `chars` characters (`size` characters when `chars` is omitted), or all the rest when `size` is omitted - even if `chars` is small. O(n²) when `chars` is many times `size`, since each step re-copies the characters gathered so far, and O(n²) for UTF-7, as for its incremental decoder |
-| `StreamReader.readline(size=None, keepends=True)` | O(L·(L + b)) | O(L + b) | Every refill re-splits the line read so far and copies what is still buffered; `io.TextIOWrapper.readline()` is O(L) |
-| Iterating a `StreamReader` | O(L·(L + b)) per line | O(L + b) | One `readline()` per line |
+| `StreamReader.readline(size=None, keepends=True)` | O(L·(L + b)) | O(L + b) | Every refill re-splits the line read so far and copies what is still buffered; `io.TextIOWrapper.readline()` is O(L). For UTF-7 a refill reads to the end of the current non-ASCII run, so even a short line can cost O(n²) time and O(n) space, as for `read()` |
+| `iter(stream_reader)`, `StreamReader.__iter__()` | O(1) | O(1) | Returns the reader itself and reads nothing |
+| `next(stream_reader)`, `StreamReader.__next__()`, iterating a `StreamReader` | O(L·(L + b)) per line | O(L + b) | One `readline()` per line; `StopIteration` once it returns `''` |
 | `StreamReader.readlines(sizehint=None, keepends=True)` | O(n) | O(n) | Reads the whole stream; `sizehint` is ignored |
 | `StreamReader.reset()`, `StreamReader.seek(offset, whence=0)` | O(1) | O(1) | Drop the buffered bytes and characters |
+| `stream_reader.close()`, `stream_reader.tell()`, `StreamReader.__getattr__(name)` | O(1) | O(1) | As for `StreamWriter`; `tell()` is the wrapped stream's position, which counts bytes the reader has taken but not yet returned |
+| `with stream_reader:`, `StreamReader.__enter__()`, `StreamReader.__exit__(type, value, tb)` | O(1) | O(1) | As for `StreamWriter`: closes the wrapped stream |
+| `pickle.dumps(stream_reader)`, `StreamReader.__reduce_ex__(protocol)` | O(1) | O(1) | Raises `TypeError`, as for `StreamWriter` |
 
 ### StreamReaderWriter
 
@@ -103,9 +112,14 @@ handler you supply adds its own cost to every call that reaches it.
 | `codecs.StreamReaderWriter(stream, Reader, Writer, errors='strict')` | O(1) | O(1) | Builds one reader and one writer over the stream |
 | `StreamReaderWriter.read(size=-1)`, `StreamReaderWriter.readlines(sizehint=None)` | O(n) | O(n) | Forwarded to the `StreamReader` |
 | `StreamReaderWriter.readline(size=None)` | O(L·(L + b)) | O(L + b) | Forwarded to the `StreamReader` |
+| `iter(reader_writer)`, `StreamReaderWriter.__iter__()` | O(1) | O(1) | Returns the object itself and reads nothing |
+| `next(reader_writer)`, `StreamReaderWriter.__next__()`, iterating a `StreamReaderWriter` | O(L·(L + b)) per line | O(L + b) | `next()` on the `StreamReader`: one `readline()` per line |
 | `StreamReaderWriter.write(data)`, `StreamReaderWriter.writelines(list)` | O(n) | O(n) | Forwarded to the `StreamWriter` |
 | `StreamReaderWriter.reset()`, `StreamReaderWriter.seek(offset, whence=0)` | O(1) | O(1) | |
 | `StreamReaderWriter.encoding` | O(1) | O(1) | The name `codecs.open()` was given |
+| `reader_writer.close()`, `reader_writer.tell()`, `StreamReaderWriter.__getattr__(name)` | O(1) | O(1) | As for `StreamWriter`: read from the wrapped stream |
+| `with reader_writer:`, `StreamReaderWriter.__enter__()`, `StreamReaderWriter.__exit__(type, value, tb)` | O(1) | O(1) | As for `StreamWriter`: closes the wrapped stream, the file `codecs.open()` opened |
+| `pickle.dumps(reader_writer)`, `StreamReaderWriter.__reduce_ex__(protocol)` | O(1) | O(1) | Raises `TypeError`, as for `StreamWriter` |
 
 ### StreamRecoder
 
@@ -115,9 +129,14 @@ handler you supply adds its own cost to every call that reaches it.
 | `codecs.StreamRecoder(stream, encode, decode, Reader, Writer, errors='strict')` | O(1) | O(1) | |
 | `StreamRecoder.read(size=-1)`, `StreamRecoder.readlines(sizehint=None)` | O(n) | O(n) | Decodes with the file encoding, then encodes with the data encoding |
 | `StreamRecoder.readline(size=None)` | O(L·(L + b)) | O(L + b) | The reader's `readline()`, then one encode |
+| `iter(recoder)`, `StreamRecoder.__iter__()` | O(1) | O(1) | Returns the recoder itself and reads nothing |
+| `next(recoder)`, `StreamRecoder.__next__()`, iterating a `StreamRecoder` | O(L·(L + b)) per line | O(L + b) | `next()` on the reader, then one encode |
 | `StreamRecoder.write(data)`, `StreamRecoder.writelines(list)` | O(n) | O(n) | Decodes with the data encoding, then encodes with the file encoding |
 | `StreamRecoder.reset()`, `StreamRecoder.seek(offset, whence=0)` | O(1) | O(1) | |
 | `StreamRecoder.data_encoding`, `StreamRecoder.file_encoding` | O(1) | O(1) | The names `EncodedFile()` was given |
+| `recoder.close()`, `recoder.tell()`, `StreamRecoder.__getattr__(name)` | O(1) | O(1) | As for `StreamWriter`: read from the wrapped stream |
+| `with recoder:`, `StreamRecoder.__enter__()`, `StreamRecoder.__exit__(type, value, tb)` | O(1) | O(1) | As for `StreamWriter`: closes the wrapped stream |
+| `pickle.dumps(recoder)`, `StreamRecoder.__reduce_ex__(protocol)` | O(1) | O(1) | Raises `TypeError`, as for `StreamWriter` |
 
 ### Error handlers
 
@@ -351,6 +370,32 @@ writer = codecs.getwriter('utf-16-le')(raw)  # O(1)
 writer.write('hé')  # O(n)
 writer.writelines(['a', 'b'])  # O(n) - joined into 'ab' first
 assert raw.getvalue() == 'héab'.encode('utf-16-le')
+```
+
+### Delegation, Closing and Pickling
+
+A stream wrapper reads any attribute it lacks from the stream it wraps, so `tell()` reports the
+wrapped stream's position, including bytes the reader has taken but not yet returned. Leaving a
+`with` block closes the wrapped stream, even one you opened yourself. Instances of the stream
+classes cannot be pickled, or copied with `copy.copy()`.
+
+```python
+import codecs
+import copy
+import io
+
+raw = io.BytesIO(b'abcdef')
+with codecs.getreader('utf-8')(raw) as reader:  # O(1)
+    assert iter(reader) is reader  # O(1) - reads nothing
+    assert reader.read(chars=1) == 'a'
+    assert reader.tell() == 6  # O(1): the wrapped stream's position
+    try:
+        copy.copy(reader)
+    except TypeError as error:
+        assert "can't serialize" in str(error)
+    else:
+        raise AssertionError('a StreamReader was copied')
+assert raw.closed  # leaving the block closed the stream
 ```
 
 ### codecs.open and EncodedFile
