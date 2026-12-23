@@ -475,6 +475,7 @@ DUNDER_MODULES = {
     "sched",
     "secrets",
     "select",
+    "selectors",
     "shlex",
     "shutil",
     "signal",
