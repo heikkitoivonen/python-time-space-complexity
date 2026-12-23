@@ -442,6 +442,8 @@ DUNDER_MODULES = {
     "pickletools",
     "pipes",
     "platform",
+    "plistlib",
+    "poplib",
     "posix",
     "posixpath",
     "builtins",
