@@ -62,7 +62,7 @@ a signal arrives or the timeout expires. A handler's own cost is not included in
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `signal.Signals`, `signal.Handlers`, `signal.Sigmasks` | O(1) | O(1) | `IntEnum` classes for signal numbers, `SIG_DFL`/`SIG_IGN`, and the `pthread_sigmask()` operations (Unix) |
+| `signal.Signals`, `signal.Handlers`, `signal.Sigmasks` | O(1) | O(1) | `IntEnum` classes for signal numbers, `SIG_DFL`/`SIG_IGN`, and the `pthread_sigmask()` operations (Unix). Members compare, hash and format as their numbers, so `str(signal.SIGINT)` is `'2'` where `signal.SIGINT.name` is `'SIGINT'`. [The `enum` page](enum.md) prices their `repr()`, copying, pickling and other dunder methods |
 | `signal.SIG_DFL`, `signal.SIG_IGN` | O(1) | O(1) | The default action, and ignoring the signal; Python starts with `SIGPIPE` ignored |
 | `signal.SIGINT`, `signal.SIGTERM`, `signal.SIGALRM`, `signal.SIGUSR1`, other `SIG*` names | O(1) | O(1) | `Signals` members; the set depends on the platform, and `SIGBREAK` is Windows-only |
 | `signal.CTRL_C_EVENT`, `signal.CTRL_BREAK_EVENT` | O(1) | O(1) | Windows; for `os.kill()` to a console process group |
