@@ -22,7 +22,8 @@ prefix and moves the payload into a new part; ``_add_multipart`` calls the
 ``make_*`` method when the content type differs, builds a part and
 ``attach``es it. ``Generator._write`` renders each part into a fresh buffer
 and copies it into the level above, and ``_handle_multipart`` buffers each
-subpart once more, so a part's text passes through about 2d + 1 buffers;
+subpart once more, so a part's text passes through about 2e + 1 buffers, e being
+the multiparts enclosing it;
 ``Message.walk`` is ``yield from subpart.walk()`` per subpart, one generator
 frame per level; ``_handle_multipart`` generates a
 boundary with ``_make_boundary(alltext)`` and stores it with
@@ -34,35 +35,50 @@ limit, ``lines[-1] += tstr`` per token; ``Header.encode`` feeds a
 word, so one unbounded line costs the square of its words; ``decode_header``
 concatenates consecutive same-charset words with ``bytes +=``.
 ``HeaderRegistry.__getitem__`` builds a class with ``type()`` per lookup.
+``Message.__contains__`` compares lower-cased names one at a time from 3.12
+and against a list of all of them on 3.11. ``BaseHeader.__reduce__`` returns
+the header's text and its ``__dict__``, token tree included.
+``_PolicyBase`` supplies the policies' ``__add__``, a ``clone()`` with the
+right operand's ``__dict__``, their ``__repr__`` over their own ``__dict__``,
+and a ``__setattr__`` that always raises.
 ``utils.make_msgid`` calls ``socket.getfqdn()`` when ``domain`` is None.
 
-Observation settles most rows: header fetch and store counts through a
-counting ``header_factory``; the identity of fetched strings, payloads,
-attached and moved parts and content messages; the chunk sizes ``parse()``
-requests; what ``HeaderParser`` leaves in the payload; the transfer encoding
-``set_content()`` picks per input; the boundary ``flatten()`` stores; the
-characters written through the generator's buffers at nesting depth 0 and
-4 for one 100,000-character body (1.0 and 9.0 times the output); the
-``set_param()`` calls ``set_type()`` makes; the exceptions each policy
-raises; the defect lists; the ``getfqdn`` call count.
+Observation settles most rows: header fetch and store counts through a counting
+``header_factory``; the identity of fetched strings, payloads, attached and
+moved parts and content messages; the chunk sizes ``parse()`` requests; what
+``HeaderParser`` leaves in the payload; the transfer encoding ``set_content()``
+picks per input; the boundary ``flatten()`` stores; the characters written
+through the generator's buffers inside 0 and 4 multiparts for one
+100,000-character body (1.0 and 9.0 times the output); the ``set_param()``
+calls ``set_type()`` makes; the stored names a membership test or a store
+lower-cases, through a counting ``str`` subclass; the size of a pickled header
+of 500, 2,000 and 8,000 words, that loading one calls no parser, and that
+address, date, content-type and MIME-version headers survive the round trip;
+the per-address calls of ``Group``'s equality and text; the characters
+``str()`` and ``bytes()`` encode for one RFC 2047 encoded word of 200, 800 and
+3,200 characters; the refusal to hash an ``Address``, ``Group``, ``Header`` or
+``Charset``; the exceptions each policy raises; the defect lists; the
+``getfqdn`` call count.
 
-The stopwatch tests, on one interpreter each, best of five: parsing 50k and
-200k body lines, near 4 for the linear row; the same 100k-line leaf at
-nesting depth 0 and 16, 5.2 where a bound without the L·d term predicts 1;
+The stopwatch tests, on one interpreter each, best of five or more: parsing 50k
+and 200k body lines, near 4 for the linear row; the same 100k-line leaf inside
+0 and 16 multiparts, 5.2 where a bound without the L·d term predicts 1;
 fetching a 32,000-character Subject of 100 and 6,400 words under
 ``policy.default``, 18 where O(v) predicts 1; folding a parsed 2,000- and
-8,000-word Subject (10.7);
-``decode_header`` on 1,000 and 4,000 encoded words (12);
-``Header.encode`` on 4,000 and 16,000 characters and ``as_bytes()`` on 1 MiB
-and 4 MiB bodies, both near 4; ``get_payload()`` on 2 MiB and 16 MiB
-(12.6, the surrogate scan); a 4,000- and 16,000-header lookup (near 4);
-``walk()`` over a chain of 80 and 320 parts (11) against a flat multipart
-of 80 and 320 parts (4.2); ``Message.as_string()`` on a 400- and 1,600-word
-ASCII Subject, written unfolded (16), against ``as_bytes()``, folded (3.9);
-under ``policy.HTTP`` a non-ASCII Subject stored parsed (18) against an
-ASCII one read from source (3.5). ``Address(addr_spec=)`` shares the header parser's
-slicing and is not timed on its own. None of them vary the token length, the
-charset, the line length or the parameter length.
+8,000-word Subject (10.7); ``decode_header`` on 1,000 and 4,000 encoded words
+(12); ``Header.encode`` on 4,000 and 16,000 characters and ``as_bytes()`` on 1
+MiB and 4 MiB bodies, both near 4; ``get_payload()`` on 2 MiB and 16 MiB (12.6,
+the surrogate scan); a 4,000- and 16,000-header lookup (near 4); ``walk()``
+over a chain of 80 and 320 parts (11) against a flat multipart of 80 and 320
+parts (4.2); ``str(Message)`` on a 400- and 1,600-word ASCII Subject, written
+unfolded (16), against ``bytes()``, folded (3.9); under ``policy.HTTP`` a
+non-ASCII Subject stored parsed (18) against an ASCII one read from source
+(3.5). ``Address(addr_spec=)`` shares the header parser's slicing and is not
+timed on its own. Word length varies only in the fixed-length Subject; none of
+them vary the charset, the line length or the parameter length.
+
+The count of encoded characters uses one charset per header; a header mixing
+runs of several charsets is not measured.
 
 Address-list parsing is checked by counting characters in the suffix slices
 between addresses. Fixed-width addresses make their total quadratic in the
@@ -71,6 +87,11 @@ address count; this observes one source of copying, not all parser work.
 
 Not settled by execution:
 
+* the O(v) of ``Address``'s ``__eq__``, ``__str__`` and ``__repr__``, each a
+  fixed number of comparisons, scans and joins over its parts, and of
+  ``Header``'s ``__str__`` and ``__eq__``, which join the chunks of each run
+  of one charset and then the runs: read from the source, and the tests
+  assert their results;
 * the cost of the name-service lookup in ``make_msgid()``: the call is
   counted, its duration belongs to the resolver;
 * the v·p of ``get_params()`` and the rows built on it: ``_parseparam``
@@ -98,8 +119,11 @@ expressions the audit discovers, the ``raw_data_manager`` handler functions
 ``email.message.decode_b`` and ``email.iterators._structure``.
 """
 
+import copy
 import io
+import itertools
 import pathlib
+import pickle
 import re
 import socket
 import subprocess
@@ -109,6 +133,7 @@ import timeit
 import weakref
 from collections.abc import Callable
 from email import _header_value_parser as header_parser
+from email import charset as charset_module
 from email import encoders, iterators, message_from_bytes, message_from_string, policy, utils
 from email.charset import SHORTEST, Charset, add_alias, add_charset
 from email.contentmanager import ContentManager
@@ -174,6 +199,16 @@ def parse_header(name: str, value: str) -> Any:
 def counting_policy() -> tuple[CountingFactory, Any]:
     factory = CountingFactory()
     return factory, policy.default.clone(header_factory=factory)
+
+
+class CountingName(str):
+    """A stored header name that counts how often a scan lower-cases one."""
+
+    lowered = 0
+
+    def lower(self) -> str:
+        CountingName.lowered += 1
+        return super().lower()
 
 
 def headers_source(count: int, last: str = "Last: z\n") -> str:
@@ -328,7 +363,7 @@ class TestParsing:
 
     @pytest.mark.timing
     def test_nesting_depth_multiplies_the_per_line_cost(self) -> None:
-        """The same 100k-line leaf, parsed at depth 0 and inside 16 multiparts.
+        """The same 100k-line leaf, parsed alone and inside 16 multiparts.
 
         The sources differ by under 1% in length, so a bound in n alone
         predicts a ratio near 1; each enclosing multipart adds one boundary
@@ -391,6 +426,97 @@ class TestHeaderAccess:
         assert "A" in message and "z" not in message
         assert len(message) == 2
         assert message.keys() == ["A", "a"]
+
+    def test_membership_and_len_fetch_no_value(self) -> None:
+        factory, counting = counting_policy()
+        message = message_from_string("Subject: a b\nTo: x@y.z\nto: d@e.f\n\nb\n", policy=counting)
+
+        assert "subject" in message and "missing" not in message
+        assert len(message) == 3
+        assert factory.parses == 0
+
+        assert message["Subject"] is not None
+        assert factory.parses == 1
+
+    def test_membership_stops_at_the_first_match_from_3_12(self) -> None:
+        """Count the stored names lower-cased: 3.11 lists all of them first."""
+        message = Message()
+        names = [CountingName(f"X-{i}") for i in range(5)]
+        for name in names:
+            message.set_raw(name, "v")
+
+        CountingName.lowered = 0
+        assert "x-1" in message
+        assert CountingName.lowered == (2 if sys.version_info >= (3, 12) else 5)
+
+        CountingName.lowered = 0
+        assert "absent" not in message
+        assert CountingName.lowered == 5
+
+    def test_iterating_a_message_is_lazy_and_fetches_no_value(self) -> None:
+        factory, counting = counting_policy()
+        message = message_from_string("A: 1\nB: 2\na: 3\n\nb\n", policy=counting)
+
+        names = iter(message)
+
+        assert next(names) == "A"
+        message["C"] = "4"
+        assert list(names) == ["B", "a", "C"], "the names were listed up front"
+        assert factory.names == ["c"], "only the store parses"
+        assert isinstance(message.keys(), list)
+
+    def test_setitem_scans_only_for_a_header_type_with_a_maximum(self) -> None:
+        """Count the stored names lower-cased by a store, per policy and header type."""
+
+        def lowered(message: Message, name: str) -> int:
+            for i in range(5):
+                message.set_raw(CountingName(f"X-{i}"), "v")
+            CountingName.lowered = 0
+            message[name] = "value"
+            return CountingName.lowered
+
+        assert lowered(Message(), "Subject") == 0
+        assert lowered(EmailMessage(), "X-Custom") == 0
+        assert lowered(EmailMessage(), "Subject") == 5
+
+        class AtMostTwo(UnstructuredHeader):
+            max_count: Any = 2
+
+        registry = HeaderRegistry()
+        at_most_two: Any = AtMostTwo
+        registry.map_to_type("x-two", at_most_two)
+        limited = policy.default.clone(header_factory=registry)
+        message = EmailMessage(policy=limited)
+        assert lowered(message, "X-Two") == 5
+        message["X-Two"] = "second"
+        with pytest.raises(ValueError, match="at most 2"):
+            message["X-Two"] = "third"
+
+    def test_editing_a_parameter_rebuilds_the_header_list(self) -> None:
+        """Every edit but an in-place replacement lists all h headers again."""
+        edits: dict[str, tuple[Callable[[Message], None], list[str]]] = {
+            "set_param": (lambda m: m.set_param("a", "2"), ["X", "Content-Type"]),
+            "del_param": (lambda m: m.del_param("a"), ["X", "Content-Type"]),
+            "set_boundary": (lambda m: m.set_boundary("B"), ["Content-Type", "X"]),
+            "set_type": (lambda m: m.set_type("a/b"), ["X", "MIME-Version", "Content-Type"]),
+            "set_charset": (
+                lambda m: m.set_charset("utf-8"),
+                ["X", "MIME-Version", "Content-Type", "Content-Transfer-Encoding"],
+            ),
+        }
+        source = "Content-Type: text/plain; a=1\nX: 1\n\nb\n"
+        for name, (edit, order) in edits.items():
+            message = message_from_string(source)
+            before = vars(message)["_headers"]
+            edit(message)
+            assert vars(message)["_headers"] is not before, name
+            assert [key.lower() for key in message.keys()] == [key.lower() for key in order], name
+
+        message = message_from_string(source)
+        before = vars(message)["_headers"]
+        message.set_param("a", "2", replace=True)
+        assert vars(message)["_headers"] is before
+        assert message.items() == [("Content-Type", 'text/plain; a="2"'), ("X", "1")]
 
     def test_setitem_appends_and_never_replaces(self) -> None:
         legacy = Message()
@@ -874,6 +1000,11 @@ class TestEmailMessage:
         assert "Subject: héllo" in str(message)
         assert "=?utf-8?" in message.as_string()
 
+        legacy = EmailMessage(policy=policy.compat32)
+        assert legacy.as_string() == "\n"
+        with pytest.raises(TypeError, match="utf8"):
+            str(legacy)
+
 
 class TestGenerator:
     """Flattening folds headers, verifies them and stores a boundary."""
@@ -933,10 +1064,16 @@ class TestGenerator:
         message["Subject"] = " ".join(["word"] * 40)
 
         assert len(message.as_string().splitlines()) == 2
+        assert str(message) == message.as_string()
         assert len(message.as_bytes().splitlines()) == 4
+        assert bytes(message) == message.as_bytes()
         modern = EmailMessage()
         modern["Subject"] = " ".join(["word"] * 40)
         assert len(modern.as_string().splitlines()) == 4
+        assert str(modern) == modern.as_string()
+        assert bytes(modern) == modern.as_bytes()
+        folded = "Subject: first\n second\n\n"
+        assert str(message_from_string(folded)) == folded, "a source fold is kept"
 
     def test_a_source_header_that_fits_is_written_verbatim(self) -> None:
         source = "Subject: two  spaces   kept\nX-Long: " + " ".join(["word"] * 40) + "\n\nb\n"
@@ -1034,16 +1171,62 @@ class TestGenerator:
 
     @pytest.mark.timing
     def test_an_unfolded_header_costs_quadratic_and_a_folded_one_linear(self) -> None:
-        """Message.as_string() writes headers unfolded; as_bytes() folds them."""
+        """str() writes a header as one line; bytes() folds it."""
         small, large = Message(), Message()
         small["Subject"] = " ".join(["word"] * 400)
         large["Subject"] = " ".join(["word"] * 1_600)
 
-        unfolded = per_call(lambda: large.as_string()) / per_call(lambda: small.as_string())
-        folded = per_call(lambda: large.as_bytes()) / per_call(lambda: small.as_bytes())
+        def best(func: Callable[[], Any]) -> float:
+            return per_call(func, repeat=30)
+
+        unfolded = best(lambda: str(large)) / best(lambda: str(small))
+        folded = best(lambda: bytes(large)) / best(lambda: bytes(small))
 
         assert unfolded > 8, f"unfolded: 4x the words cost x{unfolded:.1f}"
         assert folded < 6, f"folded: 4x the words cost x{folded:.1f}"
+
+    def test_an_unfolded_encoded_word_is_re_encoded_at_every_character(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Count the characters str() and bytes() encode for one word.
+
+        The word is non-ASCII, or ASCII in a Header whose charset is utf-8, so
+        both are written as RFC 2047 encoded words. One word holds t at 1, so the
+        growth is in the characters alone.
+        """
+        encoded: list[int] = []
+        original: Any = vars(charset_module)["_encode"]
+
+        def counting(string: str, codec: str) -> bytes:
+            encoded.append(len(string))
+            return original(string, codec)
+
+        monkeypatch.setattr(charset_module, "_encode", counting)
+
+        def characters(write: Callable[[Message], Any], value: Any, lines: range) -> int:
+            message = Message()
+            message["Subject"] = value
+            encoded.clear()
+            output = write(message)
+            text = output if isinstance(output, str) else output.decode("ascii")
+            assert text.startswith("Subject: =?utf-8?")
+            assert len(text.splitlines()) - 1 in lines, "header lines before the blank one"
+            return sum(encoded)
+
+        lengths = (200, 800, 3_200)
+        for values in (
+            ["é" * length for length in lengths],
+            [Header("x" * length, "utf-8") for length in lengths],
+        ):
+            unfolded = []
+            for length, value in zip(lengths, values, strict=True):
+                unfolded.append(characters(str, value, range(1, 2)))
+                assert set(encoded) == set(range(1, length + 1)), "every prefix is encoded"
+            folded = [characters(bytes, value, range(3, 1_000)) for value in values]
+            for small, large in itertools.pairwise(unfolded):
+                assert 14 < large / small < 17, unfolded
+            for small, large in itertools.pairwise(folded):
+                assert 3 < large / small < 5, folded
 
     @pytest.mark.timing
     def test_without_a_line_limit_a_source_header_is_linear(self) -> None:
@@ -1095,8 +1278,10 @@ class TestPolicy:
         with pytest.raises(TypeError):
             abstract()
         assert policy.Compat32().linesep == policy.EmailPolicy().linesep == "\n"
-        with pytest.raises(AttributeError):
-            policy.default.linesep = "x"  # type: ignore[misc]
+        for name in ("linesep", "no_such_attribute"):
+            for instance in (policy.default, policy.compat32):
+                with pytest.raises(AttributeError):
+                    setattr(instance, name, "x")
         unknown: dict[str, Any] = {"nope": 1}
         with pytest.raises(TypeError):
             policy.default.clone(**unknown)
@@ -1106,6 +1291,22 @@ class TestPolicy:
         assert clone is not policy.default
         assert clone.header_factory is policy.default.header_factory
         assert (policy.compat32 + policy.SMTP).linesep == "\r\n"
+
+    def test_adding_keeps_the_left_class_and_only_the_right_operands_own_values(self) -> None:
+        left = policy.compat32.clone(max_line_length=100)
+
+        total = left + policy.SMTP
+
+        assert type(total) is policy.Compat32
+        assert (total.max_line_length, total.linesep) == (100, "\r\n")
+        assert left.linesep == "\n"
+        with pytest.raises(TypeError, match="utf8"):
+            policy.compat32.__add__(policy.SMTPUTF8)
+
+    def test_repr_shows_only_the_attributes_set_on_the_instance(self) -> None:
+        assert repr(policy.default) == "EmailPolicy()"
+        assert repr(policy.SMTP) == "EmailPolicy(linesep='\\r\\n')"
+        assert repr(policy.compat32) == "Compat32()"
 
     def test_module_policies(self) -> None:
         assert policy.strict.raise_on_defect and not policy.default.raise_on_defect
@@ -1202,6 +1403,65 @@ class TestHeaderRegistry:
         assert parse_header("X-Custom", "x").max_count is None
         assert parse_header("Date", "garbage").datetime is None
 
+    def test_pickling_a_header_carries_the_tree_and_loading_does_not_parse(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Pickle sizes for 500, 2,000 and 8,000 four-character words.
+
+        The size is counted rather than the time, whose cost per word rises
+        with the tree's memory footprint. Word length is fixed.
+        """
+        header = parse_header("Subject", "a b wörd")
+        values = [" ".join(["word"] * count) for count in (500, 2_000, 8_000)]
+        sizes = [len(pickle.dumps(parse_header("Subject", value))) for value in values]
+        data = pickle.dumps(header)
+
+        def refuse(value: str) -> Any:
+            raise AssertionError(f"parsed {value!r}")
+
+        monkeypatch.setattr(UnstructuredHeader, "value_parser", staticmethod(refuse))
+        with pytest.raises(AssertionError, match="parsed"):
+            parse_header("Subject", "x")
+        restored = pickle.loads(data)
+
+        assert restored == header and restored.name == "Subject"
+        assert restored.fold(policy=policy.default) == header.fold(policy=policy.default)
+        for small, large in itertools.pairwise(sizes):
+            assert 3.5 < large / small < 4.5, sizes
+        assert all(size > 5 * len(value) for size, value in zip(sizes, values, strict=True)), sizes
+
+    @pytest.mark.parametrize(
+        ("name", "value", "attribute"),
+        [
+            ("To", "g: A <a@b.c>, bad@@x;", "addresses"),
+            ("Date", "Mon, 1 Jan 2024 10:00:00 +0100", "datetime"),
+            ("Content-Type", 'text/plain; charset="utf-8"', "params"),
+            ("MIME-Version", "1.0", "version"),
+        ],
+    )
+    def test_structured_headers_pickle_too(self, name: str, value: str, attribute: str) -> None:
+        header = parse_header(name, value)
+        expected = getattr(header, attribute)
+
+        restored = pickle.loads(pickle.dumps(header))
+
+        assert restored == header and type(restored).__name__ == type(header).__name__
+        assert getattr(restored, attribute) == expected
+        assert [type(defect) for defect in restored.defects] == [
+            type(defect) for defect in header.defects
+        ]
+
+    def test_reduce_copies_the_text_and_refers_to_the_tree(self) -> None:
+        header = parse_header("Subject", "a b")
+
+        _, arguments, state = header.__reduce__()
+
+        assert arguments[2] == "a b" and type(arguments[2]) is str
+        assert state is vars(header)
+        tree = vars(header)["_parse_tree"]
+        assert vars(copy.copy(header))["_parse_tree"] is tree
+        assert vars(copy.deepcopy(header))["_parse_tree"] is not tree
+
     def test_single_and_unique_headers(self) -> None:
         assert parse_header("Subject", "s").max_count == 1
         sender = parse_header("Sender", "a@b.c, d@e.f")
@@ -1238,6 +1498,60 @@ class TestHeaderRegistry:
         assert len(group.addresses) == 1
         assert str(group) == "g: a@b.c;"
 
+    def test_address_equality_and_repr(self) -> None:
+        address = Address("Ann", "ann", "example.com")
+
+        assert address == Address("Ann", addr_spec="ann@example.com")
+        assert address != Address("A.", "ann", "example.com")
+        assert address != Address("Ann", "bob", "example.com")
+        assert address != Address("Ann", "ann", "example.org")
+        assert address != str(address)
+        quoted = Address("Doe, Ann", "ann", "example.com")
+        assert str(quoted) == '"Doe, Ann" <ann@example.com>'
+        for part in ("Ann", "ann", "example.com"):
+            assert repr(part) in repr(address)
+        with pytest.raises(TypeError, match="unhashable"):
+            hash(address)
+
+    def test_group_equality_and_text_visit_each_address(self) -> None:
+        """Count the per-address calls; equality ends at the first difference."""
+        calls: list[str] = []
+
+        class Counting(Address):
+            def __eq__(self, other: object) -> bool:
+                calls.append("eq")
+                return super().__eq__(other)
+
+            __hash__ = None  # type: ignore[assignment]
+
+            def __str__(self) -> str:
+                calls.append("str")
+                return super().__str__()
+
+            def __repr__(self) -> str:
+                calls.append("repr")
+                return super().__repr__()
+
+        def group(name: str, users: str) -> Group:
+            return Group(name, [Counting("", user, "b.c") for user in users])
+
+        assert group("g", "abcd") == group("g", "abcd")
+        assert calls == ["eq"] * 4
+        calls.clear()
+        assert group("g", "abcd") != group("h", "abcd")
+        assert calls == []
+        assert group("g", "abcd") != group("g", "bacd")
+        assert calls == ["eq"], "order matters, and the first pair differs"
+
+        calls.clear()
+        assert str(group("g", "ab")) == "g: a@b.c, b@b.c;"
+        assert calls == ["str"] * 2
+        calls.clear()
+        repr(group("g", "ab"))
+        assert calls == ["repr"] * 2
+        with pytest.raises(TypeError, match="unhashable"):
+            hash(group("g", "a"))
+
 
 class TestHeaderModule:
     """email.header: chunks, folding and decoding."""
@@ -1250,6 +1564,16 @@ class TestHeaderModule:
         header.append("b")
         assert str(header) == "a b"
         assert header.encode() == "a b"
+
+    def test_equality_compares_the_joined_text(self) -> None:
+        header = Header("a")
+        header.append("b")
+
+        assert header == "a b" and "a b" == header
+        assert header == Header("a b")
+        assert header != "a  b"
+        with pytest.raises(TypeError, match="unhashable"):
+            hash(header)
 
     def test_encode_rejects_an_embedded_header(self) -> None:
         with pytest.raises(HeaderParseError):
@@ -1298,6 +1622,17 @@ class TestCharset:
         assert unknown.body_encoding == Charset("utf-8").body_encoding
         with pytest.raises(LookupError):
             unknown.body_encode("x")
+
+    def test_equality_and_repr_use_the_input_name(self) -> None:
+        charset = Charset("ISO-2022-JP")
+
+        assert repr(charset) == str(charset) == "iso-2022-jp"
+        assert charset == Charset("iso-2022-jp") and charset == "Iso-2022-JP"
+        assert charset != Charset("euc-jp")
+        aliased = Charset("latin-1")
+        assert aliased == Charset("iso-8859-1") and aliased != "latin-1"
+        with pytest.raises(TypeError, match="unhashable"):
+            hash(charset)
 
     def test_body_and_header_encoding(self) -> None:
         assert Charset("utf-8").body_encode("hé") == "aMOp\n"
