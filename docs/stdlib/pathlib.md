@@ -23,7 +23,7 @@ operation that needs it pays O(L) once.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `pathlib.PurePath(*pathsegments)`, `pathlib.PurePosixPath(*pathsegments)`, `pathlib.PureWindowsPath(*pathsegments)` | O(L); O(s) from 3.12 | O(L); O(s) from 3.12 | From 3.12 the segments are stored and parsed on first use; either flavour works on any platform |
-| `path / segment`, `PurePath.joinpath(*pathsegments)` | O(L); O(s) from 3.12 | O(L); O(s) from 3.12 | From 3.12 the new path copies every segment of the old one, so a path grown one name at a time pays for all the names before it |
+| `path / segment`, `PurePath.__truediv__(segment)`, `segment / path`, `PurePath.__rtruediv__(segment)`, `PurePath.joinpath(*pathsegments)` | O(L); O(s) from 3.12 | O(L); O(s) from 3.12 | From 3.12 the new path copies every segment of the old one, so a path grown one name at a time pays for all the names before it |
 | `PurePath.with_segments(*pathsegments)` | O(s) | O(s) | Python 3.12+; builds a path of the same type, and every derived path goes through it |
 | `PurePath.parts` | O(n) | O(n) | A fresh tuple on every access from 3.12; cached after the first before that |
 | `PurePath.parent` | O(L) | O(L) | A new path |
@@ -34,7 +34,14 @@ operation that needs it pays O(L) once.
 | `PurePath.relative_to(other)` | O(L); O(n·L) from 3.12 | O(L); O(n·L) on 3.12 | From 3.12 each ancestor is compared by building its string; 3.12 also lists every ancestor of `other`. Bounds are for the default `walk_up=False` |
 | `PurePath.is_relative_to(other)` | O(L); O(n·L) from 3.12 | O(L) | The same search as `relative_to()` |
 | `PurePath.match(pattern)`, `PurePath.full_match(pattern)` | O(L) | O(L) | `full_match()` is Python 3.13+ |
-| `str(path)`, `PurePath.as_posix()` | O(L) | O(L) | `str()` is cached after its first call |
+| `str(path)`, `PurePath.__str__()`, `os.fspath(path)`, `PurePath.__fspath__()`, `PurePath.__vfspath__()` | O(L) first call, O(1) after | O(L) first call, O(1) after | Built once and kept on the path; every spelling returns that one string. `__vfspath__()` is Python 3.15+ |
+| `PurePath.as_posix()` | O(L) | O(L) | `str(path)` itself on a `PurePosixPath`; a `PureWindowsPath` replaces its separators on every call |
+| `repr(path)`, `PurePath.__repr__()`, `bytes(path)`, `PurePath.__bytes__()` | O(L) | O(L) | Built on every call |
+| `path1 == path2`, `PurePath.__eq__(other)` | O(L) | O(L) first use of a path, O(1) after | L counts both paths. Each builds a comparison key on first use and keeps it; a `PureWindowsPath` key is lower-cased, so `C:/A` equals `c:/a`. A POSIX path never equals a Windows one, nor any path a `str` |
+| `hash(path)`, `PurePath.__hash__()` | O(L) first call, O(1) after | O(L) first call, O(1) after | The hash of the same key, so `C:/A` and `c:/a` are one dictionary key as `PureWindowsPath`s |
+| `path1 < path2`, `PurePath.__lt__(other)`, `path1 <= path2`, `PurePath.__le__(other)`, `path1 > path2`, `PurePath.__gt__(other)`, `path1 >= path2`, `PurePath.__ge__(other)` | O(L) | O(L) first use of a path, O(1) after | Component by component, so `a/b` sorts before `a.b`, on a key that is kept too. Ordering a POSIX path against a Windows one, or any path against a `str`, raises `TypeError` |
+| `copy.copy(path)`, `PurePath.__reduce__()` | O(L); O(s) from 3.13 | O(L); O(s) from 3.13 | Holds the path's components, or its segments from 3.13. The kept string, keys and hash are left behind, so the new path builds its own |
+| `pickle.dumps(path)` | O(L + s) | O(L + s) | Writes out what `__reduce__()` holds |
 | `PurePath.as_uri()` | O(L) | O(L) | Deprecated on `PurePath` in 3.14; call it on a `Path` |
 | `PurePath.is_absolute()` | O(1) | O(1) | Reads the anchor |
 | `PurePath.is_reserved()` | O(L) | O(L) | Windows names only; deprecated in 3.13, which also made it check every component rather than the final one, and removed in Python 3.15 in favour of `os.path.isreserved()` |
@@ -45,6 +52,7 @@ operation that needs it pays O(L) once.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `pathlib.Path(*pathsegments)`, `pathlib.PosixPath(*pathsegments)`, `pathlib.WindowsPath(*pathsegments)` | O(L); O(s) from 3.12 | O(L); O(s) from 3.12 | As `PurePath`; `Path()` builds the running platform's flavour, and the other flavour cannot be built |
+| `with path:`, `Path.__enter__()`, `Path.__exit__(t, v, tb)` | O(1) | O(1) | Removed in Python 3.13. Entering returns the path with a `DeprecationWarning` and leaving does nothing: no file is opened, and the path need not exist |
 | `Path.cwd()`, `Path.home()` | O(L) | O(L) | L = length of the directory's path |
 | `Path.absolute()` | O(L) | O(L) | Joins onto the working directory; no stat |
 | `Path.expanduser()` | O(L) | O(L) | `~user` is looked up in the user database |
@@ -93,6 +101,9 @@ operation that needs it pays O(L) once.
 | `pathlib.types`, `pathlib.types.PathInfo` | O(1) | O(1) | Python 3.14+; the protocol `Path.info` implements |
 | `PathInfo.exists()`, `PathInfo.is_dir()`, `PathInfo.is_file()` | O(1) | O(1) | At most one stat call, on the first query, shared by the three and kept for the object's life; on Windows 3.14 each of the three makes at most one query of its own, kept the same way. A path from `iterdir()` answers `is_dir()` and `is_file()` from its directory entry instead |
 | `PathInfo.is_symlink()` | O(1) | O(1) | One lstat call (a native query on Windows 3.14), kept separately |
+| `class Sub(PathInfo)`, `PathInfo.__init_subclass__()` | O(1) | O(1) | Ordinary class creation |
+| The first `isinstance()` or `issubclass()` check of a class, `PathInfo.__subclasshook__(C)` | O(m²) | O(1) | m = classes in the MRO of `C`, searched for each of the four methods; every class that lacks one costs another walk of the MRO. The class's result is then cached. Where the class fails, `isinstance()` still looks for the methods on the object itself, so one that holds them as attributes passes |
+| `PathInfo[T]`, `PathInfo.__class_getitem__(T)` | O(1) | O(1) | Raises `TypeError`: the protocol is not generic |
 
 ### Exceptions
 
@@ -467,7 +478,7 @@ with tempfile.TemporaryDirectory() as tmp:
 - **Python 3.13+**: `Path.from_uri()`, `PurePath.full_match()`, `PurePath.parser` and
   `UnsupportedOperation` added; `iterdir()` reads the directory when it is called rather than at
   the first `next()`; a pattern ending in `**` also yields files; `PurePath.is_reserved()`
-  deprecated, and checks every component
+  deprecated, and checks every component; `with path:`, a deprecated no-op, removed
 - **Python 3.14+**: `Path.copy()`, `Path.copy_into()`, `Path.move()`, `Path.move_into()`,
   `Path.info` and `pathlib.types` added; `PurePath.as_uri()` deprecated in favour of
   `Path.as_uri()`
