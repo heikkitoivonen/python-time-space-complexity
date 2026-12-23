@@ -311,6 +311,7 @@ DUNDER_MODULES = {
     "faulthandler",
     "fcntl",
     "filecmp",
+    "fileinput",
     "fnmatch",
     "builtins",
 }
