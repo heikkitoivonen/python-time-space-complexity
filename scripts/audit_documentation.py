@@ -332,6 +332,7 @@ DUNDER_MODULES = {
     "email.utils",
     "encodings",
     "ensurepip",
+    "enum",
     "errno",
     "faulthandler",
     "fcntl",

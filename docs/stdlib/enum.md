@@ -4,11 +4,13 @@ The `enum` module binds symbolic names to constant values. Most of its work happ
 class body runs: the metaclass creates every member, checks each value against the ones before it,
 and indexes the members by name and by value. After that, lookups are dictionary reads.
 
-`n` is the members of one enum class, aliases included, and `b` is the bits set in one flag value.
-Values are hashed and compared in O(1), and flag values are machine-word integers, so a bitwise
-operation on one is O(1). `auto()` bounds assume the values before each one ascend, as `auto()`
-alone makes them. Hooks a class overrides - `_missing_()`, `_generate_next_value_()`, a custom
-`__new__` or `__init__` - add their own cost.
+`n` is the members of one enum class, aliases included, `i` is the names in its `_ignore_` list,
+usually none, `b` is the bits set in one flag value, and `s` is the characters in the text an
+operation builds. Names and values are of fixed size, hashed and compared in O(1), an enum has a few
+base classes however many members it has, and flag values are machine-word integers, so a bitwise
+operation on one is O(1). `auto()` bounds assume the values before each one ascend. Hooks a class
+overrides - `_missing_()`, `_generate_next_value_()`, a custom `__new__` or `__init__` - add their
+own cost.
 
 ## Complexity Reference
 
@@ -17,15 +19,20 @@ alone makes them. Hooks a class overrides - `_missing_()`, `_generate_next_value
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `class C(enum.Enum)`, running the class body | O(n²) | O(n) | Each value is checked against the values before it, and each `auto()` is handed a copy of them; O(n) on 3.11 to 3.13.0 when every value is explicit and hashable |
-| `enum.Enum(value, names, ...)`, the functional API | O(n²) | O(n) | Builds the same class; names given as a string or a list are numbered the way `auto()` numbers them |
+| `enum.Enum(value, names, ...)`, `EnumType.__call__(value, names, ...)`, the functional API | O(n²) | O(n) | Builds the same class, when called on a class with no members; names given as a string or a list are numbered the way `auto()` numbers them |
 | `enum.EnumType`, `enum.EnumMeta` | O(n²) | O(n) | The metaclass; calling it builds a class, as above. `EnumType` is the 3.11+ name, and `EnumMeta` stays an alias |
-| `C.NAME`, `C['NAME']` | O(1) | O(1) | Name lookup; aliases resolve to their canonical member |
-| `C(value)` | O(1) expected; O(n) for an unhashable value | O(1) | Hashable values are indexed; a value with no member calls `_missing_()`, then raises `ValueError` |
-| `iter(C)`, `reversed(C)` | O(n) | O(1) | Canonical members in definition order; aliases are skipped |
-| `len(C)` | O(1) | O(1) | Canonical members only |
-| `value in C` | O(1) for a member; for a raw value, O(1) expected on 3.12 to 3.13.2 and O(n) from 3.13.3 | O(1) | A raw value raises `TypeError` before 3.12, and an unhashable one until 3.12.10; an unhashable one is O(n) wherever it is answered, and on 3.12 a hashable one with no member also scans any unhashable values |
+| `EnumType.__prepare__(name, bases)` | O(1) | O(1) | The class statement calls it for a fresh namespace; raises `TypeError` if a base already has members |
+| `C.NAME`, `C['NAME']`, `EnumType.__getitem__(name)` | O(1) | O(1) | Name lookup; aliases resolve to their canonical member |
+| `EnumType.__getattr__(name)` | O(1) | O(1) | Python 3.11 only; runs when ordinary lookup finds nothing, and raises `AttributeError` if no member has the name |
+| `C.NAME = value`, `EnumType.__setattr__(name, value)`, `del C.NAME`, `EnumType.__delattr__(name)` | O(1) | O(1) | Raises `AttributeError` for a member's name; any other name is an ordinary class attribute, not a new member |
+| `C(value)`, `EnumType.__call__(value)` | O(1) expected; O(n) for an unhashable value | O(1) | Hashable values are indexed; a value with no member calls `_missing_()`, then raises `ValueError` with the value's `repr()` in its message |
+| `iter(C)`, `EnumType.__iter__()`, `reversed(C)`, `EnumType.__reversed__()` | O(n) | O(1) | Canonical members in definition order, or the reverse; aliases are skipped |
+| `len(C)`, `EnumType.__len__()` | O(1) | O(1) | Canonical members only |
+| `bool(C)`, `EnumType.__bool__()` | O(1) | O(1) | Always `True`, even for a class with no members |
+| `value in C`, `EnumType.__contains__(value)` | O(1) for a member; for a raw value, O(1) expected on 3.12 to 3.13.2 and O(n) from 3.13.3 | O(1) | A raw value raises `TypeError` before 3.12, and an unhashable one until 3.12.10; an unhashable one is O(n) wherever it is answered, and on 3.12 a hashable one with no member also scans any unhashable values |
 | `C.__members__` | O(1) | O(1) | A read-only live view of the name index, aliases included; copying it is O(n) |
-| `dir(C)` | O(n log n) | O(n) | Sorted; includes the canonical member names, not aliases |
+| `dir(C)`, `EnumType.__dir__()` | O(n log n) | O(n) | Sorted; includes the canonical member names, and a flag class's aliases from 3.15; a mixed-in data type adds its own names, which n then counts too |
+| `repr(C)`, `EnumType.__repr__()` | O(s) | O(s) | The class name alone; no member is listed |
 
 ### Enum
 
@@ -34,13 +41,28 @@ alone makes them. Hooks a class overrides - `_missing_()`, `_generate_next_value
 | `enum.Enum`, `member.name`, `member.value` | O(1) | O(1) | Stored on the member |
 | `Enum._name_`, `Enum._value_` | O(1) | O(1) | The attributes behind `name` and `value`; a custom `__new__` sets `_value_` |
 | `enum.auto()` | O(1) | O(1) | A placeholder; its value is generated while the class body runs, at the cost in the first row |
+| `repr(enum.auto())`, `auto.__repr__()` | O(s) | O(s) | Shows the generated value once there is one, plus that value's `repr()` |
 | `Enum._generate_next_value_(name, start, count, last_values)` | O(n) | O(n) | Called once per `auto()` with a fresh list of the values so far |
 | `Enum._missing_(value)` | O(1) | O(1) | Called when `C(value)` finds no member; the default returns `None` |
-| `Enum._ignore_` | O(i) | O(i) | i = names listed; they are dropped from the class body |
+| `Enum._ignore_` | O(i·(n + i)) | O(n + i) | Added to the cost of the class body: the names are dropped from it, and each ordinary name assigned after the list is looked for in it |
 | `Enum._order_` | O(n²) | O(n) | Checked once, when the class is built: each name is looked for in the list of canonical member names |
 | `Enum._add_alias_(name)`, `Enum._add_value_alias_(value)` | O(1) expected; O(n) for an unhashable value | O(1) | Python 3.13+; add a name or a value that leads to an existing member |
 | `enum.member(obj)`, `enum.nonmember(obj)` | O(1) | O(1) | Python 3.11+; mark a class-body name as a member or not |
+| `repr(member)`, `Enum.__repr__()` | O(s) | O(s) | Plus the `repr()` of the value |
+| `str(member)`, `Enum.__str__()`, `format(member, spec)`, `Enum.__format__(spec)` | O(s) | O(s) | Built from the class and member names, never the value; `spec` then pads or cuts that text |
+| `hash(member)`, `Enum.__hash__()` | O(1) | O(1) | Hashes the name, so a member with an unhashable value is still a dictionary key |
+| `copy.copy(member)`, `Enum.__copy__()`, `copy.deepcopy(member)`, `Enum.__deepcopy__(memo)` | O(1) | O(1) | Returns the member itself; its value is not copied |
+| `Enum.__reduce_ex__(protocol)` | O(1) | O(1) | Python 3.11.5+ gives the class and the value at every protocol, so `pickle.dumps(member)` also writes the value, and loading costs a `C(value)` lookup |
+| `dir(member)`, `Enum.__dir__()` | O(d log d) | O(d) | d = names defined on the member, its class and the class's bases, the other members included; sorted |
+
+### property
+
+| Operation | Time | Space | Notes |
+|-----------|------|-------|-------|
 | `enum.property` | O(1) | O(1) | Python 3.11+; the descriptor behind `name` and `value`, so a member may have either name |
+| `property.__set_name__(ownerclass, name)` | O(1) | O(1) | Run by the class statement; records both names |
+| `member.attr`, `property.__get__(instance, ownerclass)` | O(1) | O(1) | Plus the getter; read on the class instead, gives the member of that name or raises `AttributeError` |
+| `member.attr = value`, `property.__set__(instance, value)`, `del member.attr`, `property.__delete__(instance)` | O(1) | O(1) | Plus the setter or deleter; `AttributeError` without one, as for `name` and `value` |
 
 ### EnumDict
 
@@ -48,7 +70,8 @@ alone makes them. Hooks a class overrides - `_missing_()`, `_generate_next_value
 |-----------|------|-------|-------|
 | `enum.EnumDict` | O(1) | O(1) | Python 3.13+; the namespace the class body runs in |
 | `EnumDict.member_names` | O(n) | O(n) | Python 3.13+; a fresh list on every access, aliases included |
-| `EnumDict.update(members, **more_members)` | O(k) | O(k) | Python 3.13+; k = items given, assigned one at a time, an `auto()` among them priced as in the class body |
+| `namespace[name] = value`, `EnumDict.__setitem__(name, value)` | O(1 + i) expected; O(n + i) for an `auto()` | O(1); O(n) for an `auto()` | Python 3.13+; what each assignment in the class body runs; reusing a member's name raises `TypeError` |
+| `EnumDict.update(members, **more_members)` | O(k·(1 + i)) expected | O(k) | Python 3.13+; k = items given, assigned one at a time, an `auto()` among them priced as above |
 
 ### IntEnum, StrEnum and ReprEnum
 
@@ -56,17 +79,20 @@ alone makes them. Hooks a class overrides - `_missing_()`, `_generate_next_value
 |-----------|------|-------|-------|
 | `enum.IntEnum`, `enum.StrEnum` | O(1) | O(1) | Members are `int`s and `str`s, so they compare, hash and format as one; `StrEnum` is 3.11+ |
 | `enum.ReprEnum` | O(1) | O(1) | Python 3.11+; keeps the mixed-in type's `str()` and `format()` |
+| `StrEnum.__new_member__(cls, value)` | O(s) | O(s) | Python 3.11+; makes one member while a class is built; raises `TypeError` for a value that is not a `str`. `C(value)` does not reach it |
 
 ### Flag
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `enum.Flag`, `enum.IntFlag` | O(1) | O(1) | Members are bits or named combinations of them; other combinations are made on demand |
-| `a \| b`, `a & b`, `a ^ b` | O(1) expected; O(n) the first time a value is made | O(1); O(n) the first time | A new combination is built once and cached on the class for as long as the class lives |
-| `~flag` | O(n) | O(n) | The result is cached on the operand, so a repeat is O(1) |
-| `member in flag` | O(1) | O(1) | A bitwise test |
-| `iter(flag)` | O(b) | O(1) | Python 3.11+; the members whose bits are set. A class whose members are defined out of value order sorts them first: O(b log b) time, O(b) space |
-| `len(flag)`, `bool(flag)` | O(1) | O(1) | `len()` is 3.11+ and counts the bits set |
+| `a \| b`, `Flag.__or__(other)`, `Flag.__ror__(other)`, `a & b`, `Flag.__and__(other)`, `Flag.__rand__(other)`, `a ^ b`, `Flag.__xor__(other)`, `Flag.__rxor__(other)` | O(1) expected; the first time a value is made, O(n), or O(n²) at worst if it holds a bit no single-bit member names | O(1); O(n) the first time | A new combination is built once and cached on the class for as long as the class lives; members defined out of value order are sorted for its name, as in `iter(flag)`. An `IntFlag` takes an `int` on either side, and a `Flag` raises `TypeError` for one |
+| `~flag`, `Flag.__invert__()` | O(1) expected; the first time, as for making a combination | O(1); O(n) the first time | The result is cached on the operand |
+| `value in C`, C a flag class and `value` an `int` | As for making a combination | O(n) | Python 3.13.4+ builds the combination again on every test, where `C(value)` reads the cached one |
+| `member in flag`, `Flag.__contains__(member)` | O(1) | O(1) | A bitwise test; anything but a member of the class raises `TypeError` |
+| `iter(flag)`, `Flag.__iter__()` | O(b) | O(1) | Python 3.11+; the members whose bits are set, where each bit has a single-bit member. A class whose members are defined out of value order sorts them first: O(b log b) time, O(b) space |
+| `len(flag)`, `Flag.__len__()`, `bool(flag)`, `Flag.__bool__()` | O(1) | O(1) | `len()` is 3.11+ and counts the bits set; `bool()` is `False` only for the value 0 |
+| `repr(flag)`, `Flag.__repr__()`, `str(flag)`, `Flag.__str__()` | O(s) | O(s) | The name of a combination made on demand is stored on it and lists its members, so s grows with b; `str()` of an `IntFlag` is its number |
 | `Flag._numeric_repr_` | O(1) | O(1) | Python 3.11+; formats the bits no member names |
 | `enum.FlagBoundary`, `enum.STRICT`, `enum.CONFORM`, `enum.EJECT`, `enum.KEEP` | O(1) | O(1) | Python 3.11+; what a flag does with bits no member claims |
 | `enum.show_flag_values(value)` | O(b) | O(b) | Python 3.11+; the powers of two in `value`, ascending |
@@ -77,11 +103,12 @@ alone makes them. Hooks a class overrides - `_missing_()`, `_generate_next_value
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `enum.unique(cls)` | O(n) | O(a) | a = aliases found; raises `ValueError` naming them |
-| `enum.verify(*checks)` | O(n + r) | O(n + r) | Python 3.11+; r = the span from the smallest value to the largest, which `CONTINUOUS` walks on an `Enum`; `UNIQUE` and `NAMED_FLAGS` are O(n) |
+| `enum.verify(*checks)`, applied to a class by `verify.__call__(cls)` | O(n + r) | O(n + r) | Python 3.11+; r = the span from the smallest value to the largest, which `CONTINUOUS` walks on an `Enum`; `UNIQUE` and `NAMED_FLAGS` are O(n) |
 | `enum.EnumCheck`, `EnumCheck.UNIQUE`, `EnumCheck.CONTINUOUS`, `EnumCheck.NAMED_FLAGS`, `enum.UNIQUE`, `enum.CONTINUOUS`, `enum.NAMED_FLAGS` | O(1) | O(1) | Python 3.11+; the checks `verify()` applies |
 | `enum.global_enum(cls, update_str=False)` | O(n) | O(n) | Python 3.11+; copies every member, aliases included, into the defining module |
-| `enum.global_str(self)`, `enum.global_enum_repr(self)` | O(1) | O(1) | Python 3.11+; the `str()` and `repr()` that `global_enum()` installs |
-| `enum.global_flag_repr(self)` | O(b) | O(b) | Python 3.11+; module-qualifies each name in a combination's name |
+| `enum.global_str(self)` | O(1) | O(1) | Python 3.11+; the `str()` that `global_enum()` installs; returns the stored name |
+| `enum.global_enum_repr(self)` | O(s) | O(s) | Python 3.11+; the `repr()` that `global_enum()` installs |
+| `enum.global_flag_repr(self)` | O(s) | O(s) | Python 3.11+; module-qualifies each name in a combination's name |
 | `enum.pickle_by_global_name(self, proto)`, `enum.pickle_by_enum_name(self, proto)` | O(1) | O(1) | Python 3.11+; `__reduce_ex__` implementations |
 
 ## Defining Enums
@@ -301,7 +328,7 @@ assert Mode.READ == 'r' and f'{Mode.READ}' == 'r'
 - Iterating to find a member by value - O(n), where `C(value)` is O(1)
 - Unhashable member values: every lookup by value compares them one at a time
 - `verify(CONTINUOUS)` on values far apart; it walks the whole span between them
-- Making flags from arbitrary integers - each distinct value is cached on the class for good
+- Making `IntFlag`s from arbitrary integers - each distinct value is cached on the class for good
 
 ## Version Notes
 
@@ -315,6 +342,8 @@ assert Mode.READ == 'r' and f'{Mode.READ}' == 'r'
 - **Python 3.13.1+**: Building checks each value against a list of the values before it, O(n²)
 - **Python 3.13.3+**: `value in C` with a raw value scans the member values, O(n); on 3.13.3 only
   a value with no member is scanned
+- **Python 3.13.4+**: `value in C` with an `int` and a flag class builds the combination on every test
+- **Python 3.15+**: `dir()` of a flag class lists aliases
 
 ## Related Modules
 
