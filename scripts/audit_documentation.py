@@ -238,6 +238,10 @@ DUNDER_MODULES = {
     "ast",
     "asynchat",
     "asyncio",
+    "asyncore",
+    "atexit",
+    "audioop",
+    "base64",
     "csv",
     "builtins",
 }
