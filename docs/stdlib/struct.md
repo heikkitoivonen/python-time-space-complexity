@@ -3,7 +3,8 @@
 The `struct` module converts between Python values and packed binary records described by a
 format string such as `'<4sIh'`. The work is C, done in one pass over a compiled list of field
 codes: packing writes one record into a bytes object or a buffer you supply, unpacking reads one
-record into a tuple. Nothing is held between calls except compiled formats.
+record into a tuple. Nothing is held between calls except compiled formats and the buffer an open
+`iter_unpack()` iterator is reading.
 
 `m` is the characters in the format string, `k` is the fields in one record (values packed or
 unpacked; a repeat count on `s` or `p` makes one field, pad bytes `x` make none), `B` is the
@@ -25,7 +26,6 @@ hash and compare, and a miss adds the O(m) compile.
 | `struct.unpack(format, buffer)` | O(k + t) | O(k + t) | The buffer must be exactly B bytes; pad bytes are skipped, not read |
 | `struct.unpack_from(format, /, buffer, offset=0)` | O(k + t) | O(k + t) | Unpacks the B-byte record at `offset`; the rest of the buffer is not copied |
 | `struct.iter_unpack(format, buffer)` | O(1) | O(1) | Exports the buffer instead of copying it; its length must be a multiple of B |
-| Iterating an `iter_unpack()` iterator | O(k + t) per record | O(k + t) per record | O(n·(k + t)) for the whole buffer, one tuple at a time |
 | `struct.calcsize(format)` | O(1) | O(1) | Reads B from the compiled format |
 
 ### Struct
@@ -33,6 +33,7 @@ hash and compare, and a miss adds the O(m) compile.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `struct.Struct(format)` | O(m) | O(m) | Compiles once; a repeat count is stored, not expanded, so `'1000i'` compiles to one code |
+| `s.__init__(format)`, `Struct.__init__(format)` on a built `Struct` | O(m) | O(m) | Compiles again and replaces the format. From Python 3.15 the same format is compared and kept, and a different one emits a `FutureWarning`; build a new `Struct` instead |
 | `Struct.pack(v1, v2, ...)` | O(k + B) | O(B) | Same as `struct.pack()` without the cache lookup |
 | `Struct.pack_into(buffer, offset, v1, v2, ...)` | O(k + B) | O(1) | |
 | `Struct.unpack(buffer)` | O(k + t) | O(k + t) | |
@@ -40,6 +41,21 @@ hash and compare, and a miss adds the O(m) compile.
 | `Struct.iter_unpack(buffer)` | O(1) | O(1) | Records are unpacked as the iterator is advanced |
 | `Struct.format` | O(m) | O(m) | Built from the stored format on each access; O(1) from 3.15, which stores the string and returns it |
 | `Struct.size` | O(1) | O(1) | B, computed when the format was compiled |
+| `s.name`, `Struct.__getattribute__(name)` | O(1) | O(1) | Plain attribute lookup; reading `format` costs what its own row says |
+| `s.name = value`, `Struct.__setattr__(name, value)`, `del s.name`, `Struct.__delattr__(name)` | O(1) | O(1) | Raises `AttributeError`: `format` and `size` are read-only, and a `Struct` takes no new attributes |
+| `repr(s)`, `Struct.__repr__()` | O(m) | O(m) | Python 3.13+: shows the format, as in `Struct('<hi')`. Earlier versions inherit `object`'s, which does not |
+| `sys.getsizeof(s)`, `Struct.__sizeof__()` | O(m) | O(1) | Walks the compiled codes to count them, so `'1000i'` reports the same as `'i'`; the stored format string is not counted |
+| `pickle.dumps(s)`, `Struct.__reduce__()`, `Struct.__reduce_ex__(protocol)` | O(1) | O(1) | Raises `TypeError`, so `copy.copy()` and `copy.deepcopy()` fail too; pickle `Struct.format` and compile it again |
+
+### unpack_iterator
+
+What `struct.iter_unpack()` and `Struct.iter_unpack()` return.
+
+| Operation | Time | Space | Notes |
+|-----------|------|-------|-------|
+| `iter(records)`, `unpack_iterator.__iter__()` | O(1) | O(1) | Returns the iterator itself, so a second loop resumes where the first stopped |
+| `next(records)`, `unpack_iterator.__next__()`, iterating an `iter_unpack()` iterator | O(k + t) per record | O(k + t) per record | O(n·(k + t)) for the whole buffer, one tuple at a time |
+| `operator.length_hint(records)`, `unpack_iterator.__length_hint__()` | O(1) | O(1) | The records left; 0 once exhausted |
 
 ### Exceptions
 
@@ -100,7 +116,8 @@ formats they have compiled, keyed by the format string, so a format used repeate
 re-parsed either way; a `Struct` saves the lookup. The cache holds 100 formats in CPython and is
 emptied when it fills, so a program that uses more than 100 formats in turn compiles on every
 call. Build `Struct` objects where the rest of your constants are built; building one
-for a format used once pays the same compile the module call would have.
+for a format used once pays the same compile the module call would have. Two `Struct` objects built
+from one format are not equal: they compare and hash by identity.
 
 ```python
 import struct
@@ -246,6 +263,7 @@ assert unframe(message) == b'hello'
 
 ## Version Notes
 
+- **Python 3.13+**: `repr()` of a `Struct` shows its format, O(m)
 - **Python 3.14+**: Added the `F` and `D` format characters for complex numbers
 - **Python 3.15+**: `Struct.format` returns the stored string instead of building a new one, O(1)
 - **All Python 3**: Native mode (`@`, the default) uses the platform's sizes and alignment; the
