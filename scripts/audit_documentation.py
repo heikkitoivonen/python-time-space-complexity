@@ -507,6 +507,7 @@ DUNDER_MODULES = {
     "sys.monitoring",
     "sysconfig",
     "syslog",
+    "tempfile",
     "builtins",
 }
 # A class's own row prices its construction, and __annotate__ is annotation metadata.

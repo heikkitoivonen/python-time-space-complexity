@@ -35,6 +35,15 @@ Measurement scope:
   once. `NamedTemporaryFile()` is visible in its directory while open and gone
   after `close()`; `delete=False` keeps it; `delete_on_close=False` (3.12+)
   keeps it through `close()` and removes it at the end of the `with` block.
+* A `NamedTemporaryFile` enters as itself and refuses to once closed, is gone
+  after a block that raises, reads attributes from the underlying file, and
+  is not an iterator: `iter()` makes a new generator each time, and two of
+  them share the file's position. Dropping an open one removes it, or keeps
+  it with `delete=False`; that warns on 3.14+ and not before. With
+  `delete_on_close=False` a file that was only closed is removed when it is
+  dropped, without a warning. A saved `write` method keeps a dropped one
+  open and on disk until the method goes too. Its `repr()` includes
+  the underlying file's on 3.14+ and not before.
 * Writing 8 MiB to a `NamedTemporaryFile` peaks under 256 KiB of traced
   allocation in binary mode and above 8 MiB in text mode, which encodes the
   string first; the same binary write to a `SpooledTemporaryFile` below its
@@ -56,15 +65,31 @@ Measurement scope:
   straddle the `TMP_MAX` boundary.
 * `SpooledTemporaryFile` is an `io.IOBase` with `readable()`, `seekable()`,
   `writable()` and `read1()`.
+* Iterating a `SpooledTemporaryFile` creates no file, and `iter()` is the
+  in-memory buffer, not the object; each `next()` makes one `readline()` call.
+  With a loop over three lines suspended after the first, `rollover()`,
+  `fileno()` and `truncate(size)` leave a binary loop reading the old buffer;
+  in text mode each raises `OSError` and the contents read back empty, unless
+  `seek(0)` came first. It enters as itself and refuses to once
+  closed, closes when the block raises, and warns when dropped unclosed,
+  whether or not it has rolled over.
 * `TemporaryDirectory` cleanup over trees of 10 and 1,000 files in 1 and 10
   subdirectories is counted: one `os.unlink` per file and one `os.rmdir` per
-  directory, the root included. It runs when the `with` block raises, a
-  second `cleanup()` does nothing, collecting the object removes the tree
-  with a `ResourceWarning`, and `delete=False` (3.12+) leaves the tree
-  through exit and garbage collection. A tree holding a file inside a
+  directory, the root included, and collecting the object without a cleanup
+  makes the same calls and gives a `ResourceWarning`. It runs when the `with`
+  block raises, and a second `cleanup()` does nothing unless the path has
+  been recreated. An interpreter that ends with an uncleaned directory
+  removes it and warns. `delete=False` (3.12+) makes no removal call at the
+  end of the block, and leaves the tree through garbage collection and
+  interpreter exit without a warning. A tree holding a file inside a
   read-only subdirectory defeats plain `shutil.rmtree` and is removed by
   `cleanup()`. An `OSError` from removing the root is raised by default and
   swallowed with `ignore_cleanup_errors=True`, leaving the empty root.
+* Entering a `TemporaryDirectory` returns the very object in `name`, and
+  after a cleanup returns it again without recreating the directory. Its
+  `repr()` is the same before and after the directory is removed.
+* `SpooledTemporaryFile[bytes]` and `TemporaryDirectory[str]` are
+  `types.GenericAlias` objects.
 * Every fenced Python block runs in its own subprocess with `TMPDIR` set to
   its own working directory, which is asserted empty afterwards; a mutated
   assertion in one block is asserted to fail.
@@ -81,9 +106,11 @@ Not settled here:
 * Windows behaviour is category D. `NamedTemporaryFile` opens with
   `O_TEMPORARY` when `delete` and `delete_on_close` are both true, so the
   path cannot be reopened while the file is open, and `TemporaryFile` is
-  `NamedTemporaryFile`. Those tests are guarded on `sys.platform == "win32"`
-  and are skipped by every run this project performs; the POSIX tests that
-  reopen a path or expect an empty directory are guarded the other way.
+  `NamedTemporaryFile`. Those tests are guarded on `sys.platform == "win32"`,
+  so only the Windows CI job runs them; the POSIX tests that reopen a path or
+  expect an empty directory are guarded the other way.
+* Path length is not varied: the page treats a path as an O(1) string, which
+  `TemporaryDirectory.__repr__()` and every creation copy.
 * `TemporaryFile()` drawing no name needs a filesystem that supports
   `O_TMPFILE`; the test uses pytest's `tmp_path`, and other filesystems take
   the fallback that the second test pins.
@@ -108,6 +135,8 @@ import sys
 import tempfile
 import textwrap
 import tracemalloc
+import types
+import warnings
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -139,6 +168,20 @@ def writelines_rolls_over_mid_iteration() -> bool:
     """3.12.10+, 3.13.3+ and 3.14 check `max_size` after each line."""
     version = sys.version_info[:3]
     return (3, 12, 10) <= version < (3, 13) or (3, 13, 3) <= version < (3, 14) or version >= (3, 14)
+
+
+def messages_when_dropped(make: Callable[[], Any]) -> list[str]:
+    """The ResourceWarnings tempfile gives when the only reference goes."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        make()
+        gc.collect()
+    return [
+        str(warning.message)
+        for warning in caught
+        if issubclass(warning.category, ResourceWarning)
+        and str(warning.message).startswith(("Implicitly cleaning up", "Unclosed file"))
+    ]
 
 
 class ScriptedNames:
@@ -433,7 +476,9 @@ class TestTemporaryFileNeedsNoName:
 
         assert scripted.drawn == 1
 
-    @pytest.mark.skipif(sys.platform != "win32", reason="Windows-only aliasing")
+    @pytest.mark.skipif(
+        sys.platform != "win32", reason="POSIX can unlink a file that is still open"
+    )
     def test_on_windows_it_is_named_temporary_file(self) -> None:
         assert tempfile.TemporaryFile is tempfile.NamedTemporaryFile
 
@@ -500,6 +545,90 @@ class TestNamedTemporaryFileLivesOnDisk:
     def test_on_windows_o_temporary_blocks_a_second_opener(self, tmp_path: pathlib.Path) -> None:
         with tempfile.NamedTemporaryFile(dir=tmp_path) as f, pytest.raises(PermissionError):
             open(f.name, "rb").close()  # noqa: SIM115
+
+
+class TestNamedTemporaryFileWrapsTheFile:
+    """`NamedTemporaryFile.__getattr__`, `__iter__`, `__enter__`, `__exit__`
+    and dropping one | O(1): each is the underlying file's operation, except
+    that entering returns the wrapper and closing removes the path."""
+
+    def test_other_attributes_come_from_the_file(self, tmp_path: pathlib.Path) -> None:
+        with tempfile.NamedTemporaryFile(dir=tmp_path) as f:
+            f.write(b"data")
+
+            assert f.mode == f.file.mode
+            assert f.tell() == f.file.tell() == 4
+            with pytest.raises(AttributeError):
+                _ = f.no_such_attribute  # type: ignore[attr-defined]
+
+    def test_iterating_makes_a_generator_on_the_shared_position(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        with tempfile.NamedTemporaryFile(dir=tmp_path) as named:
+            f: Any = named  # typeshed declares a __next__() the wrapper does not have
+            f.write(b"a\nb\nc\n")
+            f.seek(2)
+
+            first, second = iter(f), iter(f)
+
+            assert isinstance(first, types.GeneratorType)
+            assert first is not second
+            assert f.tell() == 2, "making the generators read something"
+            assert next(first) == b"b\n"
+            assert next(second) == b"c\n"
+            with pytest.raises(TypeError, match="not an iterator"):
+                next(f)
+
+    def test_it_enters_as_itself_until_closed(self, tmp_path: pathlib.Path) -> None:
+        f = tempfile.NamedTemporaryFile(dir=tmp_path)
+        with f as entered:
+            assert entered is f
+
+        with pytest.raises(ValueError, match="closed file"):
+            f.__enter__()
+
+    def test_a_raising_block_still_removes_it(self, tmp_path: pathlib.Path) -> None:
+        with pytest.raises(RuntimeError), tempfile.NamedTemporaryFile(dir=tmp_path) as f:
+            raise RuntimeError
+
+        assert f.closed
+        assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.parametrize("delete", [True, False])
+    def test_dropping_an_open_one(self, delete: bool, tmp_path: pathlib.Path) -> None:
+        messages = messages_when_dropped(
+            lambda: tempfile.NamedTemporaryFile(dir=tmp_path, delete=delete)
+        )
+
+        assert len(list(tmp_path.iterdir())) == (0 if delete else 1)
+        assert len(messages) == (1 if sys.version_info >= (3, 14) else 0), messages
+
+    def test_a_saved_method_keeps_a_dropped_one_open(self, tmp_path: pathlib.Path) -> None:
+        write = tempfile.NamedTemporaryFile(dir=tmp_path).write
+        gc.collect()
+        assert write(b"data") == 4
+        assert len(list(tmp_path.iterdir())) == 1
+        held = [write]
+        del write
+
+        messages_when_dropped(held.clear)
+
+        assert list(tmp_path.iterdir()) == []
+
+    def test_the_repr_includes_the_files_from_3_14(self, tmp_path: pathlib.Path) -> None:
+        with tempfile.NamedTemporaryFile(dir=tmp_path) as f:
+            assert (repr(f.file) in repr(f)) is (sys.version_info >= (3, 14))
+
+    @pytest.mark.skipif(sys.version_info < (3, 12), reason="delete_on_close is 3.12+")
+    def test_dropping_a_closed_one_removes_what_close_kept(self, tmp_path: pathlib.Path) -> None:
+        f = tempfile.NamedTemporaryFile(dir=tmp_path, delete_on_close=False)  # type: ignore[call-overload]
+        f.close()
+        assert os.path.exists(f.name)
+        held = [f]
+        del f
+
+        assert messages_when_dropped(held.clear) == []
+        assert list(tmp_path.iterdir()) == []
 
 
 class TestSpooledTemporaryFileRollsOver:
@@ -653,6 +782,124 @@ class TestSpooledTemporaryFileRollsOver:
             assert spool.readinto(buffer) == 1 and buffer == b"c"
 
 
+ROLLOVERS: dict[str, Callable[[Any], object]] = {
+    "rollover": lambda spool: spool.rollover(),
+    "fileno": lambda spool: spool.fileno(),
+    "truncate": lambda spool: spool.truncate(6),
+}
+
+
+class TestSpooledTemporaryFileProtocols:
+    """`SpooledTemporaryFile.__iter__`, `__enter__`, `__exit__` and `__del__`
+    | O(1), `__next__` | O(k): none of them rolls over, and `__iter__` hands
+    out the current buffer, which a later rollover leaves behind."""
+
+    @staticmethod
+    def _three_lines(mode: str, tmp_path: pathlib.Path) -> Any:
+        # newline="\n" keeps the held text at six characters on Windows too.
+        newline = "\n" if mode == "w+" else None
+        spool: Any = tempfile.SpooledTemporaryFile(mode=mode, newline=newline, dir=str(tmp_path))
+        spool.write("a\nb\nc\n" if mode == "w+" else b"a\nb\nc\n")
+        spool.seek(0)
+        return spool
+
+    @pytest.mark.parametrize("mode", ["w+b", "w+"])
+    def test_iterating_does_not_roll_over(self, mode: str, tmp_path: pathlib.Path) -> None:
+        with self._three_lines(mode, tmp_path) as spool:
+            lines = iter(spool)
+
+            assert lines is not spool
+            assert iter(spool) is lines, "each iter() built a new object"
+            assert isinstance(lines, io.BytesIO if mode == "w+b" else io.TextIOWrapper)
+            assert spool.tell() == 0, "iter() read something"
+            assert len(list(lines)) == 3
+            assert spool.name is None
+            assert list(tmp_path.iterdir()) == []
+
+    def test_next_is_one_readline(self, tmp_path: pathlib.Path) -> None:
+        class Counting(tempfile.SpooledTemporaryFile):
+            calls = 0
+
+            def readline(self, *args: Any) -> Any:
+                self.calls += 1
+                return super().readline(*args)
+
+        with Counting(dir=str(tmp_path)) as counting:
+            spool: Any = counting  # typeshed declares no __next__() on it
+            spool.write(b"a\nb\n")
+            spool.seek(0)
+
+            assert next(spool) == b"a\n"
+            assert (spool.calls, spool.tell(), spool.name) == (1, 2, None)
+            spool.rollover()
+            assert next(spool) == b"b\n"
+            with pytest.raises(StopIteration):
+                next(spool)
+            assert spool.calls == 3
+
+    @pytest.mark.parametrize("force", sorted(ROLLOVERS))
+    def test_a_binary_loop_stays_on_the_old_buffer(
+        self, force: str, tmp_path: pathlib.Path
+    ) -> None:
+        with self._three_lines("w+b", tmp_path) as spool:
+            lines = iter(spool)
+            assert next(lines) == b"a\n"
+
+            ROLLOVERS[force](spool)
+            spool.seek(0)
+            spool.write(b"X\nY\nZ\n")
+
+            assert spool.name is not None
+            assert list(lines) == [b"b\n", b"c\n"], "the loop followed the rollover"
+
+    @pytest.mark.parametrize("force", sorted(ROLLOVERS))
+    @pytest.mark.parametrize("seek_first", [False, True])
+    def test_a_text_rollover_inside_a_loop_loses_the_data(
+        self, seek_first: bool, force: str, tmp_path: pathlib.Path
+    ) -> None:
+        with self._three_lines("w+", tmp_path) as spool:
+            assert next(iter(spool)) == "a\n"
+            if seek_first:
+                spool.seek(0)
+                ROLLOVERS[force](spool)
+            else:
+                with pytest.raises(OSError, match="telling position disabled"):
+                    ROLLOVERS[force](spool)
+
+            spool.seek(0)
+            assert spool.read() == ("a\nb\nc\n" if seek_first else "")
+
+    def test_it_enters_as_itself_until_closed(self, tmp_path: pathlib.Path) -> None:
+        spool = tempfile.SpooledTemporaryFile(dir=str(tmp_path))
+        with pytest.raises(RuntimeError), spool as entered:
+            assert entered is spool
+            raise RuntimeError
+
+        assert spool.closed
+        with pytest.raises(ValueError, match="closed file"):
+            spool.__enter__()
+
+    @pytest.mark.parametrize("rolled", [False, True])
+    def test_dropping_an_unclosed_one_warns(self, rolled: bool, tmp_path: pathlib.Path) -> None:
+        buffers: list[Any] = []
+
+        def make(close: bool) -> None:
+            spool = tempfile.SpooledTemporaryFile(dir=str(tmp_path))
+            buffers.append(iter(spool))
+            if rolled:
+                spool.rollover()
+            if close:
+                spool.close()
+
+        assert len(messages_when_dropped(lambda: make(close=False))) == 1
+        assert buffers[0].closed is not rolled, "only an unrolled spool still owns the buffer"
+        assert messages_when_dropped(lambda: make(close=True)) == []
+        assert list(tmp_path.iterdir()) == []
+
+    def test_subscripting_builds_an_alias(self) -> None:
+        assert isinstance(tempfile.SpooledTemporaryFile[bytes], types.GenericAlias)
+
+
 def build_tree(root: pathlib.Path, files: int, subdirectories: int) -> None:
     """`files` files spread over `subdirectories` nested directories."""
     directories = [root]
@@ -684,6 +931,52 @@ class TestTemporaryDirectoryCleanupWalksTheTree:
         assert unlinks.calls == files
         assert rmdirs.calls == subdirectories + 1
 
+    @pytest.mark.parametrize(("files", "subdirectories"), [(10, 1), (1_000, 10)])
+    def test_dropping_one_removes_every_entry_with_a_warning(
+        self,
+        files: int,
+        subdirectories: int,
+        tmp_path: pathlib.Path,
+        count: Callable[[str], Counter],
+    ) -> None:
+        directory = tempfile.TemporaryDirectory(dir=tmp_path)
+        build_tree(pathlib.Path(directory.name), files, subdirectories)
+        unlinks = count("unlink")
+        rmdirs = count("rmdir")
+
+        with pytest.warns(ResourceWarning, match="Implicitly cleaning up"):
+            del directory
+            gc.collect()
+
+        assert list(tmp_path.iterdir()) == []
+        assert unlinks.calls == files
+        assert rmdirs.calls == subdirectories + 1
+
+    @pytest.mark.parametrize("delete", [True, False])
+    def test_ending_the_process_with_one(self, delete: bool, tmp_path: pathlib.Path) -> None:
+        if not delete and sys.version_info < (3, 12):
+            pytest.skip("version: delete is 3.12+")
+        arguments = "dir='.'" if delete else "dir='.', delete=False"
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-W",
+                "always",
+                "-c",
+                f"import tempfile\nd = tempfile.TemporaryDirectory({arguments})\n"
+                "open(d.name + '/file', 'w').close()",
+            ],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            stdin=subprocess.DEVNULL,
+            check=True,
+        )
+
+        assert len(list(tmp_path.iterdir())) == (0 if delete else 1)
+        assert ("Implicitly cleaning up" in result.stderr) is delete, result.stderr
+
     def test_cleanup_runs_when_the_block_raises(self, tmp_path: pathlib.Path) -> None:
         with pytest.raises(RuntimeError), tempfile.TemporaryDirectory(dir=tmp_path) as name:
             (pathlib.Path(name) / "partial").touch()
@@ -702,31 +995,53 @@ class TestTemporaryDirectoryCleanupWalksTheTree:
 
         assert rmdirs.calls == 0
 
-    def test_collection_cleans_up_with_a_warning(self, tmp_path: pathlib.Path) -> None:
+    def test_a_second_cleanup_removes_a_recreated_path(self, tmp_path: pathlib.Path) -> None:
         directory = tempfile.TemporaryDirectory(dir=tmp_path)
-        (pathlib.Path(directory.name) / "file").touch()
+        directory.cleanup()
+        os.mkdir(directory.name)
 
-        with pytest.warns(ResourceWarning, match="Implicitly cleaning up"):
-            del directory
-            gc.collect()
+        directory.cleanup()
 
         assert list(tmp_path.iterdir()) == []
 
     def test_with_binds_the_name(self, tmp_path: pathlib.Path) -> None:
         directory = tempfile.TemporaryDirectory(dir=tmp_path)
         with directory as name:
-            assert name == directory.name
+            assert name is directory.name
             assert isinstance(name, str)
 
-    @pytest.mark.skipif(sys.version_info < (3, 12), reason="delete is 3.12+")
-    def test_delete_false_leaves_the_tree(self, tmp_path: pathlib.Path) -> None:
-        directory = tempfile.TemporaryDirectory(dir=tmp_path, delete=False)  # type: ignore[call-arg]
-        with directory as name:
-            (pathlib.Path(name) / "kept").touch()
-        del directory
-        gc.collect()
+        with directory as again:
+            assert again is name
+            assert not os.path.exists(name), "entering recreated the directory"
 
+    def test_the_repr_needs_no_directory(self, tmp_path: pathlib.Path) -> None:
+        directory = tempfile.TemporaryDirectory(dir=tmp_path)
+        before = repr(directory)
+        directory.cleanup()
+
+        assert before == repr(directory) == f"<TemporaryDirectory {directory.name!r}>"
+
+    def test_subscripting_builds_an_alias(self) -> None:
+        assert isinstance(tempfile.TemporaryDirectory[str], types.GenericAlias)
+
+    @pytest.mark.skipif(sys.version_info < (3, 12), reason="delete is 3.12+")
+    def test_delete_false_leaves_the_tree(
+        self, tmp_path: pathlib.Path, count: Callable[[str], Counter]
+    ) -> None:
+        unlinks = count("unlink")
+        rmdirs = count("rmdir")
+        names: list[str] = []
+
+        def make() -> None:
+            directory = tempfile.TemporaryDirectory(dir=tmp_path, delete=False)  # type: ignore[call-arg]
+            with directory as name:
+                (pathlib.Path(name) / "kept").touch()
+                names.append(name)
+
+        assert messages_when_dropped(make) == []
+        (name,) = names
         assert (pathlib.Path(name) / "kept").exists()
+        assert unlinks.calls == rmdirs.calls == 0
         shutil.rmtree(name)
 
     @pytest.mark.skipif(
