@@ -28,6 +28,8 @@ list scan.
 |-----------|------|-------|-------|
 | `filecmp.dircmp(a, b, ignore=None, hide=None, *, shallow=True)` | O(1) | O(1) | Nothing is listed or stat'ed yet; `shallow` is Python 3.13+ |
 | `dircmp.left`, `dircmp.right` | O(1) | O(1) | The two paths as given |
+| `filecmp.dircmp[str]`, `dircmp.__class_getitem__()` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
+| First read of a computed attribute, `dircmp.__getattr__(name)` | O(e log e + s) | O(e) | At worst; each attribute's own cost is in its row below. Any other missing name raises `AttributeError` in O(1), with nothing listed |
 | `dircmp.left_list`, `dircmp.right_list` | O(e log e) | O(e) | Lists and sorts both directories, filtered by `hide` and `ignore` |
 | `dircmp.common`, `dircmp.left_only`, `dircmp.right_only` | O(e log e) | O(e) | Computed together from the listing |
 | `dircmp.common_dirs`, `dircmp.common_files`, `dircmp.common_funny` | O(e log e) | O(e) | Adds two `os.stat` calls per common name |
@@ -41,7 +43,9 @@ list scan.
 
 Each `dircmp` attribute is computed on first access, together with the attributes it depends on,
 and stored: every later access is O(1). The bounds above include that dependency chain, so
-`same_files` on a fresh object lists, stats and compares.
+`same_files` on a fresh object lists, stats and compares. If a directory cannot be listed, the first
+read raises, but a second read of the same object can return an empty or partial result instead;
+build a new `dircmp` to retry.
 
 ## Comparing Files
 
@@ -145,7 +149,7 @@ with tempfile.TemporaryDirectory() as left, tempfile.TemporaryDirectory() as rig
 
 ### Lazy Attributes
 
-Building a `dircmp` records the two paths and nothing else, so it succeeds even for directories
+Building a `dircmp` records its arguments and reads nothing, so it succeeds even for directories
 that do not exist. Each attribute does its work the first time it is read: the name lists need
 one `os.listdir` per side, the file and directory split needs two `os.stat` calls per common
 name, and `same_files` and `diff_files` need one `cmp()` per common file. Read only what you use.
