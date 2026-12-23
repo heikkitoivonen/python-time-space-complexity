@@ -5,7 +5,7 @@ line is joined and dispatched once, a message is collected in pieces and
 joined, unstuffed and handed over once, and `data_size_limit` caps what one
 message can hold. The module exists on Python 3.11 only, so every runtime test
 takes the `smtpd` fixture, which skips from 3.12; availability itself is
-asserted on every version. The interpreter run here, 3.11.17, carries the same
+asserted on every version. The interpreter run here, 3.11.18, carries the same
 Lib/smtpd.py as v3.11.14.
 Channels are built on `socket.socketpair()` with a private map, so a test
 chooses exactly what arrives; the end-to-end tests run a real `smtplib`
@@ -37,6 +37,13 @@ Measurement scope:
 * `socket.getfqdn()` is counted: once per channel built, and not by
   `SMTPServer()`, which calls `socket.getaddrinfo()` once. `handle_accepted()`
   registers one `channel_class` instance in the server's map.
+* `repr()`: a server bound to port 0 on 127.0.0.1 shows `listening` and
+  `127.0.0.1:0`, not the port `getsockname()` gives, and the channel it
+  accepts shows `connected` and the client's own address and port; both hosts
+  are 127.0.0.1, so it is the port that tells them apart. A channel
+  whose host is 10,000 characters has a `repr()` 9,990 characters longer than
+  one whose host is 10; the time is not measured. The method is
+  `asyncore.dispatcher`'s on all four classes.
 * Commands: replies are read for a second greeting (`503`), `EHLO`'s
   extensions with and without a limit, `decode_data` and `SMTPUTF8`, `VRFY`
   (`252`), `EXPN` (`502`), `NOOP`, `HELP`, `DATA` without a recipient
@@ -96,7 +103,9 @@ Not settled here:
 * The deprecation in 3.6 and the removal in 3.12 come from the 3.11
   documentation and PEP 594; that the import warning starts at 3.10 is read
   from Lib/smtpd.py at v3.9.0 and v3.10.0, neither of them supported.
-* The page-scoped audit, run on 3.11, reports no missing names. Its
+* The page-scoped audit, run on 3.11, reports no missing names. It counts
+  the inherited `__repr__()` once, with `asyncore.dispatcher`'s, so it does
+  not notice if this page's row goes. Its
   classification list holds the channel methods and limits the page prices,
   and these, which the page leaves out: the command-line entry point
   (`usage()`, `parseargs()`, `Options` and its attributes), the `Devnull`
@@ -566,6 +575,39 @@ class TestConnections:
         finally:
             close_all(channels)
             theirs.close()
+
+    def test_repr_shows_the_given_address_and_the_clients(self, smtpd: Any) -> None:
+        channels: dict[int, Any] = {}
+        server = smtpd.SMTPServer(("127.0.0.1", 0), None, map=channels)
+        try:
+            address = server.socket.getsockname()
+            assert address[1] != 0
+            with socket.create_connection(address, timeout=30) as client:
+                loop(channels)
+                [channel] = [each for each in channels.values() if each is not server]
+                port = client.getsockname()[1]
+                assert repr(server) == (
+                    f"<smtpd.SMTPServer listening 127.0.0.1:0 at {id(server):#x}>"
+                )
+                assert repr(channel) == (
+                    f"<smtpd.SMTPChannel connected 127.0.0.1:{port} at {id(channel):#x}>"
+                )
+        finally:
+            close_all(channels)
+
+    def test_repr_is_the_dispatchers_and_grows_with_the_address(
+        self, smtpd: Any, session: Callable[..., Session]
+    ) -> None:
+        inherited = sys.modules["asyncore"].dispatcher.__repr__
+        for cls in (smtpd.SMTPServer, smtpd.SMTPChannel, smtpd.DebuggingServer, smtpd.PureProxy):
+            assert cls.__repr__ is inherited
+
+        channel = session().channel
+        lengths = []
+        for size in (10, 10_000):
+            channel.addr = ("x" * size, 80)
+            lengths.append(len(repr(channel)))
+        assert lengths[1] - lengths[0] == 10_000 - 10
 
     def test_utf8_and_decode_data_together_raise(self, smtpd: Any) -> None:
         with pytest.raises(ValueError, match="cannot"):
