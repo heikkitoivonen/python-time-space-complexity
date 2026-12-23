@@ -442,6 +442,7 @@ DUNDER_MODULES = {
     "pickle",
     "pickletools",
     "pipes",
+    "pkgutil",
     "platform",
     "plistlib",
     "poplib",
