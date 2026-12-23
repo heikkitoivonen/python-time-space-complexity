@@ -796,7 +796,9 @@ def test_official_json_inventory_limits_the_actionable_list(
     expected = {name for name in manifest["apis"] if name == "json" or name.startswith("json.")}
     actionable = {item["name"] for page in report["pages"] for item in page["missing"]}
     assert len(expected) == 19
-    assert actionable == expected
+    # The dunders of a DUNDER_MODULES module are actionable without being in the inventory.
+    assert actionable - expected == {"json.JSONDecodeError.__reduce__"}
+    assert expected <= actionable
     assert "json.JSONDecoder.raw_decode" in actionable
     assert "json.JSONEncoder.iterencode" in actionable
     assert "json.tool" in actionable
