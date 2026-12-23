@@ -42,8 +42,9 @@ descriptor is an integer or any object with a `fileno()` method.
 | `epoll.modify(fd, eventmask)` | O(1) | O(1) | `FileNotFoundError` if not registered |
 | `epoll.unregister(fd)` | O(1) | O(1) | `FileNotFoundError` if not registered |
 | `epoll.poll(timeout=None, maxevents=-1)` | O(k) | O(e) | The kernel returns only ready descriptors. `maxevents=-1` means a buffer of `FD_SETSIZE - 1` (1023 on Linux), so at most that many events per call. `timeout` is in seconds |
-| `epoll.close()`, leaving a `with` block | O(n) | O(1) | Releases the epoll descriptor; the registered files stay open |
-| `epoll.closed`, `epoll.fileno()` | O(1) | O(1) | Once closed, `fileno()`, `poll()` and the registration methods raise `ValueError` |
+| `with ep:`, `epoll.__enter__()` | O(1) | O(1) | Returns the epoll object itself; `ValueError` if it is closed |
+| `epoll.close()`, leaving a `with` block, `epoll.__exit__(exc_type=None, exc_value=None, exc_tb=None)` | O(n) | O(1) | Releases the epoll descriptor; the registered files stay open. Leaving the block closes it even when the block raises, and lets the exception propagate. An epoll object dropped without closing releases its descriptor with no `ResourceWarning` |
+| `epoll.closed`, `epoll.fileno()`, `epoll.__getattribute__(name)` | O(1) | O(1) | Once closed, `fileno()`, `poll()` and the registration methods raise `ValueError` |
 
 ### devpoll
 
@@ -66,7 +67,8 @@ descriptor is an integer or any object with a `fileno()` method.
 | `kqueue.closed`, `kqueue.fileno()` | O(1) | O(1) | |
 | `select.kevent(ident, filter=KQ_FILTER_READ, flags=KQ_EV_ADD, fflags=0, data=0, udata=0)` | O(1) | O(1) | One change or one returned event |
 | `kevent.ident`, `kevent.filter`, `kevent.flags`, `kevent.fflags`, `kevent.data`, `kevent.udata` | O(1) | O(1) | |
-| Comparing two `kevent` objects | O(1) | O(1) | By their fields |
+| `a == b`, `a != b`, `a < b`, `a <= b`, `a > b`, `a >= b`, `kevent.__eq__(other)`, `kevent.__ne__(other)`, `kevent.__lt__(other)`, `kevent.__le__(other)`, `kevent.__gt__(other)`, `kevent.__ge__(other)` | O(1) | O(1) | By `ident`, then `filter`, `flags`, `fflags`, `data` and `udata` |
+| `repr(event)`, `kevent.__repr__()` | O(1) | O(1) | |
 
 ### Constants and exceptions
 
@@ -77,7 +79,7 @@ descriptor is an integer or any object with a `fileno()` method.
 | `select.EPOLL_CLOEXEC` | O(1) | O(1) | The one nonzero value `epoll(flags=...)` accepts; it changes nothing, as epoll descriptors are always close-on-exec |
 | `select.KQ_FILTER_*`, `select.KQ_EV_*`, `select.KQ_NOTE_*` | O(1) | O(1) | Filter, flag and note values for `kevent` |
 | `select.PIPE_BUF` | O(1) | O(1) | Bytes that can be written to a pipe without blocking once it is reported writable; at least 512 |
-| `select.error` | O(1) | O(1) | An alias of `OSError` |
+| `select.error` | O(1) | O(1) | Another name for `OSError`, which the [exceptions](../builtins/exceptions.md) page prices |
 
 ## Waiting with select()
 
