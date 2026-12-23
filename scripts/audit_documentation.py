@@ -439,6 +439,7 @@ DUNDER_MODULES = {
     "pathlib",
     "pathlib.types",
     "pdb",
+    "pickle",
     "pickletools",
     "pipes",
     "platform",

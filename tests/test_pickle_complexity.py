@@ -62,8 +62,37 @@ Measurement scope:
   a read-only `memoryview` over a `bytearray` passed in. In band, and with a
   callback that returns `True`, the pickle is longer than the buffer, and
   protocol 4 raises `PicklingError`. `raw()` is a `memoryview`
-  over the same object, and `raw()` after `release()` raises `ValueError`;
-  wrapping a 10,000,000-byte buffer peaks under 5 KB.
+  over the same object; after `release()`, `raw()`, `memoryview()` and pickling
+  at protocol 5, in band or out of band, raise `ValueError`;
+  wrapping a 10,000,000-byte buffer peaks under 5 KB, and so does taking a
+  `memoryview` of the wrapper. That view exposes the wrapped object, keeps the
+  format and shape of an `array.array`, where `raw()` gives bytes, and still
+  reads and writes the `bytearray` after `PickleBuffer.release()`. On 3.12+
+  `__buffer__(0)` returns such a view, `__release_buffer__()` refuses it, an
+  unrelated view and a released one with `ValueError`, and `view.release()` lets
+  the `bytearray` resize.
+* `sys.getsizeof()` of a `Pickler`: at least 1,500 pointers larger after 2,000
+  strings than after none, unchanged by `clear_memo()` and by the length of one
+  string (10 or 1,000,000 characters). A new pickler is over 4,000 bytes larger
+  than one that has dumped `None`. Read from inside a protocol 2 `dump()` of
+  300,000 ints it passes 1,000,000 bytes, and drops under 1,000 after. A timing
+  test has it cost under 8x more with 200,000 strings in the memo than with
+  2,000 (a walk predicts 64x or more, by the table's growth).
+* `sys.getsizeof()` of an `Unpickler` grows by at least 1,900 pointers over
+  2,000 strings, is the same for one string of 10 or 1,000,000 characters, and
+  counts `encoding`, `errors` and a protocol 0 persistent ID a character for a
+  byte. Protocols 0-3 leave a line behind after a pickled function and protocol
+  4 and 5 leave none. A timing test has IDs of 100,000, 1,000,000 and 10,000,000
+  characters cost between 3x and 50x per 10x step.
+* Attributes: `Pickler.persistent_id` and `Unpickler.persistent_load` assigned on
+  an instance are read back by identity and called by the next `dump()` or
+  `load()`; from 3.13 this holds in a subclass that defines the method too, and
+  deleting them restores the class's method. The 3.13+ dunders are called
+  directly for the same results. Assigning another pickler's or unpickler's
+  `memo` copies it: clearing the source leaves the copy. The target's
+  `getsizeof()` and the traced peak of the assignment are each more than 20x
+  larger for 200,000 strings than for 2,000, and a pickler's table is copied at
+  the same size after `clear_memo()` has emptied it.
 * A structure nested 200,000 lists deep raises `RecursionError` on
   `dumps()`; 3.14 raised at 50,000 and not at 10,000 on aarch64.
 * Constants and exceptions by value and by `issubclass`: `DEFAULT_PROTOCOL`
@@ -90,6 +119,14 @@ Not settled here:
 * Protocols 0 and 1 write an int in decimal; beyond
   `sys.get_int_max_str_digits()` digits that raises `ValueError`, so the
   quadratic conversion is bounded by the limit and is not measured.
+* `O(1)` for `__getattribute__()`, `__setattr__()` and `__delattr__()` is read
+  from Modules/_pickle.c: they compare the name with one string and otherwise
+  use the generic lookup, whose cost is not varied. Clearing the replaced memo
+  when `memo` is assigned is read from the same file and is not timed. A dict
+  assigned to `memo` is not covered: `Unpickler.memo` resizes by the largest key.
+* Before 3.13, an instance's `persistent_id` or `persistent_load` is ignored when
+  a subclass defines the method, and deleting one from a plain `Pickler` or
+  `Unpickler` raises `TypeError`; the page does not state either.
 * Non-contiguous buffers, and the ID `persistent_id` returns (which is
   written without being passed back to it), are not covered.
 * `find_class`, `persistent_id` and `persistent_load` as O(1) per call
@@ -102,20 +139,25 @@ Not settled here:
   pickle is not covered.
 * `load()` from a file is not measured for memory beyond the rebuilt
   objects; read-ahead and buffering of the file are not varied.
-* Not documented on the page: `Pickler.bin`, `Pickler.memo`,
-  `Unpickler.memo`, `pickle.compatible_formats`, `pickle.encode_long`,
-  `pickle.decode_long` and `pickle.whichmodule`, which are not part of the
-  documented API, the opcode constants, and the pure-Python `_Pickler` and
+* `Pickler.memo` and `Unpickler.memo`, which are not part of the documented
+  API, are named on the page only for the cost of assigning them.
+* `Pickler.reducer_override` is a hook a subclass defines; no class in the
+  module has it, so the audit lists it as documented but unresolved.
+* Not documented on the page: `Pickler.bin`, `pickle.compatible_formats`,
+  `pickle.encode_long`, `pickle.decode_long` and `pickle.whichmodule`, which
+  are not part of the documented API, the opcode constants, and the pure-Python `_Pickler` and
   `_Unpickler`.
 """
 
 from __future__ import annotations
 
+import array
 import gc
 import io
 import pathlib
 import pickle
 import re
+import struct
 import subprocess
 import sys
 import textwrap
@@ -129,6 +171,7 @@ import pytest
 
 PAGE = pathlib.Path(__file__).parent.parent / "docs" / "stdlib" / "pickle.md"
 EXPECTED_BLOCKS = 13
+POINTER = struct.calcsize("P")
 
 
 def best_ns(func: Callable[[], Any], repeats: int = 5) -> float:
@@ -664,8 +707,306 @@ class TestPickleBuffer:
 
         buffer.release()
 
+        for use in (
+            buffer.raw,
+            lambda: memoryview(buffer),
+            lambda: pickle.dumps(buffer, protocol=5),
+            lambda: pickle.dumps(buffer, protocol=5, buffer_callback=[].append),
+        ):
+            with pytest.raises(ValueError, match="released"):
+                use()
+
+    def test_a_view_shares_the_wrapped_memory_and_outlives_release(self) -> None:
+        payload = bytearray(10_000_000)
+        buffer = pickle.PickleBuffer(payload)
+        views: list[memoryview] = []
+
+        peak = peak_bytes(lambda: views.append(memoryview(buffer)))
+        buffer.release()
+        view = views[0]
+        view[0] = 7
+        payload[1] = 8
+
+        assert peak < 5_000
+        assert view.obj is payload
+        assert payload[0] == 7
+        assert view[1] == 8
+        with pytest.raises(BufferError):
+            payload.append(1)
+        view.release()
+        payload.append(1)
+
+    def test_a_view_keeps_the_format_and_shape_that_raw_drops(self) -> None:
+        buffer = pickle.PickleBuffer(array.array("d", [1.0, 2.0, 3.0]))
+
+        view, raw = memoryview(buffer), buffer.raw()
+
+        assert (view.format, view.shape) == ("d", (3,))
+        assert (raw.format, raw.shape) == ("B", (view.nbytes,))
+
+    @pytest.mark.skipif(sys.version_info < (3, 12), reason="__buffer__ was added in 3.12")
+    def test_release_buffer_refuses_the_view_buffer_returned(self) -> None:
+        payload = bytearray(10)
+        buffer: Any = pickle.PickleBuffer(payload)
+
+        view = buffer.__buffer__(0)
+        assert isinstance(view, memoryview)
+        assert view.obj is payload
+        for refused in (view, memoryview(b"")):
+            with pytest.raises(ValueError, match="not this object"):
+                buffer.__release_buffer__(refused)
+        assert len(view) == 10, "the refused view is still open"
+
+        buffer.release()
         with pytest.raises(ValueError, match="released"):
-            buffer.raw()
+            buffer.__buffer__(0)
+        with pytest.raises(BufferError):
+            payload.append(1)
+        view.release()
+        with pytest.raises(ValueError, match="not this object"):
+            buffer.__release_buffer__(view)
+        payload.append(1)
+
+
+def dumped(obj: Any, protocol: int = 5) -> pickle.Pickler:
+    """A pickler that has written `obj` to a sink that keeps nothing."""
+    pickler = pickle.Pickler(NullSink(), protocol=protocol)
+    pickler.dump(obj)
+    return pickler
+
+
+def loaded(obj: Any, protocol: int = 5) -> pickle.Unpickler:
+    """An unpickler that has read `obj` back."""
+    unpickler = pickle.Unpickler(io.BytesIO(pickle.dumps(obj, protocol=protocol)))
+    unpickler.load()
+    return unpickler
+
+
+def loaded_id(length: int) -> pickle.Unpickler:
+    """An unpickler whose last text line is a persistent ID of `length` characters."""
+
+    class ById(pickle.Pickler):
+        def persistent_id(self, obj: Any) -> Any:
+            return "x" * length
+
+    class FromId(pickle.Unpickler):
+        def persistent_load(self, pid: Any) -> Any:
+            return len(pid)
+
+    buffer = io.BytesIO()
+    ById(buffer, protocol=0).dump(None)
+    unpickler = FromId(io.BytesIO(buffer.getvalue()))
+    assert unpickler.load() == length
+    return unpickler
+
+
+class TestSizeof:
+    """`Pickler.__sizeof__()` | O(1): the memo's table and the output buffer.
+    `Unpickler.__sizeof__()` | O(t): the memo's table and the text it keeps."""
+
+    def test_a_pickler_counts_a_memo_table_that_clearing_keeps(self) -> None:
+        empty, full = dumped(None), dumped(strings(2_000))
+        size = sys.getsizeof(full)
+
+        full.clear_memo()
+
+        assert size >= sys.getsizeof(empty) + 1_500 * POINTER
+        assert len(full.memo.copy()) == 0
+        assert sys.getsizeof(full) == size
+
+    def test_neither_counts_the_objects(self) -> None:
+        assert sys.getsizeof(dumped("x" * 10)) == sys.getsizeof(dumped("x" * 1_000_000))
+        assert sys.getsizeof(loaded("x" * 10)) == sys.getsizeof(loaded("x" * 1_000_000))
+
+    def test_a_pickler_counts_output_until_it_is_written(self) -> None:
+        new = pickle.Pickler(NullSink())
+        assert sys.getsizeof(new) > sys.getsizeof(dumped(None)) + 4_000
+        sizes: list[int] = []
+
+        class Watching(pickle.Pickler):
+            def persistent_id(self, obj: Any) -> Any:
+                if obj == 299_999:
+                    sizes.append(sys.getsizeof(self))
+                return None
+
+        pickler = Watching(NullSink(), protocol=2)
+        pickler.dump(list(range(300_000)))
+
+        assert len(sizes) == 1
+        assert sizes[0] > 1_000_000
+        assert sys.getsizeof(pickler) < 1_000
+
+    @pytest.mark.timing
+    def test_a_pickler_does_not_walk_its_memo(self) -> None:
+        few, many = dumped(strings(2_000)), dumped(strings(200_000))
+        assert sys.getsizeof(many) > sys.getsizeof(few) * 50
+
+        def cost(pickler: pickle.Pickler) -> float:
+            return best_ns(lambda: [pickler.__sizeof__() for _ in range(10_000)])
+
+        small, large = cost(few), cost(many)
+
+        assert large < small * 8, f"100x the memo: {small} -> {large} ns"
+
+    def test_an_unpickler_counts_its_memo_table(self) -> None:
+        small, large = loaded(None), loaded(strings(2_000))
+
+        assert sys.getsizeof(large) >= sys.getsizeof(small) + 1_900 * POINTER
+
+    def test_an_unpickler_counts_the_text_it_keeps(self) -> None:
+        def built(**names: Any) -> int:
+            return sys.getsizeof(pickle.Unpickler(io.BytesIO(), **names))
+
+        assert built(encoding="x" * 1_010) == built(encoding="x" * 10) + 1_000
+        assert built(errors="x" * 1_010) == built(errors="x" * 10) + 1_000
+        assert sys.getsizeof(loaded_id(1_010)) == sys.getsizeof(loaded_id(10)) + 1_000
+
+    @pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+    def test_protocols_4_and_later_leave_no_text_line(self, protocol: int) -> None:
+        unread = sys.getsizeof(pickle.Unpickler(io.BytesIO()))
+
+        kept = sys.getsizeof(loaded(len, protocol)) - unread
+
+        assert (kept == 0) if protocol >= 4 else (0 < kept <= len("len\n\0")), kept
+
+    @pytest.mark.timing
+    def test_an_unpickler_scans_the_last_text_line(self) -> None:
+        sizes = (100_000, 1_000_000, 10_000_000)
+        unpicklers = [loaded_id(size) for size in sizes]
+
+        durations = [
+            best_ns(lambda u=u: [u.__sizeof__() for _ in range(5)], 10)  # type: ignore[misc]
+            for u in unpicklers
+        ]
+
+        steps = [durations[i + 1] / durations[i] for i in range(2)]
+        assert all(3 < step < 50 for step in steps), f"10x steps: {steps} ({durations} ns)"
+
+
+class CountingPickler(pickle.Pickler):
+    calls = 0
+
+    def persistent_id(self, obj: Any) -> Any:
+        type(self).calls += 1
+        return None
+
+
+class CountingUnpickler(pickle.Unpickler):
+    calls = 0
+
+    def persistent_load(self, pid: Any) -> Any:
+        type(self).calls += 1
+        return "class"
+
+
+def stream_with_ids(count: int) -> io.BytesIO:
+    """`count` pickles, one after another, each a single persistent ID."""
+
+    class ById(pickle.Pickler):
+        def persistent_id(self, obj: Any) -> Any:
+            return "id"
+
+    buffer = io.BytesIO()
+    for _ in range(count):
+        ById(buffer).dump(None)
+    buffer.seek(0)
+    return buffer
+
+
+class TestAttributes:
+    """`__getattribute__`, `__setattr__` and `__delattr__` | O(1), and O(m) to
+    assign another `memo`."""
+
+    def test_an_assigned_hook_is_read_back_and_called(self) -> None:
+        seen: list[Any] = []
+
+        def hook(obj: Any) -> Any:
+            seen.append(obj)
+            return None
+
+        pickler: Any = pickle.Pickler(NullSink())
+        pickler.persistent_id = hook
+        unpickler: Any = pickle.Unpickler(stream_with_ids(1))
+        unpickler.persistent_load = hook
+
+        assert pickler.persistent_id is hook
+        assert unpickler.persistent_load is hook
+        pickler.dump(2_000)
+        unpickler.load()
+        assert seen == [2_000, "id"]
+
+    @pytest.mark.skipif(
+        sys.version_info < (3, 13), reason="the attribute dunders were added in 3.13"
+    )
+    def test_deleting_an_assigned_hook_restores_the_class_method(self) -> None:
+        assigned: list[Any] = []
+        hook = assigned.append
+        CountingPickler.calls = CountingUnpickler.calls = 0
+        pickler: Any = CountingPickler(NullSink())
+        unpickler: Any = CountingUnpickler(stream_with_ids(2))
+
+        cls: Any
+        for target, name, run in (
+            (pickler, "persistent_id", lambda: pickler.dump(2_000)),
+            (unpickler, "persistent_load", unpickler.load),
+        ):
+            cls = vars(pickle)["Pickler" if target is pickler else "Unpickler"]
+            cls.__setattr__(target, name, hook)
+            assert cls.__getattribute__(target, name) is hook
+            run()
+            assert (len(assigned), type(target).calls) == (1, 0)
+            cls.__delattr__(target, name)
+            assert cls.__getattribute__(target, name).__func__ is getattr(type(target), name)
+            run()
+            assert (len(assigned), type(target).calls) == (1, 1)
+            assigned.clear()
+
+    @pytest.mark.parametrize("cls", [pickle.Pickler, pickle.Unpickler])
+    @pytest.mark.parametrize("name", ["__getattribute__", "__setattr__", "__delattr__"])
+    def test_the_attribute_dunders_are_inherited_before_3_13(self, cls: type, name: str) -> None:
+        inherited = getattr(cls, name) is getattr(object, name)
+
+        assert inherited == (sys.version_info < (3, 13))
+
+    def test_assigning_a_memo_copies_it(self) -> None:
+        source: Any = dumped(strings(2_000))
+        target: Any = pickle.Pickler(NullSink())
+
+        target.memo = source.memo
+        source.clear_memo()
+
+        assert len(source.memo.copy()) == 0
+        assert len(target.memo.copy()) == 2_001
+
+        reader: Any = loaded(strings(2_000))
+        other: Any = pickle.Unpickler(io.BytesIO())
+        other.memo = reader.memo
+        reader.memo.clear()
+        assert len(reader.memo.copy()) == 0
+        assert len(other.memo.copy()) == 2_001
+
+    @pytest.mark.parametrize("build", [dumped, loaded])
+    def test_a_copied_memo_grows_with_its_entries(self, build: Callable[[Any], Any]) -> None:
+        few, many, target = build(strings(2_000)), build(strings(200_000)), build(None)
+
+        def assign(source: Any) -> None:
+            target.memo = source.memo
+
+        small, small_size = peak_bytes(lambda: assign(few)), sys.getsizeof(target)
+        large, large_size = peak_bytes(lambda: assign(many)), sys.getsizeof(target)
+
+        assert large > small * 20, f"100x the memo: {small} -> {large}"
+        assert large > 200_000 * POINTER
+        assert large_size > small_size * 20, f"100x the memo: {small_size} -> {large_size}"
+
+    def test_an_emptied_memo_is_copied_at_its_full_size(self) -> None:
+        source, target = dumped(strings(200_000)), dumped(None)
+        source.clear_memo()
+
+        target.memo = source.memo
+
+        assert len(target.memo.copy()) == 0
+        assert sys.getsizeof(target) == sys.getsizeof(source) > 200_000 * POINTER
 
 
 class TestConstantsAndExceptions:

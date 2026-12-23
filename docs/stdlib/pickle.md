@@ -38,6 +38,9 @@ wrote; a hand-crafted pickle can cost more, and can run arbitrary code anyway.
 | `Pickler.dispatch_table` | O(1) | O(1) | A per-pickler mapping from type to reduction function, used instead of `copyreg.dispatch_table` |
 | `Pickler.reducer_override(obj)` | O(1) per call | O(1) | Called once for each object not yet in the memo, except `None`, booleans and exact ints, floats, strings, bytes, bytearrays, lists, tuples, dicts, sets, frozensets and `PickleBuffer` objects |
 | `Pickler.fast` | O(1) | O(1) | Deprecated. Turns the memo off: a shared object is written once per reference, comes back as separate copies, and a cycle raises `ValueError` |
+| `pickler.name`, `Pickler.__getattribute__(name)` | O(1) | O(1) | `Pickler.__getattribute__()` is Python 3.13+; earlier versions inherit `object`'s |
+| `pickler.name = value`, `Pickler.__setattr__(name, value)`, `del pickler.name`, `Pickler.__delattr__(name)` | O(1); O(m) to assign another pickler's `memo` | O(1); O(m) to assign another pickler's `memo` | m = the most entries the memo copied in and the one it replaces have held. Both dunders are Python 3.13+, where deleting an assigned `persistent_id` brings back the class's method |
+| `sys.getsizeof(pickler)`, `Pickler.__sizeof__()` | O(1) | O(1) | Counts the memo's table, which `clear_memo()` empties but does not shrink, and the output buffer until `dump()` hands it to the file; not the objects the memo keeps alive |
 
 ### Unpickler
 
@@ -47,6 +50,9 @@ wrote; a hand-crafted pickle can cost more, and can run arbitrary code anyway.
 | `Unpickler.load()` | O(b) | O(b) | As `pickle.load` |
 | `Unpickler.find_class(module, name)` | O(1) per call | O(1) | Called at most once for each distinct class or function the pickle names, not once per instance, unless it was written with `Pickler.fast`; imports `module` when it is not loaded yet |
 | `Unpickler.persistent_load(pid)` | O(1) per call | O(1) | Called once for each persistent ID in the pickle |
+| `unpickler.name`, `Unpickler.__getattribute__(name)` | O(1) | O(1) | `Unpickler.__getattribute__()` is Python 3.13+; earlier versions inherit `object`'s |
+| `unpickler.name = value`, `Unpickler.__setattr__(name, value)`, `del unpickler.name`, `Unpickler.__delattr__(name)` | O(1); O(m) to assign another unpickler's `memo` | O(1); O(m) to assign another unpickler's `memo` | m = the most entries the memo copied in and the one it replaces have held. Both dunders are Python 3.13+, where deleting an assigned `persistent_load` brings back the class's method |
+| `sys.getsizeof(unpickler)`, `Unpickler.__sizeof__()` | O(t) | O(1) | t = the length of `encoding`, `errors` and the last text line read, which protocols 4+ do not write. Counts the memo's table, not the objects rebuilt or the input |
 
 ### PickleBuffer
 
@@ -54,7 +60,9 @@ wrote; a hand-crafted pickle can cost more, and can run arbitrary code anyway.
 |-----------|------|-------|-------|
 | `pickle.PickleBuffer(buffer)` | O(1) | O(1) | Wraps any buffer without copying it |
 | `PickleBuffer.raw()` | O(1) | O(1) | A `memoryview` of the same memory |
-| `PickleBuffer.release()` | O(1) | O(1) | Releases the underlying buffer; `raw()` then raises `ValueError` |
+| `PickleBuffer.release()` | O(1) | O(1) | Releases the underlying buffer; `raw()` and `memoryview()` then raise `ValueError` |
+| `memoryview(pb)`, `PickleBuffer.__buffer__(flags)` | O(1) | O(1) | Shares the wrapped object's memory; `memoryview(pb)` keeps its format and shape. The view stays valid after `PickleBuffer.release()`. `PickleBuffer.__buffer__()` is Python 3.12+ |
+| `PickleBuffer.__release_buffer__(view)` | O(1) | O(1) | Python 3.12+. Raises `ValueError` even for a view `PickleBuffer.__buffer__()` returned, because the wrapped object exported it; use `view.release()` |
 | Pickling a `PickleBuffer` with `buffer_callback` (protocol 5) | O(1) | O(1) | When the callback returns a false value such as `None`, the buffer is handed to it instead of copied; `loads(..., buffers=...)` rebuilds from the objects passed in without copying them |
 | Pickling a `PickleBuffer` in band (protocol 5) | O(b) | O(b) | Copied into the pickle like `bytes`, so its bytes count in b; protocols below 5 raise `PicklingError` |
 
