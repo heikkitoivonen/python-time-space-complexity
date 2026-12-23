@@ -49,13 +49,16 @@ the input.
 | `bz2.open(filename, mode='rb', compresslevel=9, encoding=None, errors=None, newline=None)` | O(1) | O(1) | Reads and writes nothing yet; text modes wrap the `BZ2File` in `io.TextIOWrapper` |
 | `bz2.BZ2File(filename, mode='r', *, compresslevel=9)` | O(1) | O(1) | Binary only; closes `filename` on `close()` only if it opened it |
 | `BZ2File.read(size=-1)`, `BZ2File.read1(size=-1)`, `BZ2File.readinto(b)` | O(r + B) | O(r) | A read that reaches a new block decompresses the whole block first; `read()` with no size is O(m). Concatenated streams are read in turn |
-| `BZ2File.readline(size=-1)`, `BZ2File.readlines(size=-1)`, iterating a `BZ2File` | O(r + B) | O(r) | |
+| `iter(f)`, `BZ2File.__iter__()` | O(1) | O(1) | Returns the file itself; raises `ValueError` once it is closed |
+| `BZ2File.readline(size=-1)`, `BZ2File.readlines(size=-1)`, `next(f)`, `BZ2File.__next__()`, iterating a `BZ2File` | O(r + B) | O(r) | `next()` returns one line, so r is that line's length |
 | `BZ2File.peek(n=0)` | O(B) | O(1) | Returns what is buffered, decompressing more only when nothing is; the size argument is ignored |
 | `BZ2File.seek(offset, whence=io.SEEK_SET)` | O(k + B) | O(1) | Emulated by decompressing: forward from the current position, or from the start of the file for a backward seek past the read buffer. The first `SEEK_END` decompresses to the end to learn the size, which is then kept |
 | `BZ2File.tell()` | O(1) | O(1) | Uncompressed position |
 | `BZ2File.write(data)`, `BZ2File.writelines(seq)` | O(c + B) | O(c + B) | c counts every item of `seq`. Output reaches the file only as blocks fill |
 | `BZ2File.flush()` | O(1) | O(1) | Writes nothing: the last block reaches the file only on `close()` |
-| `BZ2File.close()` | O(B) | O(B) | In write mode compresses the last block and ends the stream |
+| `with bz2.BZ2File(...) as f`, `BZ2File.__enter__()` | O(1) | O(1) | Returns the file itself; raises `ValueError` once it is closed |
+| `BZ2File.close()`, `BZ2File.__exit__(exc_type, exc_value, traceback)` | O(B) | O(B) | In write mode compresses the last block and ends the stream. Leaving a `with` block calls `close()` and does not suppress an exception |
+| `BZ2File.__del__()` | O(B) | O(B) | A file collected while still open calls `close()`, so a written stream is still ended; an error from that `close()` is not raised |
 | `BZ2File.mode`, `BZ2File.name`, `BZ2File.closed`, `BZ2File.fileno()`, `BZ2File.readable()`, `BZ2File.writable()`, `BZ2File.seekable()` | O(1) | O(1) | `mode` is `'rb'` or `'wb'`; `name` is the underlying file's. `mode` and `name` are Python 3.13+ |
 
 ## Blocks Are the Unit of Work

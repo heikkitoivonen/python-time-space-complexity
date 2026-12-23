@@ -244,6 +244,9 @@ DUNDER_MODULES = {
     "base64",
     "bdb",
     "binascii",
+    "binhex",
+    "bisect",
+    "bz2",
     "csv",
     "builtins",
 }
