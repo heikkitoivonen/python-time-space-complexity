@@ -18,7 +18,15 @@ Measurement scope:
   call scans. After one warm-up call, which is where 3.14 compiles the base
   class's pattern, substitution calls `re.compile` zero times; a subclass
   has a compiled `pattern` in its own `__dict__` as soon as its class
-  statement has run.
+  statement has run. A recorded `re.compile` sees exactly one call per class
+  statement, holding the subclass's own `delimiter` and `idpattern` or the
+  `pattern` string it assigns, and none when the class is then used. A fresh
+  interpreter finds the base class's `pattern` compiled on import before 3.14
+  and, from 3.14, only after a first `substitute()`, not after `Template()`.
+  A compiled `pattern` is kept by identity from 3.13.15 and 3.14.7 and raises
+  `ValueError` before.
+  Class statements whose `idpattern` is 200, 2,000 and 20,000 literal characters,
+  with `re`'s cache purged first, cost between 3x and 30x per 10x step.
 * `substitute()` holds one placeholder while the literal text goes from
   10,000 to 100,000 to 1,000,000 characters: each 10x step costs between 3x
   and 30x in time, excluding both a constant and a quadratic scan, and the
@@ -62,7 +70,18 @@ Measurement scope:
   asserted to call its expressions once each and a value's `__format__`,
   `__str__` and `__repr__` never, while a field nested in the format spec is
   formatted once. `+` of two interpolation-free templates whose strings grow
-  from 10,000 to 1,000,000 characters peaks 20x-300x higher.
+  from 10,000 to 1,000,000 characters peaks 20x-300x higher, and the result
+  holds both operands' interpolations by identity. `iter()` over 20,000
+  interpolations peaks under 5 KB and gives an independent iterator per call.
+* `repr()` of a `templatelib.Template` (3.14+) is asserted by output, calls
+  each value's `__repr__` once and its `__format__` never, and costs between
+  3x and 30x per 10x step over 100, 1,000 and 10,000 interpolations. A
+  value whose `repr()` grows from 1,000 to 100,000 characters grows the peak
+  of both types' `repr()` 20x-300x. `Template.__reduce__()` returns the stored
+  tuples and `Interpolation.__reduce__()` the stored value, by identity; both
+  types round-trip at every pickle protocol, and `copy.copy()` of 200 and of
+  20,000 interpolations peaks 20x-300x higher. Two evaluations of one literal
+  are unequal, and both types take `==` and `hash()` from `object`.
 * Every fenced Python block runs in its own subprocess. Blocks that use
   `string.templatelib` or t-string syntax run only on 3.14+; the skipped
   count is asserted per version. A mutated assertion is asserted to fail.
@@ -75,14 +94,20 @@ Not settled here:
 * That `Formatter.get_field()` is O(k) in the field name is read from
   Lib/string.py's loop over `_string.formatter_field_name_split()`; the test
   counts lookups, not characters.
-* Placeholder names are short ASCII identifiers throughout; long names, the
-  `braced` form at scale and non-default `idpattern` values are not varied.
+* The class statement's O(d) is timed on literal characters only. The
+  expressions that cost `re.compile()` more than that are measured by the
+  tests of docs/stdlib/re.md and the pages it links.
+* Every template scanned here has short ASCII placeholder names; scans of long
+  names, of the `braced` form at scale and with a non-default `idpattern` are
+  not measured.
 """
 
 from __future__ import annotations
 
+import copy
 import importlib
 import pathlib
+import pickle
 import re
 import string
 import subprocess
@@ -90,6 +115,7 @@ import sys
 import textwrap
 import time
 import tracemalloc
+import types
 from collections.abc import Callable
 from itertools import pairwise
 from string import Formatter, Template
@@ -98,8 +124,13 @@ from typing import Any
 import pytest
 
 PAGE = pathlib.Path(__file__).parent.parent / "docs" / "stdlib" / "string.md"
-EXPECTED_BLOCKS = 12
-TEMPLATELIB_BLOCKS = 2  # blocks that need 3.14+
+EXPECTED_BLOCKS = 13
+TEMPLATELIB_BLOCKS = 3  # blocks that need 3.14+
+
+# A `Template` subclass may assign a compiled `pattern` from 3.13.15 and 3.14.7.
+KEEPS_COMPILED_PATTERN = sys.version_info >= (3, 14, 7) or (
+    (3, 13, 15) <= sys.version_info < (3, 14)
+)
 
 needs_314 = pytest.mark.skipif(sys.version_info < (3, 14), reason="added in 3.14")
 
@@ -230,12 +261,101 @@ class TestTemplateParsesNothingUntilUsed:
         assert Template("$a $b").safe_substitute(a=1) == "1 $b"
         assert Percent("%a").substitute(a=2) == "2"
 
+    def test_when_the_base_pattern_is_compiled(self) -> None:
+        """A fresh interpreter, since any earlier use here has compiled it."""
+        source = textwrap.dedent(
+            """
+            import re, string
+            before = isinstance(string.Template.__dict__["pattern"], re.Pattern)
+            template = string.Template("$a")
+            built = isinstance(string.Template.__dict__["pattern"], re.Pattern)
+            template.substitute(a=1)
+            after = isinstance(string.Template.__dict__["pattern"], re.Pattern)
+            print(before, built, after)
+            """
+        )
+
+        result = subprocess.run(
+            [sys.executable, "-c", source], capture_output=True, text=True, timeout=120, check=True
+        )
+
+        compiled_on_import = sys.version_info < (3, 14)
+        assert result.stdout.split() == [str(compiled_on_import)] * 2 + ["True"]
+
     def test_the_class_attributes_have_their_documented_defaults(self) -> None:
         assert Template.delimiter == "$"
         assert Template.braceidpattern is None
         assert Template.pattern is Template.pattern
         assert Template.flags == re.IGNORECASE
         assert re.fullmatch(Template.idpattern, "name_1")
+
+
+class TestSubclassingCompilesThePattern:
+    """`class Sub(string.Template)`, `Template.__init_subclass__()` | O(d) |
+    O(d): one compile per class statement, before any use of the class."""
+
+    @staticmethod
+    def record_compiles(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+        compiled: list[Any] = []
+        compile_pattern = re.compile
+
+        def record(pattern: Any, flags: Any = 0) -> Any:
+            compiled.append(pattern)
+            return compile_pattern(pattern, flags)
+
+        monkeypatch.setattr(re, "compile", record)
+        return compiled
+
+    def test_the_class_statement_compiles_once_and_use_never(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        compiled = self.record_compiles(monkeypatch)
+
+        class Percent(Template):
+            delimiter = "%"
+            idpattern = "[a-z]+"
+            braceidpattern = "[A-Z]+"
+
+        assert len(compiled) == 1
+        assert all(part in compiled[0] for part in ("%", "[a-z]+", "[A-Z]+"))
+        assert Percent("%a").substitute(a=1) == "1"
+        assert len(compiled) == 1
+
+    def test_an_assigned_pattern_string_is_what_is_compiled(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        compiled = self.record_compiles(monkeypatch)
+        source = r"%(?:(?P<escaped>%)|(?P<named>\w+)|<(?P<braced>\w+)>|(?P<invalid>))"
+
+        class Assigned(Template):
+            pattern = source  # type: ignore[assignment]
+
+        assert compiled == [source]
+        assert Assigned("%<a> %b").substitute(a=1, b=2) == "1 2"
+        assert compiled == [source]
+
+    def test_a_compiled_pattern_is_kept_or_refused(self) -> None:
+        kept = re.compile(r"%(?:(?P<escaped>%)|(?P<named>\w+)|<(?P<braced>\w+)>|(?P<invalid>))")
+
+        if KEEPS_COMPILED_PATTERN:
+            subclass = type("Compiled", (Template,), {"pattern": kept})
+            assert subclass.__dict__["pattern"] is kept
+        else:
+            with pytest.raises(ValueError, match="compiled pattern"):
+                type("Compiled", (Template,), {"pattern": kept})
+
+    @pytest.mark.timing
+    def test_ten_times_the_pattern_costs_about_ten_times(self) -> None:
+        def define(idpattern: str) -> None:
+            re.purge()  # or every run after the first is a cache hit
+            type("Sub", (Template,), {"idpattern": idpattern})
+
+        durations = [
+            best_ns(lambda p="a" * size: define(p), repeats=15)  # type: ignore[misc]
+            for size in (200, 2_000, 20_000)
+        ]
+
+        assert_linear_steps(durations, "subclassing Template")
 
 
 class TestSubstitutionScansEveryCall:
@@ -593,6 +713,20 @@ class TestTemplatelib:
 
         assert peak < 5_000, f"iterating 20,000 interpolations peaked at {peak} bytes"
 
+    def test_iter_returns_a_new_lazy_iterator(self) -> None:
+        Template = _templatelib("Template")
+        fields = self.interpolations(20_000)
+        template = Template(*fields)
+        iter(template)
+
+        peak = peak_bytes(lambda: iter(template))
+        first, second = iter(template), iter(template)
+
+        assert peak < 5_000, f"iter() over 20,000 interpolations peaked at {peak} bytes"
+        assert next(first) is fields[0]
+        assert next(first) is fields[1]
+        assert next(second) is fields[0]
+
     def test_iteration_skips_empty_strings(self) -> None:
         Interpolation, Template = _templatelib("Interpolation", "Template")
 
@@ -612,6 +746,135 @@ class TestTemplatelib:
 
         with pytest.raises(TypeError, match="can only concatenate"):
             Template("a") + "b"  # type: ignore[operator]
+        with pytest.raises(TypeError, match="can only concatenate"):
+            "b" + Template("a")  # type: ignore[operator]
+        with pytest.raises(TypeError, match="can only concatenate"):
+            Template("a").__add__("b")
+
+    def test_adding_joins_the_strings_that_meet_and_keeps_the_rest(self) -> None:
+        Interpolation, Template = _templatelib("Interpolation", "Template")
+        one, two = Interpolation(1, "a"), Interpolation(2, "b")
+        left, right = Template("x", one, "y"), Template("z", two)
+
+        combined = left + right
+
+        assert combined.strings == ("x", "yz", "")
+        assert combined.interpolations[0] is one
+        assert combined.interpolations[1] is two
+        assert (left.strings, right.strings) == (("x", "y"), ("z", ""))
+
+    def test_repr_shows_the_parts_and_renders_nothing(self) -> None:
+        Interpolation, Template = _templatelib("Interpolation", "Template")
+        events: list[str] = []
+
+        class Loud:
+            def __repr__(self) -> str:
+                events.append("repr")
+                return "LOUD"
+
+            def __format__(self, spec: str) -> str:
+                events.append("format")
+                return "loud"
+
+        field = Interpolation(Loud(), "name", "s", ">6")
+        template = Template("Hello ", field, "!")
+
+        assert repr(field) == "Interpolation(LOUD, 'name', 's', '>6')"
+        assert events == ["repr"]
+        assert repr(template) == (
+            "Template(strings=('Hello ', '!'), "
+            "interpolations=(Interpolation(LOUD, 'name', 's', '>6'),))"
+        )
+        assert events == ["repr"] * 2
+        assert str(template) == repr(template)
+        assert "format" not in events
+
+    def test_the_repr_peak_grows_with_the_value(self) -> None:
+        Interpolation, Template = _templatelib("Interpolation", "Template")
+
+        for build in (Interpolation, lambda value: Template(Interpolation(value))):
+            peaks = []
+            for size in (1_000, 100_000):
+                target = build("y" * size)
+                assert "y" * size in repr(target)
+                peaks.append(peak_bytes(lambda t=target: repr(t)))  # type: ignore[misc]
+
+            assert peaks[0] * 20 < peaks[1] < peaks[0] * 300, f"100x the value: {peaks}"
+
+    @pytest.mark.timing
+    def test_ten_times_the_parts_costs_repr_about_ten_times(self) -> None:
+        Template = _templatelib("Template")
+        templates = [Template(*self.interpolations(count)) for count in (100, 1_000, 10_000)]
+
+        durations = [best_ns(lambda t=t: repr(t), repeats=15) for t in templates]  # type: ignore[misc]
+
+        assert_linear_steps(durations, "repr(template)")
+
+    def test_reduce_holds_the_stored_objects(self) -> None:
+        Interpolation, Template = _templatelib("Interpolation", "Template")
+        value = [1]
+        field = Interpolation(value, "v", "r", ">3")
+        template = Template("a", field)
+
+        _, (strings, interpolations) = template.__reduce__()
+        cls, arguments = field.__reduce__()
+
+        assert strings is template.strings
+        assert interpolations is template.interpolations
+        assert cls is Interpolation
+        assert arguments == (value, "v", "r", ">3")
+        assert arguments[0] is value
+
+    def test_pickling_pickles_the_values(self) -> None:
+        Interpolation, Template = _templatelib("Interpolation", "Template")
+        field = Interpolation([1], "v", "r", ">3")
+        template = Template("a", field, field, "b")
+
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            for original in (field, template):
+                restored = pickle.loads(pickle.dumps(original, protocol))
+                assert type(restored) is type(original)
+                assert repr(restored) == repr(original)
+        for original in (Interpolation(lambda: 1), Template(field, Interpolation(lambda: 1))):
+            with pytest.raises((pickle.PicklingError, AttributeError)):
+                pickle.dumps(original)
+
+    def test_a_copy_is_a_new_template_of_the_same_interpolations(self) -> None:
+        Template = _templatelib("Template")
+
+        peaks = []
+        for count in (200, 20_000):
+            template = Template(*self.interpolations(count))
+            copied = copy.copy(template)
+            assert copied is not template
+            assert copied.strings == template.strings
+            assert all(
+                mine is theirs
+                for mine, theirs in zip(copied.interpolations, template.interpolations, strict=True)
+            )
+            peaks.append(peak_bytes(lambda t=template: copy.copy(t)))  # type: ignore[misc]
+
+        assert peaks[0] * 20 < peaks[1] < peaks[0] * 300, f"100x the interpolations: {peaks}"
+
+    def test_both_types_compare_and_hash_by_identity(self) -> None:
+        Interpolation, Template = _templatelib("Interpolation", "Template")
+
+        evaluate = eval("lambda value: t'a {value}'")
+        first, second = evaluate([1]), evaluate([1])
+
+        assert first != second
+        assert first.interpolations[0] != second.interpolations[0]
+        assert first in {first}  # hashable, though the list it holds is not
+        for cls in (Interpolation, Template):
+            assert cls.__eq__ is object.__eq__
+            assert cls.__hash__ is object.__hash__
+
+    def test_subscripting_gives_a_generic_alias(self) -> None:
+        for cls in _templatelib("Interpolation", "Template"):
+            alias = cls[int]
+
+            assert isinstance(alias, types.GenericAlias)
+            assert (alias.__origin__, alias.__args__) == (cls, (int,))
 
     def test_interpolation_stores_its_arguments(self) -> None:
         Interpolation = _templatelib("Interpolation")
@@ -720,7 +983,7 @@ def _blocks() -> list[tuple[int, str]]:
 
 
 def _minimum_version(source: str) -> tuple[int, int]:
-    if "templatelib" in source:
+    if "templatelib" in source or re.search(r"\bt['\"]", source):  # or a t-string literal
         return (3, 14)
     return (3, 11)
 

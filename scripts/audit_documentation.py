@@ -496,6 +496,9 @@ DUNDER_MODULES = {
     "ssl",
     "stat",
     "statistics",
+    "string",
+    "string.templatelib",
+    "stringprep",
     "builtins",
 }
 # A class's own row prices its construction, and __annotate__ is annotation metadata.
