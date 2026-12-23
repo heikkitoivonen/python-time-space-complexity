@@ -11,7 +11,8 @@ one draw the size of a sequence length, which fits a machine word.
 
 Size variables: n = bytes requested; w = bits in an integer, the bound given
 to `randbelow()` or the width asked of `randbits()`; m = bytes in the second
-value given to `compare_digest()`.
+value given to `compare_digest()`; c = classes in the MRO of a `SystemRandom`
+subclass.
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
@@ -22,6 +23,8 @@ value given to `compare_digest()`.
 | `randbelow(n)` | O(w) expected | O(w) | w = bits in n. Draws w bits and draws again while the result is n or more; two rounds expected at worst, when n is a power of two |
 | `choice(seq)` | O(1) expected | O(1) | One `randbelow(len(seq))` and one index lookup, so O(1) only where the length and the lookup are |
 | `SystemRandom()` | O(1) | O(1) | The generator behind every function here, with the full [`random`](random.md) API at the same costs. `seed()` does nothing and `getstate()` raises |
+| `copy.copy(source)`, `copy.deepcopy(source)`, `pickle.dumps(source)`, `SystemRandom.__reduce__()`, `SystemRandom.__getstate__()`, `SystemRandom.__setstate__(state)` | O(1) | O(1) | Raise `NotImplementedError`: a [`SystemRandom`](random.md#systemrandom) has no state to copy or pickle. Pickling `secrets.choice` or `secrets.randbits` raises it too, since each is a method of one |
+| `class Source(secrets.SystemRandom): ...`, `SystemRandom.__init_subclass__()` | O(c) | O(1) | Runs once per subclass, to pick whether integers are drawn from `getrandbits()` or `random()`, as for any [`Random` subclass](random.md#subclassing-random) |
 | `compare_digest(a, b)` | O(m) | O(1) | [`hmac.compare_digest()`](hmac.md): every byte of b is compared whether or not an earlier one differed, or the lengths |
 | `DEFAULT_ENTROPY` | — | — | 32, the bytes a token function draws when called without a size |
 

@@ -33,6 +33,13 @@ Measurement scope:
 * `SystemRandom` is asserted to be the instance every module function is
   bound to, its `random()` a 7-byte draw, its `seed()` a no-op that leaves
   the next tokens independent, and its `getstate()` a `NotImplementedError`.
+  Pickling the instance, `secrets.choice` or `secrets.randbits` raises the
+  same error at every protocol, where `secrets.randbelow` and the token
+  functions, which are plain functions, pickle by name.
+* `SystemRandom.__init_subclass__()` is observed through the draws of
+  `choice()` and `randrange()` over 100 values, recorded apart: one byte a
+  draw on a subclass that overrides nothing or both methods, seven where only
+  `random()` is overridden.
 * `compare_digest()` is asserted to be `hmac.compare_digest`. Its length term
   is a timing test, 1,024x the bytes costing more than 100x, and the length
   that counts is the second argument's: a 16-byte first argument against a
@@ -50,6 +57,10 @@ Measurement scope:
 
 Not settled here:
 
+* `copy.copy()`, `copy.deepcopy()` and the three pickle methods called on a
+  `SystemRandom`, and the walk of the MRO that `__init_subclass__()` makes,
+  are tested in tests/test_random_complexity.py: `secrets.SystemRandom` is
+  asserted here to be `random.SystemRandom`.
 * That `compare_digest()` leaks nothing through timing is a property of the
   C implementation's design, stated in the official documentation. The
   position test above shows the cost is not proportional to the match
@@ -60,6 +71,7 @@ from __future__ import annotations
 
 import hmac
 import pathlib
+import pickle
 import random
 import re
 import secrets
@@ -314,6 +326,45 @@ class TestSystemRandom:
         assert draws == [32, 32]
         with pytest.raises(NotImplementedError):
             generator.getstate()
+
+    @pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+    def test_the_bound_methods_do_not_pickle(self, protocol: int) -> None:
+        generator = secrets.choice.__self__  # type: ignore[attr-defined]
+        for refused in (generator, secrets.choice, secrets.randbits):
+            with pytest.raises(NotImplementedError, match="does not have state"):
+                pickle.dumps(refused, protocol)
+
+        for function in (
+            secrets.randbelow,
+            secrets.token_bytes,
+            secrets.token_hex,
+            secrets.token_urlsafe,
+        ):
+            assert pickle.loads(pickle.dumps(function, protocol)) is function
+
+    def test_a_subclass_picks_where_integers_come_from(self, draws: list[int]) -> None:
+        """`getrandbits()` draws one byte below 100 and `random()` draws seven."""
+
+        class Plain(secrets.SystemRandom):
+            pass
+
+        class Floats(secrets.SystemRandom):
+            def random(self) -> float:
+                return super().random()
+
+        class Both(secrets.SystemRandom):
+            def random(self) -> float:
+                return super().random()
+
+            def getrandbits(self, k: int) -> int:
+                return super().getrandbits(k)
+
+        for kind, size in ((Plain, 1), (Floats, 7), (Both, 1)):
+            source = kind()
+            for operation in (lambda s: s.choice(range(100)), lambda s: s.randrange(100)):
+                draws.clear()
+                assert operation(source) in range(100)
+                assert set(draws) == {size}, kind.__name__
 
 
 class TestCompareDigest:
