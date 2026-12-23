@@ -62,7 +62,18 @@ Measurement scope:
 * `NormalDist` has two slots and no `__dict__`; `samples(s)` returns s
   floats and its peak grows more than 50x from s = 1,000 to s = 100,000;
   `quantiles(q)` returns q - 1 values. The O(1) methods, properties and
-  operators are asserted by their results.
+  operators are asserted by their results. Its five properties refuse
+  assignment.
+* The `NormalDist` operators are called through the operator and through each
+  dunder. Every result is a new object and leaves its operands unchanged.
+  Adding and subtracting a 3-4 pair of standard deviations both give 5, and
+  a constant changes only the mean. Multiplying or dividing two instances, and
+  dividing a constant by one, raise `TypeError`; the class has no
+  `__rtruediv__`. Equality and hashing are asserted to follow both
+  parameters, and an instance is unequal to the tuple of its parameters. A
+  copy, a deep copy and a pickle at every protocol are new objects with both
+  parameters, and `__getstate__()` returns them as a tuple that
+  `__setstate__()` restores.
 * Every fenced Python block runs in its own subprocess; the ranked
   correlation block needs 3.12 and the kde block 3.13. A mutated assertion in
   one block is asserted to fail.
@@ -80,6 +91,13 @@ Not settled here:
   inverse CDF by Newton-Raphson iteration to a fixed tolerance. The loop
   has no iteration cap; that its count does not depend on n is read from
   Lib/statistics.py, and the count is not measured.
+* The `NormalDist` operators, comparison, hash, repr and state methods do a
+  fixed number of float operations in Lib/statistics.py; their O(1) is read
+  from there and not timed. Constants are varied over ints, floats and a
+  `Fraction`, not over the size of the constant.
+* The named-tuple dunders of `LinearRegression`. The class is absent from the
+  official API inventory, so the audit does not ask for them, and the page
+  does not price them.
 * `NormalDist.inv_cdf()` is a fixed rational approximation (Wichura AS241),
   read from source; its O(1) is not timed.
 * Input order is varied only for the sorting functions; the streaming
@@ -95,7 +113,9 @@ Not settled here:
 
 from __future__ import annotations
 
+import copy
 import pathlib
+import pickle
 import random
 import re
 import statistics
@@ -578,23 +598,151 @@ class TestNormalDist:
         assert round(dist.pdf(100), 5) == 0.0266
         assert dist.overlap(dist) == 1.0
 
-    def test_the_operators_return_new_distributions(self) -> None:
-        a = statistics.NormalDist(10, 3)
-        b = statistics.NormalDist(20, 4)
+    @pytest.mark.parametrize("name", ["mean", "median", "mode", "stdev", "variance"])
+    def test_the_properties_are_read_only(self, name: str) -> None:
+        dist = statistics.NormalDist(100, 15)
 
-        assert a + b == statistics.NormalDist(30, 5)
-        assert b - a == statistics.NormalDist(10, 5)
-        assert a * 2 == 2 * a == statistics.NormalDist(20, 6)
-        assert a / 2 == statistics.NormalDist(5, 1.5)
-        assert -a == statistics.NormalDist(-10, 3)
-        assert +a == a and +a is not a
-        assert a + 1 == statistics.NormalDist(11, 3)
+        with pytest.raises(AttributeError):
+            setattr(dist, name, 1.0)
+
+        assert (dist.mean, dist.stdev) == (100.0, 15.0)
 
     def test_from_samples_fits_the_data(self) -> None:
         fitted = statistics.NormalDist.from_samples([2, 4, 4, 4, 5, 5, 7, 9])
 
         assert fitted.mean == 5.0
         assert round(fitted.stdev, 6) == round(statistics.stdev([2, 4, 4, 4, 5, 5, 7, 9]), 6)
+
+
+def parameters(dist: statistics.NormalDist) -> tuple[float, float]:
+    return dist.mean, dist.stdev
+
+
+# Typed as Any so the tests can hand the operators operands typeshed rejects.
+ANY_DIST: Any = statistics.NormalDist
+
+OPERATIONS: dict[str, tuple[Callable[[Any, Any], Any], tuple[float, float]]] = {
+    "a + b": (lambda a, b: a + b, (30.0, 5.0)),
+    "a - b": (lambda a, b: a - b, (-10.0, 5.0)),
+    "a + 7": (lambda a, b: a + 7, (17.0, 3.0)),
+    "7 + a": (lambda a, b: 7 + a, (17.0, 3.0)),
+    "a - 7": (lambda a, b: a - 7, (3.0, 3.0)),
+    "7 - a": (lambda a, b: 7 - a, (-3.0, 3.0)),
+    "a + Fraction": (lambda a, b: a + Fraction(1, 2), (10.5, 3.0)),
+    "a * -2": (lambda a, b: a * -2, (-20.0, 6.0)),
+    "-2 * a": (lambda a, b: -2 * a, (-20.0, 6.0)),
+    "a / -2.0": (lambda a, b: a / -2.0, (-5.0, 1.5)),
+    "+a": (lambda a, b: +a, (10.0, 3.0)),
+    "-a": (lambda a, b: -a, (-10.0, 3.0)),
+    "__add__": (lambda a, b: a.__add__(b), (30.0, 5.0)),
+    "__radd__": (lambda a, b: a.__radd__(7), (17.0, 3.0)),
+    "__sub__": (lambda a, b: a.__sub__(b), (-10.0, 5.0)),
+    "__rsub__": (lambda a, b: a.__rsub__(7), (-3.0, 3.0)),
+    "__mul__": (lambda a, b: a.__mul__(-2), (-20.0, 6.0)),
+    "__rmul__": (lambda a, b: a.__rmul__(-2), (-20.0, 6.0)),
+    "__truediv__": (lambda a, b: a.__truediv__(-2), (-5.0, 1.5)),
+    "__pos__": (lambda a, b: a.__pos__(), (10.0, 3.0)),
+    "__neg__": (lambda a, b: a.__neg__(), (-10.0, 3.0)),
+}
+
+
+class TestNormalDistOperators:
+    """`+` and `-` change only the mean for a constant and add the variances of
+    two distributions; `*` and `/` rescale by a constant and refuse a second
+    distribution. Each returns a new `NormalDist`."""
+
+    @pytest.mark.parametrize("name", sorted(OPERATIONS))
+    def test_each_returns_a_new_distribution(self, name: str) -> None:
+        operation, expected = OPERATIONS[name]
+        a, b = ANY_DIST(10, 3), ANY_DIST(20, 4)
+
+        result = operation(a, b)
+
+        assert type(result) is statistics.NormalDist
+        assert parameters(result) == expected
+        assert result is not a and result is not b
+        assert (parameters(a), parameters(b)) == ((10.0, 3.0), (20.0, 4.0))
+
+    def test_operands_are_treated_as_independent(self) -> None:
+        a = ANY_DIST(10, 3)
+
+        # A variable minus itself is exactly 0; two independent ones are not.
+        assert (a - a).mean == 0.0
+        assert (a - a).variance == pytest.approx(18.0)
+        assert (a + a).variance == pytest.approx(18.0)
+        assert (2 * a).variance == 36.0
+
+    @pytest.mark.parametrize(
+        "operation",
+        [lambda a, b: a * b, lambda a, b: a / b, lambda a, b: 2 / a],
+        ids=["a * b", "a / b", "2 / a"],
+    )
+    def test_products_and_quotients_of_distributions_are_refused(
+        self, operation: Callable[[Any, Any], Any]
+    ) -> None:
+        with pytest.raises(TypeError):
+            operation(ANY_DIST(10, 3), ANY_DIST(20, 4))
+
+        assert not hasattr(statistics.NormalDist, "__rtruediv__")
+
+
+class TestNormalDistValueSemantics:
+    """`==` and `hash()` follow the mean and standard deviation; a copy or a
+    pickle carries both."""
+
+    def test_equality_compares_both_parameters(self) -> None:
+        dist = ANY_DIST(10, 3)
+
+        assert dist == ANY_DIST(10, 3)
+        assert dist != ANY_DIST(11, 3)
+        assert dist != ANY_DIST(10, 4)
+        assert dist.__eq__(ANY_DIST(10, 3)) is True
+
+    def test_a_tuple_of_the_parameters_is_never_equal(self) -> None:
+        dist = ANY_DIST(10, 3)
+
+        assert dist != (10.0, 3.0)
+        assert dist.__eq__((10.0, 3.0)) is NotImplemented
+
+    def test_the_hash_follows_both_parameters(self) -> None:
+        dist = ANY_DIST(10, 3)
+
+        assert hash(dist) == dist.__hash__() == hash(ANY_DIST(10, 3))
+        assert hash(dist) != hash(ANY_DIST(11, 3))
+        assert hash(dist) != hash(ANY_DIST(10, 4))
+
+    def test_the_repr_names_both_parameters(self) -> None:
+        dist = ANY_DIST(10, 3)
+
+        assert repr(dist) == dist.__repr__() == "NormalDist(mu=10.0, sigma=3.0)"
+
+    @pytest.mark.parametrize("copier", [copy.copy, copy.deepcopy])
+    def test_a_copy_is_a_new_object_with_both_parameters(
+        self, copier: Callable[[Any], Any]
+    ) -> None:
+        dist = ANY_DIST(10, 3)
+
+        copied = copier(dist)
+
+        assert copied is not dist
+        assert copied == dist
+
+    @pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+    def test_a_pickle_keeps_both_parameters(self, protocol: int) -> None:
+        dist = ANY_DIST(10, 3)
+
+        loaded = pickle.loads(pickle.dumps(dist, protocol))
+
+        assert loaded is not dist
+        assert loaded == dist
+
+    def test_the_state_is_both_parameters(self) -> None:
+        dist = ANY_DIST(10, 3)
+        other = ANY_DIST()
+
+        assert dist.__getstate__() == (10.0, 3.0)
+        other.__setstate__((10.0, 3.0))
+        assert other == dist
 
 
 class TestStatisticsError:

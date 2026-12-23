@@ -72,7 +72,13 @@ what a call allocates, its result included, but not its input.
 | `NormalDist.quantiles(n=4)` | O(q) | O(q) | q - 1 calls to `inv_cdf()` |
 | `NormalDist.overlap(other)` | O(1) | O(1) | |
 | `NormalDist.mean`, `NormalDist.median`, `NormalDist.mode`, `NormalDist.stdev`, `NormalDist.variance` | O(1) | O(1) | Read-only properties |
-| `+` and `-` with a constant or another `NormalDist`, `*` and `/` by a constant, unary `+` and `-` | O(1) | O(1) | Each returns a new `NormalDist` |
+| `d + other`, `c + d`, `d - other`, `c - d`; `NormalDist.__add__(other)`, `NormalDist.__radd__(c)`, `NormalDist.__sub__(other)`, `NormalDist.__rsub__(c)` | O(1) | O(1) | Returns a new `NormalDist`. A constant changes only the mean; with another `NormalDist` the variances add, for `-` too, as if the two were independent |
+| `d * c`, `c * d`, `d / c`; `NormalDist.__mul__(c)`, `NormalDist.__rmul__(c)`, `NormalDist.__truediv__(c)` | O(1) | O(1) | Returns a new `NormalDist` with the mean and standard deviation rescaled. Multiplying or dividing two `NormalDist` objects raises `TypeError`, as does `c / d` |
+| `+d`, `-d`, `NormalDist.__pos__()`, `NormalDist.__neg__()` | O(1) | O(1) | Returns a new `NormalDist` |
+| `d1 == d2`, `NormalDist.__eq__(other)` | O(1) | O(1) | Compares the mean and standard deviation; never equal to a tuple of the two |
+| `hash(d)`, `NormalDist.__hash__()` | O(1) | O(1) | |
+| `repr(d)`, `NormalDist.__repr__()` | O(1) | O(1) | |
+| `copy.copy(d)`, `pickle.dumps(d)`, `NormalDist.__getstate__()`, `NormalDist.__setstate__(state)` | O(1) | O(1) | The state is the tuple of mean and standard deviation |
 
 ### Exceptions
 
