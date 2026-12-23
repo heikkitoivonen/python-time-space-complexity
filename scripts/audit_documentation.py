@@ -537,6 +537,7 @@ DUNDER_MODULES = {
     "traceback",
     "tracemalloc",
     "tty",
+    "turtle",
     "builtins",
 }
 # A class's own row prices its construction, and __annotate__ is annotation metadata.
