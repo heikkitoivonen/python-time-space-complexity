@@ -10,8 +10,9 @@ the functions that summarise, collapse or exclude ranges.
 produces, and `m` is the addresses or networks passed to a function. `d` is the difference
 between two prefix lengths. Arithmetic on a 128-bit integer is priced O(1), and so is parsing or
 formatting an address string, whose length is bounded. The one exception is an IPv6 `%scope`
-suffix, which is kept as written: parsing, formatting and comparing a scoped address also cost
-the length of its scope.
+suffix, which is kept as written and which the tables leave out: parsing, formatting, pickling,
+hashing or comparing an object with a scope of `z` characters can add O(z) to the time, and to the
+space where it makes text.
 
 ## Complexity Reference
 
@@ -28,9 +29,14 @@ the length of its scope.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `ipaddress.IPv4Address(address)`, `ipaddress.IPv6Address(address)` | O(1) | O(1) | From a string, an integer, or packed bytes |
-| `str(addr)`, `int(addr)`, `IPv4Address.packed`, `IPv4Address.exploded`, `IPv6Address.compressed` | O(1) | O(1) | |
+| `str(addr)`, `IPv4Address.__str__()`, `IPv6Address.__str__()`, `repr(addr)`, `IPv4Address.__repr__()` | O(1) | O(1) | An IPv6 address keeps its `%scope` |
+| `int(addr)`, `IPv4Address.__int__()`, `IPv4Address.packed`, `IPv4Address.exploded`, `IPv6Address.compressed` | O(1) | O(1) | |
+| `format(addr, spec)`, `IPv4Address.__format__()` | O(w) | O(w) | w = the text's length or the spec's width, whichever is larger. An empty or `s` spec formats `str(addr)`; `b`, `x`, `X` and `n` zero-pad the integer to the full address width, with `#` and `_` as options. Padding needs the `s`: `>15s` works, `>15` raises `TypeError` |
 | `IPv4Address.reverse_pointer` | O(1) | O(1) | The name for a reverse DNS lookup |
-| `addr + k`, `addr - k`, `a < b`, `a == b`, `hash(addr)` | O(1) | O(1) | Ordering an IPv4 address against an IPv6 one raises `TypeError` |
+| `addr + k`, `IPv4Address.__add__()`, `addr - k`, `IPv4Address.__sub__()` | O(1) | O(1) | k is an integer. Leaving the address range raises `AddressValueError`; the result has no scope |
+| `a == b`, `IPv4Address.__eq__()`, `IPv6Address.__eq__()`, `hash(addr)`, `IPv4Address.__hash__()`, `IPv6Address.__hash__()` | O(1) | O(1) | An IPv4 address never equals an IPv6 one. A scope counts towards both |
+| `a < b`, `IPv4Address.__lt__()`, `a <= b`, `IPv4Address.__le__()`, `a > b`, `IPv4Address.__gt__()`, `a >= b`, `IPv4Address.__ge__()` | O(1) | O(1) | Ordering an IPv4 address against an IPv6 one raises `TypeError`. `<` ignores the scope, so of two addresses that differ only in scope each is `>` the other |
+| `pickle.dumps(addr)`, `IPv4Address.__reduce__()`, `IPv6Address.__reduce__()` | O(1) | O(1) | An IPv4 address is stored as its integer, an IPv6 one as its text, scope included; loading calls the constructor |
 | `IPv4Address.version`, `IPv4Address.max_prefixlen` | O(1) | O(1) | 4 and 32, or 6 and 128 |
 | `IPv4Address.is_private`, `IPv4Address.is_global` | O(1) | O(1) | Checked against a fixed table of special-purpose ranges |
 | `IPv4Address.is_multicast`, `IPv4Address.is_reserved`, `IPv4Address.is_loopback`, `IPv4Address.is_link_local`, `IPv4Address.is_unspecified` | O(1) | O(1) | |
@@ -48,12 +54,15 @@ the length of its scope.
 | `IPv4Network.network_address`, `IPv4Network.broadcast_address`, `IPv4Network.netmask`, `IPv4Network.hostmask`, `IPv4Network.prefixlen` | O(1) | O(1) | |
 | `IPv6Network.network_address`, `IPv6Network.netmask` | O(1) | O(1) | |
 | `IPv4Network.num_addresses` | O(1) | O(1) | n, computed from the prefix; there is no `len()` |
-| `IPv4Network.with_prefixlen`, `IPv4Network.with_netmask`, `IPv4Network.with_hostmask` | O(1) | O(1) | String forms |
-| `addr in net` | O(1) | O(1) | Masks the address; the network is not scanned. A network is never `in` another - use `subnet_of()` |
+| `str(net)`, `IPv4Network.__str__()`, `repr(net)`, `IPv4Network.__repr__()`, `IPv4Network.with_prefixlen`, `IPv4Network.with_netmask`, `IPv4Network.with_hostmask` | O(1) | O(1) | String forms |
+| `addr in net`, `IPv4Network.__contains__()` | O(1) | O(1) | Masks the address; the network is not scanned. An interface is tested by its address alone, and an address of the other version is never in. A network is never `in` another - use `subnet_of()` - and a string raises `AttributeError` |
 | `IPv4Network.subnet_of(other)`, `IPv4Network.supernet_of(other)`, `IPv4Network.overlaps(other)` | O(1) | O(1) | |
-| `IPv4Network.compare_networks(other)`, `a < b`, `a == b`, `hash(net)` | O(1) | O(1) | |
-| `net[i]` | O(1) | O(1) | Negative indexes count from the broadcast address |
+| `a == b`, `IPv4Network.__eq__()`, `hash(net)`, `IPv4Network.__hash__()` | O(1) | O(1) | An IPv4 network never equals an IPv6 one |
+| `IPv4Network.compare_networks(other)`, `a < b`, `IPv4Network.__lt__()`, `a <= b`, `IPv4Network.__le__()`, `a > b`, `IPv4Network.__gt__()`, `a >= b`, `IPv4Network.__ge__()` | O(1) | O(1) | By network address, then the shorter prefix first; mixing versions raises `TypeError` |
+| `net[i]`, `IPv4Network.__getitem__()` | O(1) | O(1) | Negative indexes count from the broadcast address; one out of range raises `IndexError`, and a slice raises `TypeError` |
+| `iter(net)`, `IPv4Network.__iter__()` | O(1) | O(1) | A new generator |
 | Iterating a network, `list(net)` | O(n) | O(1) per address | Lazy; `list()` holds all n |
+| `pickle.dumps(net)`, `IPv4Network.__reduce__()` | O(1) | O(1) | Stored as its text, never its addresses; loading parses it again |
 | `IPv4Network.hosts()`, `IPv6Network.hosts()` | O(n) | O(1) per address | Lazy, except that a /32 or /128 returns a one-element list before Python 3.13.10 and 3.14.1. Skips the network and broadcast addresses of an IPv4 network, and the network address of an IPv6 one, except in /31 and /32 (/127 and /128) |
 | `IPv4Network.subnets(prefixlen_diff=1, new_prefix=None)` | O(s) | O(1) per subnet | Lazy; s = 2 to the power of the prefix lengthening, and a /32 or /128 yields only itself |
 | `IPv4Network.supernet(prefixlen_diff=1, new_prefix=None)` | O(1) | O(1) | |
@@ -65,10 +74,15 @@ the length of its scope.
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `ipaddress.IPv4Interface(address)`, `ipaddress.IPv6Interface(address)` | O(1) | O(1) | An address subclass: every address row applies |
+| `ipaddress.IPv4Interface(address)`, `ipaddress.IPv6Interface(address)` | O(1) | O(1) | An address subclass: the address rows apply, except as below |
 | `IPv4Interface.ip`, `IPv4Interface.network` | O(1) | O(1) | The address, and the network with the host bits cleared |
 | `IPv4Interface.with_prefixlen`, `IPv4Interface.with_netmask`, `IPv4Interface.with_hostmask` | O(1) | O(1) | String forms that keep the host bits |
 | `IPv6Interface.ip`, `IPv6Interface.network`, `IPv6Interface.with_prefixlen`, `IPv6Interface.with_netmask`, `IPv6Interface.with_hostmask` | O(1) | O(1) | |
+| `str(interface)`, `IPv4Interface.__str__()`, `IPv6Interface.__str__()` | O(1) | O(1) | The address and its prefix length |
+| `interface + k`, `interface - k` | O(1) | O(1) | The result is a /32 or /128 interface: the prefix length is not kept |
+| `a == b`, `IPv4Interface.__eq__()`, `IPv6Interface.__eq__()`, `hash(interface)`, `IPv4Interface.__hash__()`, `IPv6Interface.__hash__()` | O(1) | O(1) | Both cover the address and the network, so an interface never equals its own `ip` or `network` |
+| `a < b`, `IPv4Interface.__lt__()`, `IPv6Interface.__lt__()` | O(1) | O(1) | By network, then address; a plain address sorts before every interface of its version |
+| `pickle.dumps(interface)`, `IPv4Interface.__reduce__()`, `IPv6Interface.__reduce__()` | O(1) | O(1) | Stored as its text, prefix length included; loading parses it again |
 
 ### Module functions
 
@@ -91,7 +105,8 @@ the length of its scope.
 ## Addresses Are Integers
 
 An address object is its integer. Parsing, formatting, arithmetic and comparison work on that one
-value, so none of them depends on anything but the fixed width.
+value, so beyond the fixed width they pay only for an IPv6 scope or for padding a format spec asks
+for.
 
 ```python
 import ipaddress
@@ -102,6 +117,8 @@ assert int(addr) == 3221225985  # O(1)
 assert addr + 1 == ipaddress.IPv4Address("192.0.2.2")  # O(1)
 assert addr.packed == b"\xc0\x00\x02\x01"  # O(1)
 assert addr.reverse_pointer == "1.2.0.192.in-addr.arpa"
+assert f"{addr:#x}" == "0xc0000201"  # O(1) - fixed width
+assert f"{addr:>12s}" == "   192.0.2.1"  # O(w), w = 12
 
 v6 = ipaddress.ip_address("2001:db8::1")  # O(1)
 assert v6.exploded == "2001:0db8:0000:0000:0000:0000:0000:0001"
@@ -140,6 +157,40 @@ except ValueError as error:
 else:
     raise AssertionError("a network with host bits was accepted")
 assert ipaddress.ip_network("10.1.2.3/24", strict=False) == small
+```
+
+## Equality and Ordering Across Types
+
+Comparing two objects costs O(1) whatever their types, but an address, an interface and a network
+never equal one another, so a set or dict of addresses does not find an interface. Look it up by
+its `ip`, which leaves out any IPv6 scope.
+
+```python
+import ipaddress
+
+interface = ipaddress.ip_interface("192.0.2.5/24")
+address = ipaddress.ip_address("192.0.2.5")
+
+seen = {address}
+assert interface not in seen  # O(1) - an interface is not its address
+assert interface.ip in seen  # O(1)
+assert interface != interface.network
+
+# In a network, only the interface's address counts
+assert interface in ipaddress.ip_network("192.0.2.0/28")  # O(1)
+
+# Every plain address sorts before every interface of its version
+assert ipaddress.ip_address("255.0.0.1") < interface  # O(1)
+
+# Equality across versions is False; ordering raises
+v6 = ipaddress.ip_address("::1")
+assert address != v6  # O(1)
+try:
+    address < v6
+except TypeError as error:
+    assert "not of the same version" in str(error)
+else:
+    raise AssertionError("IPv4 and IPv6 addresses were ordered")
 ```
 
 ## Enumerating Networks
@@ -284,6 +335,8 @@ assert [str(a) for a in ordered] == ["10.0.0.1", "192.0.2.1", "2001:db8::1"]
 ## Version Notes
 
 - **Python 3.13+**: Added `IPv4Address.ipv6_mapped`
+- **Python 3.11.7, 3.12.1 and 3.13+**: Pickling or copying an `IPv6Address` keeps its scope;
+  earlier patch releases drop it
 - **Python 3.10.15, 3.11.10, 3.12.4 and 3.13+**: `is_private` and `is_global` follow the IANA
   special-purpose registries; earlier patch releases answer differently for some ranges
 - **Python 3.9.5+**: IPv4 strings with leading zeros, such as `010.0.0.1`, raise
