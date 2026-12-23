@@ -1,16 +1,17 @@
 """Tests for docs/stdlib/codeop.md.
 
-The page prices every compiling call at O(n) in the length of the source it is
-given, and the two constructors at O(1). Space is settled by traced
-allocation, time by a ratio over a sixteen-fold step in the source, and the
-behavioural claims - what each call returns, which flags survive between
-calls, what a constructor does - by observation.
+The page prices every compiling call - `compile_command()`, and calling an
+instance, `Compile.__call__()` and `CommandCompiler.__call__()` - at O(n) in
+the length of the source it is given, and the two constructors at O(1).
+Space is settled by traced allocation, time by a ratio over a sixteen-fold
+step in the source, and the behavioural claims - what each call returns,
+which flags survive between calls, what a constructor does - by observation.
 
 Measurement scope:
 
 * `compile_command()`, a `Compile` instance and a `CommandCompiler` instance
-  each compile a list display of 2,000 and of 20,000 elements (about 10 KB and
-  100 KB of source). The traced peak grows more than 5x and less than 30x over
+  each compile a list display of 2,000 and of 20,000 elements (about 6 KB and
+  60 KB of source). The traced peak grows more than 5x and less than 30x over
   that tenfold step: a constant-space call would stay flat and a quadratic one
   would grow about 100x. In a timing test, 16x the source (5,000 to 80,000
   elements) costs between 4x and 64x, which excludes both O(1) and O(n^2).

@@ -254,6 +254,7 @@ DUNDER_MODULES = {
     "cmath",
     "cmd",
     "code",
+    "codeop",
     "csv",
     "builtins",
 }

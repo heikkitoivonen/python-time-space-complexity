@@ -21,14 +21,14 @@ the syntax tree and the code object - is O(n), and so is everything here that co
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `codeop.Compile()` | O(1) | O(1) | |
-| Calling a `Compile` instance: `compiler(source, filename, symbol)` | O(n) | O(n) | Takes the source, filename and mode arguments of the built-in `compile()`; `__future__` statements it has compiled stay in force for later calls |
+| `compiler(source, filename, symbol)`, `Compile.__call__()` | O(n) | O(n) | Takes the source, filename and mode arguments of the built-in `compile()`; `__future__` statements it has compiled stay in force for later calls |
 
 ### CommandCompiler
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `codeop.CommandCompiler()` | O(1) | O(1) | |
-| Calling a `CommandCompiler` instance: `compiler(source, filename="<input>", symbol="single")` | O(n) | O(n) | Answers as `compile_command()` does, and remembers `__future__` statements like `Compile` |
+| `compiler(source, filename="<input>", symbol="single")`, `CommandCompiler.__call__()` | O(n) | O(n) | Answers as `compile_command()` does, and remembers `__future__` statements like `Compile` |
 
 ## Checking Whether Input Is Complete
 
