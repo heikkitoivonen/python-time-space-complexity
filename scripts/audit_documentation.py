@@ -304,6 +304,7 @@ DUNDER_MODULES = {
     "distutils",
     "distutils.cmd",
     "distutils.command.build_py",
+    "doctest",
     "builtins",
 }
 # A class's own row prices its construction, and __annotate__ is annotation metadata.
