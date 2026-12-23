@@ -26,7 +26,10 @@ Measurement scope:
   positive exponent and `(1, 10**e)` for a negative one. The expanded
   integer's bit length lies between 3e and 4e, exposing the output-size
   dependence on the exponent without timing integer exponentiation.
-  `float(d)` grows under 6x for the same 4x digit step. A float's
+  `math.trunc()`, `math.floor()` and `math.ceil()` are measured over the
+  same exponent steps as `int()`, and each is asserted to ignore the
+  context's rounding mode. `float(d)` and `complex(d)` grow under 6x for the
+  same 4x digit step. A float's
   exact expansion is asserted at 767 digits for the widest denormal and 309
   for `sys.float_info.max`, and its cost is flat across those two, so it is
   bounded by the format.
@@ -99,13 +102,45 @@ Measurement scope:
   row is O(n + m) and not O(min(n, m)). `compare()` is asserted to return a
   `Decimal`, `compare_signal()` to raise on a NaN operand,
   `compare_total()` to order one.
+* Mixed operands. Against a one-digit `Decimal`, `d + i`, `i + d` and
+  `d == i` grow more than 22x as the int goes from 4,000 to 32,000 digits,
+  each costs at least half of `Decimal(i)` at 32,000 digits, and the same
+  operand already converted costs under a hundredth of the mixed operation. Every reflected
+  method is asserted equal to its operator with the operands swapped, and
+  every forward arithmetic and comparison dunder to its operator. Ordering a
+  quiet NaN with `<`, `<=`, `>` or `>=` raises `InvalidOperation` under the
+  default trap and flags it with the trap off; `==` and `!=` answer and
+  flag nothing.
+* Hashing. The first-call measurements hash new values once each, so the
+  cache never answers them: 20,000 against 200,000 coefficient digits grows
+  between 3x and 30x, and a one-digit coefficient at exponent 10 against
+  `MAX_EMAX` grows under 200x, for both signs. A second hash of a
+  200,000-digit value costs under a hundredth of the first. Equal values are asserted to hash alike across
+  `Decimal` spellings, `int`, `float` and `Fraction`.
+* Copies, pickles and sizes. `copy.copy()`, `copy.deepcopy()`, `__copy__()`
+  and `__deepcopy__()` return the same object. `__reduce__()` is asserted to
+  be `(Decimal, (str(d),))` for a wide value, a negative exponent, 1E+999999
+  and a NaN payload, each round-tripping through `pickle`; the pickle of
+  1E+999999 is under 100 bytes, and 198,000 more coefficient digits add
+  between 198,000 and 200,000 bytes to the pickle. `sys.getsizeof()` grows by
+  0.3 to 1 byte per digit between 2,000 and 200,000 digits. `getsizeof()`,
+  `bool()`, the two copies and an attribute read are measured flat within 2x
+  across that 100x operand. `bool()` is asserted false for five spellings of
+  zero and true for NaN, sNaN, both infinities, -1 and 1E-999999.
 * Context. `flags` and `traps` are the same object on every access;
   `setcontext()` is asserted to copy `BasicContext` and to install an
   ordinary `Context` as it stands; `localcontext()` is asserted to take its
   copy when the manager is built rather than when it is entered;
   `Context.copy()` returns a new object; the pre-made contexts keep their
   documented `prec` and traps; out-of-range `prec` raises `ValueError`;
-  `copy_decimal()` raises `TypeError` on a string. Every `Context` arithmetic
+  `copy_decimal()` raises `TypeError` on a string. `copy.copy()` and
+  `__copy__()` match `copy()`, with flags of their own; `__reduce__()` lists
+  the set flags and traps, and a pickle or a `deepcopy()` round-trips to an
+  independent context with the same repr. Assignment raises `ValueError`
+  for each numeric field out of range, `TypeError` for an unknown rounding
+  mode, a float `prec` or a string `clamp`, `OverflowError` for a `prec` of 10**30 and
+  `AttributeError` for an undefined name; deletion raises
+  `AttributeError` for defined and undefined names alike. Every `Context` arithmetic
   method named in the page's "as the operator" rows is asserted to agree with
   the operator or `Decimal` method it stands for.
 * Signals. `10/0` raises `DivisionByZero` and `0/0` raises
@@ -140,6 +175,19 @@ Not settled here:
   page says superquadratic and the tests hold them to that over one precision
   interval, against a `sqrt()` measured on the same step. No degree is
   claimed, and no interval beyond 250 to 2,000 digits is measured.
+* The logarithm in `hash()`'s O(n + log e) is read from `_dec_hash` in
+  Modules/_decimal/_decimal.c (3.11 through 3.15), a modular power of ten
+  whose exponent is the stored exponent; the test excludes growth polynomial
+  in e and does not fit the logarithm. Its O(n) space is the coefficient
+  copy that function makes, read from the same source.
+* The int-operand conversion is timed against a finite one-digit `Decimal`.
+  Against an infinity or a NaN it is read from the source: the binary
+  operators convert both operands (`CONVERT_BINOP` in
+  Modules/_decimal/_decimal.c) before any special-value check, so
+  propagation stays O(1) on top of the conversion.
+* Signalling NaNs are not pinned here for the new rows: `hash()` raises
+  `TypeError` and `float()` and `complex()` raise `ValueError` on one, which
+  the page leaves to its special-values section.
 * The `min(g, p)` term of addition is measured at its two ends - a gap the
   precision discards and a gap it keeps - not across the crossover.
 * `Decimal.from_number()`, `decimal.IEEEContext()` and
@@ -153,10 +201,12 @@ Not settled here:
   `create_decimal()` are measured the same way, for a five-digit result out of
   100x the coefficient and out of 100x the leading zeros, which is the O(n + p)
   and the constructor's O(L) those rows carry. Every other space cell is read
-  from the result's digit count, `fma()`'s k term included.
+  from the result's digit count, `fma()`'s k term included, except
+  `hash()`'s, which is read from the source as above.
 * Dimensions the measurements hold fixed: sign, rounding mode, `Emin` and
   `Emax`, `clamp`, subnormal operands, and threading. Every timing test runs
-  under the default context's `Emin`/`Emax` with a precision it sets itself.
+  under the default context's `Emin`/`Emax`, and every one that rounds sets
+  its precision itself.
 * The audit reports 30 names as unclassified for this page - the pre-made
   contexts' inherited attributes, `Decimal.real`, `Decimal.imag`,
   `Context.to_integral`, `Context.to_integral_value`, `DecimalTuple` and its
@@ -167,7 +217,11 @@ Not settled here:
 
 from __future__ import annotations
 
+import copy
+import math
+import operator
 import pathlib
+import pickle
 import re
 import subprocess
 import sys
@@ -176,6 +230,7 @@ import time
 import tracemalloc
 from collections.abc import Callable
 from decimal import (
+    MAX_EMAX,
     ROUND_05UP,
     ROUND_CEILING,
     ROUND_DOWN,
@@ -208,6 +263,7 @@ from decimal import (
     localcontext,
     setcontext,
 )
+from fractions import Fraction
 from functools import partial
 from typing import Any, cast
 
@@ -261,6 +317,23 @@ def other(count: int) -> Decimal:
     """A different coefficient of `count` digits, built from a literal so the
     active precision never reaches it."""
     return Decimal("2." + "7" * (count - 1))
+
+
+def fresh_hash_ns(text: str, count: int = 20, repeats: int = 7) -> float:
+    """Fastest per-value time to hash `count` new Decimals parsed from `text`.
+
+    Each value is built outside the timer and hashed once, so the cache the
+    first call fills never answers."""
+    best: float | None = None
+    for _ in range(repeats):
+        values = [Decimal(text) for _ in range(count)]
+        start = time.perf_counter_ns()
+        for value in values:
+            hash(value)
+        elapsed = (time.perf_counter_ns() - start) / count
+        best = elapsed if best is None else min(best, elapsed)
+    assert best is not None
+    return best
 
 
 def _blocks() -> list[tuple[int, str]]:
@@ -483,6 +556,9 @@ class TestConstructionBounds:
         [
             ("int", "+", lambda value: int(value)),
             ("round", "+", lambda value: round(value)),
+            ("trunc", "+", math.trunc),
+            ("floor", "+", math.floor),
+            ("ceil", "+", math.ceil),
         ],
     )
     def test_the_exponent_is_a_size_when_it_has_to_be_written_out(
@@ -503,6 +579,33 @@ class TestConstructionBounds:
                 f"{name}() at exponents {sizes[index]} and {sizes[index + 1]} "
                 f"cost {ratio:.1f}x at one coefficient digit; times (ns): {times}"
             )
+
+    def test_none_of_the_integer_conversions_reads_the_rounding_mode(self) -> None:
+        with localcontext() as ctx:
+            ctx.rounding = ROUND_UP
+            for value, expected in [("1.5", 1), ("-1.5", -1)]:
+                assert int(Decimal(value)) == expected
+                assert math.trunc(Decimal(value)) == expected
+            ctx.rounding = ROUND_CEILING
+            assert math.floor(Decimal("1.5")) == 1
+            assert math.floor(Decimal("-1.5")) == -2
+            ctx.rounding = ROUND_FLOOR
+            assert math.ceil(Decimal("1.5")) == 2
+            assert math.ceil(Decimal("-1.5")) == -1
+            conversions = (int, math.trunc, math.floor, math.ceil)
+            assert all(type(f(Decimal("2.5"))) is int for f in conversions)
+
+    @pytest.mark.timing
+    def test_complex_is_the_float_conversion(self) -> None:
+        assert complex(Decimal("1.5")) == complex(1.5, 0)
+        assert complex(Decimal("1E+400")) == complex(float("inf"), 0)
+        with localcontext() as ctx:
+            ctx.prec = self.LARGE + 10
+            small, large = whole(self.SMALL), whole(self.LARGE)
+            ratio = best_ns(lambda: complex(large), inner=20) / best_ns(
+                lambda: complex(small), inner=20
+            )
+        assert ratio < 6.0, f"complex() should be linear like float(), not {ratio:.1f}x for 4x"
 
     @pytest.mark.parametrize("sign", ["+", "-"], ids=["numerator", "denominator"])
     def test_integer_ratio_expands_the_exponent_into_the_result(self, sign: str) -> None:
@@ -1297,6 +1400,40 @@ class TestComparisonsStopAtTheFirstDifference:
             assert Decimal(-3).max_mag(Decimal(2)) == Decimal(-3)
             assert Decimal(-3).min_mag(Decimal(2)) == Decimal(2)
 
+    @pytest.mark.parametrize("op", [operator.lt, operator.le, operator.gt, operator.ge])
+    def test_ordering_a_nan_signals_where_equality_answers(self, op: Callable[..., Any]) -> None:
+        nan = Decimal("NaN")
+        with localcontext() as ctx:
+            ctx.traps[InvalidOperation] = True
+            with pytest.raises(InvalidOperation):
+                op(nan, Decimal(1))
+            ctx.traps[InvalidOperation] = False
+            ctx.clear_flags()
+            assert op(Decimal(1), nan) is False
+            assert ctx.flags[InvalidOperation] is True
+            ctx.clear_flags()
+            assert (nan == nan) is False
+            assert (nan != Decimal(1)) is True
+            assert not any(ctx.flags[signal] for signal in ctx.flags)
+
+    def test_the_comparison_dunders_are_the_operators(self) -> None:
+        pairs = [(Decimal(1), Decimal(2)), (Decimal(2), Decimal(1)), (Decimal(1), Decimal("1.00"))]
+        dunders = [
+            ("__eq__", operator.eq),
+            ("__ne__", operator.ne),
+            ("__lt__", operator.lt),
+            ("__le__", operator.le),
+            ("__gt__", operator.gt),
+            ("__ge__", operator.ge),
+        ]
+        outcomes: set[tuple[str, bool]] = set()
+        for a, b in pairs:
+            for name, op in dunders:
+                result = getattr(a, name)(b)
+                assert result is op(a, b), f"{a}.{name}({b})"
+                outcomes.add((name, result))
+        assert outcomes == {(name, result) for name, _ in dunders for result in (False, True)}
+
     def test_a_decimal_compares_with_a_float_but_does_not_compute_with_one(self) -> None:
         assert Decimal("10.00") == 10.0
         assert Decimal(1) < 1.5
@@ -1671,6 +1808,310 @@ class TestDecimalTuple:
         value = Decimal("-1.25")
         assert Decimal(cast("Any", value.as_tuple())) == value
         assert Decimal(cast("Any", DecimalTuple(0, (1, 5), -1))) == Decimal("1.5")
+
+
+class TestCopyingPicklingAndSizing:
+    """`copy.copy(d)`, `copy.deepcopy(d)` | O(1): the same object;
+    `pickle.dumps(d)`, `Decimal.__reduce__()` | O(n): `str(d)`;
+    `sys.getsizeof(d)` | O(1), a figure that grows with n;
+    `d.attribute` | O(1); `bool(d)` | O(1).
+
+    Identity settles the copies with no tolerance. The pickle is read off
+    `__reduce__()` and off the payload length: a 1E+999999 value pickles in
+    under 100 bytes, so the payload follows the coefficient and not the
+    exponent. `sys.getsizeof()` is asserted to grow by 0.3 to 1 byte per
+    coefficient digit between 2,000 and 200,000 digits, which is the
+    coefficient's words rather than a fixed header.
+    """
+
+    def test_copies_hand_back_the_same_object(self) -> None:
+        value = wide(1_000)
+        assert copy.copy(value) is value
+        assert copy.deepcopy(value) is value
+        assert value.__copy__() is value
+        assert value.__deepcopy__({}) is value
+
+    def test_a_pickle_is_the_string_form(self) -> None:
+        for value in (wide(1_000), Decimal("-1.50E-7"), Decimal("1E+999999"), Decimal("NaN12")):
+            assert value.__reduce__() == (Decimal, (str(value),))
+            restored = pickle.loads(pickle.dumps(value))
+            assert str(restored) == str(value)
+            assert restored.as_tuple() == value.as_tuple()
+
+    def test_the_payload_follows_the_coefficient_not_the_exponent(self) -> None:
+        assert len(pickle.dumps(Decimal("1E+999999"))) < 100
+        small, large = len(pickle.dumps(whole(2_000))), len(pickle.dumps(whole(200_000)))
+        assert 198_000 <= large - small <= 200_000
+
+    def test_getsizeof_counts_the_coefficient(self) -> None:
+        small, large = sys.getsizeof(whole(2_000)), sys.getsizeof(whole(200_000))
+        per_digit = (large - small) / 198_000
+        assert 0.3 < per_digit < 1.0, f"{per_digit:.2f} bytes per digit"
+        assert whole(2_000).__sizeof__() <= small
+
+    @pytest.mark.timing
+    @pytest.mark.parametrize(
+        "call",
+        [sys.getsizeof, bool, copy.copy, copy.deepcopy, operator.attrgetter("real")],
+        ids=["getsizeof", "bool", "copy", "deepcopy", "getattribute"],
+    )
+    def test_they_do_not_look_at_the_coefficient(self, call: Callable[[Decimal], Any]) -> None:
+        small, large = whole(2_000), whole(200_000)
+        call(small)
+        call(large)
+        ratio = best_ns(lambda: call(large), inner=100) / best_ns(lambda: call(small), inner=100)
+        assert ratio < 2.0, f"{call} grew {ratio:.1f}x over 100x the digits"
+
+    def test_getattribute_is_plain_lookup(self) -> None:
+        value = Decimal("1.5")
+        assert Decimal.__getattribute__(value, "real") is value
+        with pytest.raises(AttributeError):
+            Decimal.__getattribute__(value, "no_such_attribute")
+
+    def test_only_a_zero_is_false(self) -> None:
+        for zero in ("0", "-0", "0E+5", "0.000", "-0E-99"):
+            assert bool(Decimal(zero)) is False
+            assert Decimal(zero).__bool__() is False
+        for true in ("NaN", "sNaN", "Infinity", "-Infinity", "1E-999999", "-1"):
+            assert bool(Decimal(true)) is True
+
+
+class TestHashIsComputedOnceFromTheCoefficient:
+    """`hash(d)` | O(n + log e) | O(n): computed on the first call and kept;
+    equal to the hash of an equal int, float or `Fraction`.
+
+    The first-call tests time new values only. The n term: whole-number
+    coefficients of 20,000 and 200,000 digits grow between 3x and 30x, which
+    excludes both a constant and a quadratic. The exponent: a one-digit
+    coefficient at exponent 10 against `MAX_EMAX` (10**18 - 1 on 64-bit
+    builds) grows under 200x, which excludes growth proportional to e over
+    that interval; the logarithm itself is read from the source
+    (Modules/_decimal/_decimal.c, `_dec_hash`, a modular power of 10).
+    The cache: a second hash of a 200,000-digit value costs under a hundredth
+    of the first.
+    """
+
+    @pytest.mark.timing
+    def test_the_first_hash_reads_the_coefficient(self) -> None:
+        small = fresh_hash_ns("9" * 20_000)
+        large = fresh_hash_ns("9" * 200_000, count=5)
+        ratio = large / small
+        assert 3.0 < ratio < 30.0, f"10x the digits cost {ratio:.1f}x to hash"
+
+    @pytest.mark.timing
+    @pytest.mark.parametrize("sign", ["+", "-"])
+    def test_the_exponent_costs_its_logarithm(self, sign: str) -> None:
+        near = fresh_hash_ns(f"1E{sign}10", count=1_000)
+        far = fresh_hash_ns(f"1E{sign}{MAX_EMAX}", count=1_000)
+        ratio = far / near
+        assert ratio < 200.0, f"exponent {MAX_EMAX} cost {ratio:.1f}x exponent 10 to hash"
+
+    @pytest.mark.timing
+    def test_a_second_hash_is_the_cached_one(self) -> None:
+        values = [Decimal("9" * 200_000) for _ in range(5)]
+        start = time.perf_counter_ns()
+        for value in values:
+            hash(value)
+        first = (time.perf_counter_ns() - start) / len(values)
+        again = best_ns(lambda: hash(values[0]), inner=1_000)
+        assert again * 100 < first, f"first {first:.0f}ns, again {again:.0f}ns"
+
+    def test_equal_values_hash_alike_across_types(self) -> None:
+        assert hash(Decimal("1E+3")) == hash(Decimal("1000.00")) == hash(1000)
+        assert hash(Decimal("0.5")) == hash(0.5)
+        assert hash(Decimal("0.1")) == hash(Fraction(1, 10))
+        assert hash(Decimal("-2.50")) == hash(Fraction(-5, 2))
+        assert hash(Decimal("1E+999999")) == hash(Decimal("10E+999998"))
+        table: dict[Any, str] = {
+            Decimal("1000.00"): "int",
+            Decimal("0.5"): "float",
+            Decimal("0.1"): "Fraction",
+        }
+        assert table[1000] == "int"
+        assert table[0.5] == "float"
+        assert table[Fraction(1, 10)] == "Fraction"
+        assert hash(Decimal("Infinity")) == hash(float("inf"))
+
+
+class TestIntOperandsAreConvertedFirst:
+    """The size paragraph: "An `int` operand, on either side of an operator or a
+    comparison, is converted first at the cost of `Decimal(value)` from an int",
+    and the reflected methods are their operators with the operands swapped.
+
+    Against a one-digit `Decimal`, `d + i`, `i + d` and `d == i` each grow
+    more than 22x when the int goes from 4,000 to 32,000 digits - the
+    quadratic conversion predicts 64x where linear predicts 8x - and each costs at least
+    half of `Decimal(i)` itself at 32,000 digits, which ties the cost to that
+    conversion. The same operand already converted costs under a hundredth of
+    the mixed operation. Each runs at precision 28, set by the test.
+    """
+
+    SMALL = 4_000
+    LARGE = 32_000
+
+    @pytest.mark.timing
+    @pytest.mark.parametrize(
+        "call",
+        [
+            lambda d, i: d + i,
+            lambda d, i: i + d,
+            lambda d, i: d == i,
+        ],
+        ids=["decimal-plus-int", "int-plus-decimal", "decimal-equals-int"],
+    )
+    def test_the_int_pays_its_conversion(self, call: Callable[[Decimal, Any], Any]) -> None:
+        one = Decimal(1)
+        small, large = 10**self.SMALL - 1, 10**self.LARGE - 1
+        with localcontext() as ctx:
+            ctx.prec = 28
+            small_ns = best_ns(lambda: call(one, small), repeats=5)
+            large_ns = best_ns(lambda: call(one, large), repeats=5)
+            convert_ns = best_ns(lambda: Decimal(large), repeats=5)
+            converted = Decimal(large)
+            already_ns = best_ns(lambda: call(one, converted), inner=100)
+        assert large_ns / small_ns > 22.0, f"8x the int digits cost {large_ns / small_ns:.1f}x"
+        assert large_ns > convert_ns / 2, f"{large_ns=:.0f} against Decimal(i) {convert_ns=:.0f}"
+        assert already_ns * 100 < large_ns, f"{already_ns=:.0f} against {large_ns=:.0f}"
+
+    def test_the_reflected_methods_swap_the_operands(self) -> None:
+        d = Decimal("2.5")
+        three = Decimal(3)
+        assert d.__radd__(3) == 3 + d == three + d
+        assert d.__rsub__(3) == 3 - d == three - d == Decimal("0.5")
+        assert d.__rmul__(3) == 3 * d == three * d
+        assert d.__rtruediv__(3) == 3 / d == three / d == Decimal("1.2")
+        assert d.__rfloordiv__(3) == 3 // d == three // d == Decimal(1)
+        assert d.__rmod__(3) == 3 % d == three % d == Decimal("0.5")
+        assert d.__rdivmod__(3) == divmod(3, d) == divmod(three, d)
+        assert Decimal(10).__rpow__(2) == 2 ** Decimal(10) == Decimal(1024)
+
+    def test_the_forward_methods_are_the_operators(self) -> None:
+        a, b = Decimal("7.5"), Decimal(2)
+        assert a.__add__(b) == a + b
+        assert a.__sub__(b) == a - b
+        assert a.__mul__(b) == a * b
+        assert a.__truediv__(b) == a / b
+        assert a.__floordiv__(b) == a // b
+        assert a.__mod__(b) == a % b
+        assert a.__divmod__(b) == divmod(a, b)
+        assert b.__pow__(Decimal(10)) == b**10
+        modular = Decimal(2).__pow__(Decimal(10), Decimal(1000))
+        assert modular == pow(Decimal(2), Decimal(10), Decimal(1000)) == Decimal(24)
+        assert a.__neg__() == -a
+        assert (-a).__abs__() == abs(-a) == a
+        with localcontext() as ctx:
+            ctx.prec = 3
+            assert Decimal("1.23456").__pos__() == +Decimal("1.23456") == Decimal("1.23")
+
+    def test_a_float_operand_is_refused_not_converted(self) -> None:
+        assert Decimal(1).__add__(cast("Any", 1.5)) is NotImplemented
+        assert Decimal(1).__radd__(cast("Any", 1.5)) is NotImplemented
+
+
+class TestContextDunders:
+    """`copy.copy(ctx)` | O(1); `pickle.dumps(ctx)`, `copy.deepcopy(ctx)`,
+    `Context.__reduce__()` | O(1); `repr(ctx)` | O(1); `ctx.prec = value`,
+    `Context.__setattr__()`, which validates; `del ctx.prec`,
+    `Context.__delattr__()`, which refuses.
+
+    A `Context` has a fixed set of fields and signals, so every one of these
+    is O(1) by construction; the tests pin what each returns or raises.
+    """
+
+    @staticmethod
+    def sample() -> Context:
+        ctx = Context(prec=7, rounding=ROUND_DOWN, Emin=-99, Emax=99, capitals=0, clamp=1)
+        ctx.flags[Inexact] = True
+        ctx.traps[Rounded] = True
+        return ctx
+
+    def test_copy_copy_is_context_copy(self) -> None:
+        ctx = self.sample()
+        for duplicate in (copy.copy(ctx), ctx.__copy__(), ctx.copy()):
+            assert duplicate is not ctx
+            assert repr(duplicate) == repr(ctx)
+            assert duplicate.flags is not ctx.flags
+            duplicate.flags[Inexact] = False
+            assert ctx.flags[Inexact] is True
+
+    def test_reduce_lists_the_set_signals(self) -> None:
+        ctx = self.sample()
+        cls, args = ctx.__reduce__()
+        assert cls is Context
+        assert args[:6] == (7, ROUND_DOWN, -99, 99, 0, 1)
+        assert args[6] == [Inexact]
+        assert type(args[7]) is list
+        assert len(args[7]) == 4
+        assert set(args[7]) == {InvalidOperation, DivisionByZero, Overflow, Rounded}
+
+    @pytest.mark.parametrize(
+        "duplicate",
+        [lambda c: pickle.loads(pickle.dumps(c)), copy.deepcopy],
+        ids=["pickle", "deepcopy"],
+    )
+    def test_pickle_and_deepcopy_round_trip(self, duplicate: Callable[[Context], Context]) -> None:
+        ctx = self.sample()
+        restored = duplicate(ctx)
+        assert restored is not ctx
+        assert repr(restored) == repr(ctx)
+        restored.traps[Rounded] = False
+        assert ctx.traps[Rounded] is True
+
+    def test_repr_names_every_field_and_the_set_signals(self) -> None:
+        text = repr(self.sample())
+        assert text.startswith(
+            "Context(prec=7, rounding=ROUND_DOWN, Emin=-99, Emax=99, capitals=0, clamp=1,"
+        )
+        assert "flags=[Inexact]" in text
+        assert ctx_repr_signals(text, "traps") == {
+            "InvalidOperation",
+            "DivisionByZero",
+            "Overflow",
+            "Rounded",
+        }
+
+    def test_getattribute_reads_the_fields(self) -> None:
+        ctx = self.sample()
+        assert Context.__getattribute__(ctx, "prec") == 7
+        assert Context.__getattribute__(ctx, "flags") is ctx.flags
+
+    def test_setattr_validates(self) -> None:
+        ctx = Context()
+        ctx.__setattr__("prec", 12)
+        assert ctx.prec == 12
+        bad_values: list[tuple[str, object, type[Exception]]] = [
+            ("prec", 0, ValueError),
+            ("prec", 10**30, OverflowError),
+            ("prec", 1.5, TypeError),
+            ("Emax", -1, ValueError),
+            ("Emin", 1, ValueError),
+            ("capitals", 2, ValueError),
+            ("clamp", 2, ValueError),
+            ("clamp", "1", TypeError),
+            ("rounding", "ROUND_SIDEWAYS", TypeError),
+        ]
+        for name, bad, error in bad_values:
+            with pytest.raises(error):
+                setattr(ctx, name, bad)
+        with pytest.raises(AttributeError):
+            cast("Any", ctx).no_such_field = 1
+        assert ctx.prec == 12
+
+    @pytest.mark.parametrize("name", ["prec", "rounding", "flags", "traps", "no_such_field"])
+    def test_delattr_refuses_every_name(self, name: str) -> None:
+        ctx = Context()
+        with pytest.raises(AttributeError, match="context attributes cannot be deleted"):
+            delattr(ctx, name)
+        with pytest.raises(AttributeError, match="context attributes cannot be deleted"):
+            ctx.__delattr__(name)
+        assert ctx.prec == DefaultContext.prec
+
+
+def ctx_repr_signals(text: str, field: str) -> set[str]:
+    """The signal names a `Context` repr lists under `field`."""
+    match = re.search(field + r"=\[([^\]]*)\]", text)
+    assert match is not None, text
+    return {name.strip() for name in match.group(1).split(",") if name.strip()}
 
 
 class TestDocumentedExamples:

@@ -16,14 +16,18 @@ the exception: it does not round to the precision, and keeps every digit it is g
 `m` are the digits in the coefficients of the operands, `len(x.as_tuple().digits)`, which `p` does
 not bound because the constructor does not round. `r` is the digits a rounding operation keeps and
 `L` the characters a conversion reads or writes. `g` is the gap between two operands' exponents.
+An `int` operand, on either side of an operator or a comparison, is converted first at the cost of
+`Decimal(value)` from an int, and its digits are that operand's n or m. Each reflected method,
+such as `Decimal.__radd__()`, is its operator's operation with the operands swapped.
 
 An exponent is one integer, bounded by the module's own `MIN_ETINY` and `MAX_EMAX` rather than by
 anything the context says: a literal may carry an exponent the context would overflow on, and the
 first arithmetic operation is where `Emin` and `Emax` come in — as limits on a result's adjusted
-exponent, which a subnormal result is allowed below. Reading or adjusting an exponent is O(1). It
-becomes a size, written `e` for its magnitude, only where an operation has to write out the digits
-it stands for: positional formatting, `int()`, `round(d)` and `as_integer_ratio()`. Addition is
-the other place an exponent turns into work, and there the precision caps it.
+exponent, which a subnormal result is allowed below. Reading or adjusting an exponent is O(1).
+Written `e` for its magnitude, it becomes a size where an operation has to write out the digits it
+stands for: positional formatting, `int()` and the other integer conversions, `round(d)` and
+`as_integer_ratio()`. Addition is the other place an exponent turns into work, and there the
+precision caps it; `hash()` pays only its logarithm.
 
 ## Complexity Reference
 
@@ -35,32 +39,37 @@ the other place an exponent turns into work, and there the precision caps it.
 | `Decimal(value)` from an int | O(n²) | O(n) | Binary to decimal base conversion; n = digits of the result |
 | `Decimal(value)` from a float, `Decimal.from_float(f)` | O(1) | O(1) | The exact expansion of a double is at most 767 digits whatever the value. `Decimal(float)` raises where `FloatOperation` is trapped; `from_float()` is the explicit spelling and does not |
 | `Decimal(value)` from a `Decimal` | O(1) | O(1) | Returns that same object; a `Decimal` is immutable, so there is nothing to copy |
+| `copy.copy(d)`, `Decimal.__copy__()`, `copy.deepcopy(d)`, `Decimal.__deepcopy__(memo)` | O(1) | O(1) | Return that same object too |
 | `Decimal(value)` from a `DecimalTuple` or a plain tuple | O(n) | O(n) | n = digits supplied |
 | `Decimal.from_number(x)` | As the matching row above | | Python 3.14+; takes a float, an int or a `Decimal` and nothing else |
 | `Decimal.as_tuple()` | O(n) | O(n) | Builds a fresh `DecimalTuple` holding one int per digit |
-| `int(d)` | O((n + e)²) | O(n + e) | Decimal to binary conversion of the value written out in full, so a large positive exponent is paid for in digits |
-| `float(d)` | O(n) | O(n) | Reads the coefficient through a textual conversion; the result is a double whatever it was |
+| `int(d)`, `Decimal.__int__()`, `math.trunc(d)`, `Decimal.__trunc__()`, `math.floor(d)`, `Decimal.__floor__()`, `math.ceil(d)`, `Decimal.__ceil__()` | O((n + e)²) | O(n + e) | Decimal to binary conversion of the value written out in full, so a large positive exponent is paid for in digits. `int()` and `trunc()` round toward zero, and none of the four reads the context's rounding mode |
+| `float(d)`, `Decimal.__float__()`, `complex(d)`, `Decimal.__complex__()` | O(n) | O(n) | Reads the coefficient through a textual conversion; the result is a double whatever it was, and `complex()` pairs that double with an imaginary part of 0 |
 | `Decimal.as_integer_ratio()` | O((n + e)²) | O(n + e) | That conversion for both halves: `Decimal('1E-1000')` has a denominator of 10¹⁰⁰⁰ |
-| `str(d)`, `repr(d)`, `Decimal.to_eng_string()` | O(n) | O(n) | Every digit of the coefficient, and an exponent that stays an exponent |
-| `format(d, spec)` | O(n + L) | O(L) | L = characters written. A precision in the spec rounds first, so L follows the spec rather than n — but a positional type writes the exponent out as zeros, and a field width pads to it |
+| `str(d)`, `Decimal.__str__()`, `repr(d)`, `Decimal.__repr__()`, `Decimal.to_eng_string()` | O(n) | O(n) | Every digit of the coefficient, and an exponent that stays an exponent |
+| `format(d, spec)`, `Decimal.__format__(spec)` | O(n + L) | O(L) | L = characters written. A precision in the spec rounds first, so L follows the spec rather than n — but a positional type writes the exponent out as zeros, and a field width pads to it |
+| `pickle.dumps(d)`, `Decimal.__reduce__()` | O(n) | O(n) | Pickles `str(d)`, so loading it is `Decimal(value)` from a string |
+| `sys.getsizeof(d)`, `Decimal.__sizeof__()` | O(1) | O(1) | Counts the coefficient's allocation, so the figure grows with n |
+| `d.attribute`, `Decimal.__getattribute__(name)` | O(1) | O(1) | Plain attribute lookup |
 
 ### Decimal arithmetic
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `+a`, `-a`, `abs(a)` | O(n + p) | O(n + p) | Rounds to the context, which is what makes `+value` the idiom for applying it to a value the constructor left wide |
-| `a + b`, `a - b` | O(n + m + min(g, p)) | O(n + m + min(g, p)) | Aligning the operands materialises the gap between their exponents, but only as far as the precision will keep it: past that the far operand only decides the rounding |
-| `a * b` | O(n·m) | O(n + m) | Schoolbook for short coefficients; libmpdec switches to Karatsuba and then a number-theoretic transform, so coefficients of thousands of digits cost less than n·m |
-| `a / b` | O(n + p·m) | O(n + p) | The quotient stops at p digits, so the divisor's length is multiplied by the precision rather than by the dividend's length |
-| `a // b`, `a % b`, `divmod(a, b)`, `Decimal.remainder_near(other)` | O(n + p·m) | O(n + m + p) | The division above, keeping the integer quotient or the remainder; a quotient wider than p signals `InvalidOperation` |
-| `a ** k` for integer k | O(log \|k\|) multiplications | O(p) | Binary exponentiation at the working precision |
+| `+a`, `Decimal.__pos__()`, `-a`, `Decimal.__neg__()`, `abs(a)`, `Decimal.__abs__()` | O(n + p) | O(n + p) | Rounds to the context, which is what makes `+value` the idiom for applying it to a value the constructor left wide |
+| `a + b`, `Decimal.__add__()`, `Decimal.__radd__()`, `a - b`, `Decimal.__sub__()`, `Decimal.__rsub__()` | O(n + m + min(g, p)) | O(n + m + min(g, p)) | Aligning the operands materialises the gap between their exponents, but only as far as the precision will keep it: past that the far operand only decides the rounding |
+| `a * b`, `Decimal.__mul__()`, `Decimal.__rmul__()` | O(n·m) | O(n + m) | Schoolbook for short coefficients; libmpdec switches to Karatsuba and then a number-theoretic transform, so coefficients of thousands of digits cost less than n·m |
+| `a / b`, `Decimal.__truediv__()`, `Decimal.__rtruediv__()` | O(n + p·m) | O(n + p) | The quotient stops at p digits, so the divisor's length is multiplied by the precision rather than by the dividend's length |
+| `a // b`, `Decimal.__floordiv__()`, `Decimal.__rfloordiv__()`, `a % b`, `Decimal.__mod__()`, `Decimal.__rmod__()`, `divmod(a, b)`, `Decimal.__divmod__()`, `Decimal.__rdivmod__()`, `Decimal.remainder_near(other)` | O(n + p·m) | O(n + m + p) | The division above, keeping the integer quotient or the remainder; a quotient wider than p signals `InvalidOperation` |
+| `a ** k` for integer k, `Decimal.__pow__()`, `Decimal.__rpow__()` | O(log \|k\|) multiplications | O(p) | Binary exponentiation at the working precision |
 | `a ** b` for non-integer b, `Context.power(x, y)` | Superquadratic in p | O(p) | Evaluated as `exp(b * ln(a))`, so it costs both |
-| `pow(a, b, modulo)` | O(log b) multiplications | O(p) | Integer operands only; modular exponentiation, exact rather than rounded |
+| `pow(a, b, modulo)`, `Decimal.__pow__(other, modulo)` | O(log b) multiplications | O(p) | Integer operands only; modular exponentiation, exact rather than rounded |
 | `Decimal.sqrt()` | O(p²) | O(p) | Newton iteration at the working precision, correctly rounded |
 | `Decimal.exp()`, `Decimal.ln()`, `Decimal.log10()` | Superquadratic in p | O(p) | Series evaluation at the working precision, outgrowing the quadratic `sqrt()` as p rises |
 | `Decimal.fma(other, third)` | O(n·m + k + p) | O(n + m + k + p) | One multiplication and one addition — with that addition's alignment — rounded once at the end instead of twice; k = digits of `third` |
-| `Decimal.compare(other)`, `Decimal.compare_signal(other)`, `a == b`, `a < b` | O(n + m) | O(1) | Compared from the most significant digit, so a difference there ends it — but whether a longer operand has a non-zero tail is what decides equality, and that tail is read. `compare()` returns a `Decimal`; `compare_signal()` signals on a NaN operand |
+| `Decimal.compare(other)`, `Decimal.compare_signal(other)`, `a == b`, `Decimal.__eq__()`, `a != b`, `Decimal.__ne__()`, `a < b`, `Decimal.__lt__()`, `a <= b`, `Decimal.__le__()`, `a > b`, `Decimal.__gt__()`, `a >= b`, `Decimal.__ge__()` | O(n + m) | O(1) | Compared from the most significant digit, so a difference there ends it — but whether a longer operand has a non-zero tail is what decides equality, and that tail is read. `compare()` returns a `Decimal`; `compare_signal()` and the four ordering operators signal `InvalidOperation` on a NaN operand |
 | `Decimal.compare_total(other)`, `Decimal.compare_total_mag(other)` | O(n + m) | O(1) | Total ordering, so NaNs and differing exponents order instead of signalling |
+| `hash(d)`, `Decimal.__hash__()` | O(n + log e) | O(n) | Computed on the first call and kept, so later calls are O(1). Equal to the hash of an equal int, float or `Fraction`, so they find each other as dict keys |
 | `Decimal.max(other)`, `Decimal.min(other)`, `Decimal.max_mag(other)`, `Decimal.min_mag(other)` | O(n + m + p) | O(p) | Compares, then returns the winner rounded to the context |
 | `Decimal.logb()`, `Decimal.adjusted()` | O(1) | O(1) | Read from the stored exponent |
 | `Decimal.scaleb(other)` | O(n) | O(p) | Adjusts the exponent and copies the coefficient |
@@ -69,8 +78,8 @@ the other place an exponent turns into work, and there the precision caps it.
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `Decimal.quantize(exp)`, `round(d, k)` | O(r + n) | O(r) | r = digits the result keeps, and the result is built at that width whatever n is; the discarded digits are scanned for the `Inexact` flag, stopping at the first non-zero. A result wider than p signals `InvalidOperation` |
-| `round(d)` | O((n + e)²) | O(n + e) | Not the same call: it returns an `int`, so it pays the conversion `int(d)` pays, and it rounds halves to even whatever the context's rounding mode says |
+| `Decimal.quantize(exp)`, `round(d, k)`, `Decimal.__round__(k)` | O(r + n) | O(r) | r = digits the result keeps, and the result is built at that width whatever n is; the discarded digits are scanned for the `Inexact` flag, stopping at the first non-zero. A result wider than p signals `InvalidOperation` |
+| `round(d)`, `Decimal.__round__()` | O((n + e)²) | O(n + e) | Not the same call: it returns an `int`, so it pays the conversion `int(d)` pays, and it rounds halves to even whatever the context's rounding mode says |
 | `Decimal.to_integral_value()`, `Decimal.to_integral_exact()`, `Decimal.to_integral()` | O(r + n) | O(r) | Rounds to an integer without `quantize()`'s precision check, so a value with more digits than p comes back rather than signalling. `to_integral_exact()` signals `Inexact` and `Rounded`; the other two do not |
 | `Decimal.normalize()` | O(n) | O(p) | Walks the coefficient to strip trailing zeros |
 | `Decimal.shift(other)`, `Decimal.rotate(other)` | O(n + p) | O(p) | The coefficient is taken to p digits first, so the result is at most p digits wide |
@@ -82,6 +91,7 @@ the other place an exponent turns into work, and there the precision caps it.
 | `Decimal.imag` | O(1) | O(1) | `Decimal(0)` |
 | `Decimal.radix()`, `Decimal.number_class()`, `Decimal.same_quantum(other)` | O(1) | O(1) | `radix()` is always `Decimal(10)`; `same_quantum()` compares exponents |
 | `Decimal.is_canonical()`, `Decimal.is_finite()`, `Decimal.is_infinite()`, `Decimal.is_nan()`, `Decimal.is_normal()`, `Decimal.is_qnan()`, `Decimal.is_signed()`, `Decimal.is_snan()`, `Decimal.is_subnormal()`, `Decimal.is_zero()` | O(1) | O(1) | Flag and exponent tests |
+| `bool(d)`, `Decimal.__bool__()` | O(1) | O(1) | False only for a zero, whatever its sign or exponent; a NaN is true |
 
 ### Context
 
@@ -91,9 +101,13 @@ the other place an exponent turns into work, and there the precision caps it.
 | `decimal.setcontext(c)` | O(1) | O(1) | The three pre-made contexts are copied; any other context is installed as it stands, so later changes to it are live |
 | `decimal.localcontext(ctx=None, **kwargs)` | O(1) | O(1) | Copies a context when the manager is built — not when the `with` is entered — and restores the previous one on exit. Keyword attributes are Python 3.11+ |
 | `decimal.Context(prec=None, rounding=None, Emin=None, Emax=None, capitals=None, clamp=None, flags=None, traps=None)` | O(1) | O(1) | Fixed number of fields; omitted ones come from `DefaultContext` |
-| `Context.copy()` | O(1) | O(1) | A fixed number of fields |
+| `Context.copy()`, `copy.copy(ctx)`, `Context.__copy__()` | O(1) | O(1) | A fixed number of fields |
+| `pickle.dumps(ctx)`, `copy.deepcopy(ctx)`, `Context.__reduce__()` | O(1) | O(1) | The fields, with the flags and traps as lists of the signals that are set |
+| `repr(ctx)`, `Context.__repr__()` | O(1) | O(1) | Every field, listing the signals that are set |
 | `Context.copy_decimal(num)` | O(1) | O(1) | For a `Decimal`, which is what the O(1) is about: it returns that same object, unrounded. An int pays `Decimal(int)`; a float or a string raises `TypeError` |
-| `Context.prec`, `Context.rounding`, `Context.Emin`, `Context.Emax`, `Context.capitals`, `Context.clamp` | O(1) | O(1) | Assignment validates the value and raises `ValueError` outside the module's limits |
+| `Context.prec`, `Context.rounding`, `Context.Emin`, `Context.Emax`, `Context.capitals`, `Context.clamp`, `Context.__getattribute__(name)` | O(1) | O(1) | |
+| `ctx.prec = value`, `Context.__setattr__(name, value)` | O(1) | O(1) | Validates the value, and raises for one of the wrong type or outside the module's limits. A name `Context` does not define raises `AttributeError` |
+| `del ctx.prec`, `Context.__delattr__(name)` | O(1) | O(1) | Refuses: raises `AttributeError` for every name, defined or not |
 | `Context.flags`, `Context.traps` | O(1) | O(1) | The same mapping object on every access, keyed by signal class |
 | `Context.clear_flags()`, `Context.clear_traps()` | O(1) | O(1) | A fixed set of signals |
 | `Context.Etiny()`, `Context.Etop()` | O(1) | O(1) | Derived from `Emin`, `Emax` and `prec` |
@@ -164,6 +178,7 @@ value is at most 767 digits whatever it is, so building a `Decimal` from one is 
 `Decimal` is immutable, so building one from a `Decimal` hands the same object back.
 
 ```python
+import copy
 import sys
 from decimal import Decimal
 
@@ -174,6 +189,7 @@ padded = Decimal('0' * 1000 + '1')       # O(L) with L = 1001, and n = 1
 assert len(padded.as_tuple().digits) == 1
 
 assert Decimal(text) is text             # O(1) - nothing to copy
+assert copy.deepcopy(text) is text       # O(1) - copy hands it back too
 
 whole = Decimal(10 ** 100)               # O(n²) - binary to decimal
 assert whole == Decimal('1' + '0' * 100)
@@ -202,6 +218,10 @@ from decimal import Decimal, getcontext, localcontext
 huge = Decimal('1E+999999')              # O(1) - one digit and an exponent
 assert huge.as_tuple() == (0, (1,), 999999)
 assert len(str(huge)) < 20               # O(n) on the coefficient, not the magnitude
+
+# hash() takes the exponent's logarithm, and equal values hash alike
+assert hash(huge) == hash(Decimal('10E+999998'))   # O(n + log e)
+assert hash(Decimal('1E+3')) == hash(1000)
 
 # At the default precision the gap is wider than anything that would be kept
 tiny = Decimal('1E-999999')
@@ -545,7 +565,8 @@ assert Decimal('19.99') * Decimal('3.0') == Decimal('59.970')
 - `Decimal(0.1)` where `Decimal('0.1')` was meant — it is bounded but it is not one tenth
 - `ln()`, `log10()` and non-integer `**` at a precision you do not need — they are
   superquadratic in it
-- Feeding a large `int` to `Decimal()` in a loop — that conversion is the quadratic one
+- Feeding a large `int` to `Decimal()` in a loop, or to an operator beside a `Decimal` — that
+  conversion is the quadratic one, and an operator pays it on every call
 - `int()` and `as_integer_ratio()` on a value with a large exponent — both write it out in full
 - Mutating `getcontext()` to change precision temporarily; `localcontext()` restores it for you
 
