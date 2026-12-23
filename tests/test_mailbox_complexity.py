@@ -124,6 +124,38 @@ Measurement scope:
   that keeps neither the messages nor any result, which is the difference
   between holding one message and holding all of them. `get_string()` is asserted to round-trip to the same text as
   `get_bytes()`.
+* The mapping operators are observed on all five formats, four messages each.
+  `del box[key]` and `box[key]` are asserted to call `remove()` and
+  `get_message()` once with that key, and `box[key]` with a factory to call
+  `get_file()` instead. Assigning to a missing key raises `KeyError` with the
+  length and every stored message unchanged. `iter(box)` lists no directory
+  and, on the single-file formats, precedes the scan: a message appended after
+  the iterator exists is still yielded. A message is asserted to be parsed only
+  when the loop reaches it. Deleting the next message mid-loop skips it on the
+  directory formats; adding or deleting raises `RuntimeError` at the next step
+  on the single-file ones, after the last message too, while replacing the
+  next message does not and yields the replacement.
+* `with box:` is guarded on `sys.version_info` for 3.15 and run on all five
+  formats: `lock()` is called once before the block and `close()` once after
+  it, whether or not the block raised. On the single-file formats a removal
+  made in a block that then raises is asserted to be on disk afterwards.
+* `mbox`, `MMDF` and `Babyl` answer `in` and `len()` from offsets already read:
+  both keep their answer after a second writer appends a message.
+* The `L` in the `Babyl.add()`, `Babyl.__setitem__()` and `Babyl.get_message()`
+  rows is asserted by content: 500 labels are each on the line that opens the
+  message after either write, and all 500 come back from a file that names them.
+* `Babyl.close()` after a removal and a replacement on a reopened mailbox is
+  asserted to raise `AttributeError` with a label Babyl reserves or one of the
+  user's own on the surviving message, leaving the removed and superseded
+  messages in the file beside the replacement, and to drop both when that
+  message has none. A label added since the mailbox was opened does not stop
+  the rewrite, and is named in the file's header. So are 500 labels whose
+  message was replaced by a plain one, which no surviving message carries.
+  Run on 3.11.18, 3.12.16, 3.13.18, 3.14.11 and 3.15.2.
+* The header operators on the message classes are asserted to be
+  `email.message.Message`'s own functions, and a message read from each format
+  to carry `compat32`. Their costs are measured in
+  `tests/test_email_complexity.py`, not here.
 * The exceptions are raised on their documented paths: `NoSuchMailboxError`
   from `create=False`, `NotEmptyError` from `remove_folder()` on a folder
   holding mail, `ExternalClashError` from a second dot lock and from a
@@ -175,7 +207,8 @@ Cost model:
 
 * A sequence name costs O(1) to carry, compare and write, so `K` counts names
   and no bound here is in their bytes. A folder full of kilobyte-long sequence
-  names is outside every `MH` bound on the page.
+  names is outside every `MH` bound on the page. A `Babyl` label is priced the
+  same way, so `L` counts labels.
 * A space cell marked *retained* is what the call still holds when it returns.
   Every line-oriented scan here peaks a line higher: the single-file tables of
   contents, and `.mh_sequences`, where one line may carry unbounded whitespace
@@ -183,6 +216,9 @@ Cost model:
 
 Not settled here:
 
+* `None` as a key. The single-file formats take it as "no key" inside their
+  lookup, so `box[None] = message` stores under it instead of raising. The
+  assignment row is asserted for an absent key of the type the format hands out.
 * Contention with another operating-system process. `lock()` is exercised
   through its dot lock, which two objects in this process do contend for, but
   the `lockf` range lock is per-process and no second process is started, so
@@ -206,7 +242,8 @@ Not settled here:
   `Maildir` with dotted entries from 3.13. Nothing varies `e` against `n` at a
   scale where the two terms could be told apart by cost.
 * `MMDF` and `Babyl` inherit the single-file rows from `mbox`, and only
-  `get_bytes()` and the `Babyl` specifics are exercised on them directly.
+  `get_bytes()`, the mapping operators, the `with` statement and the `Babyl`
+  specifics are exercised on them directly.
   The scan, the rewrite and the clash check are measured on `mbox` alone.
 * That the rewrite never *reads* the removed bytes, only that it does not
   write them. The seek-per-surviving-key loop is read from Lib/mailbox.py.
@@ -225,6 +262,9 @@ Not settled here:
 
 from __future__ import annotations
 
+import contextlib
+import email.message
+import email.policy
 import mailbox
 import os
 import pathlib
@@ -234,6 +274,7 @@ import sys
 import textwrap
 import time
 import tracemalloc
+import types
 from collections.abc import Callable
 from email.message import EmailMessage
 from typing import Any
@@ -1550,8 +1591,8 @@ class TestMHSequenceFile:
 
 
 class TestBabylStoresHeadersTwice:
-    """`Babyl.add()` | O(m + h): the headers are written once as received and
-    once as the visible set.
+    """`Babyl.add()` | O(m + h + L): the headers are written once as received
+    and once as the visible set, and the labels on a line of their own.
 
     Counted by occurrences of a distinctive header name in the file, against
     `mbox` writing the same message once.
@@ -1685,6 +1726,122 @@ class TestBabylStoresHeadersTwice:
                 f"{name}() kept or lost the first paragraph against the version boundary"
             )
         silent.close()
+
+    LABELS = [f"label-{index:03d}" for index in range(500)]
+
+    @pytest.mark.parametrize("replace", [False, True])
+    def test_every_label_is_written_with_the_message(
+        self, tmp_path: pathlib.Path, replace: bool
+    ) -> None:
+        """The `L` term on `add()` and `__setitem__()`."""
+        path = tmp_path / "archive.babyl"
+        box: Any = mailbox.Babyl(str(path))
+        labelled = mailbox.BabylMessage(message())
+        labelled.set_labels(self.LABELS)
+
+        if replace:
+            box.add(message())
+            box[0] = labelled
+        else:
+            box.add(labelled)
+        box.close()
+
+        # The mailbox-wide `Labels:` header names them too, so only the line
+        # that opens the message shows they were written with it.
+        label_lines = [line for line in path.read_bytes().splitlines() if line.startswith(b"1,,")]
+        assert len(label_lines) == 1
+        assert [label.strip().decode() for label in label_lines[0][3:].split(b",") if label] == (
+            self.LABELS
+        )
+
+    def test_every_label_comes_back_on_the_message(self, tmp_path: pathlib.Path) -> None:
+        """The `L` term on `get_message()`.
+
+        The labels are written into the file by hand, because a stored
+        `BabylMessage` cannot be read back on every supported version.
+        """
+        path = tmp_path / "archive.babyl"
+        box: Any = mailbox.Babyl(str(path))
+        box.add(message())
+        box.close()
+        stored = path.read_bytes()
+        labels_line = b"1,," + b",".join(label.encode() for label in self.LABELS)
+        assert stored.count(b"1,,") == 1
+        path.write_bytes(stored.replace(b"1,,", labels_line))
+
+        box = mailbox.Babyl(str(path))
+        assert [label.decode() for label in box.get_message(0).get_labels()] == self.LABELS
+        box.close()
+
+    @pytest.mark.parametrize("label", [None, "unseen", "mine"])
+    def test_a_reopened_labelled_mailbox_cannot_be_rewritten(
+        self, tmp_path: pathlib.Path, label: str | None
+    ) -> None:
+        """`Babyl.flush()`: labels read back as bytes, and the rewrite encodes them.
+
+        The unlabelled mailbox is the control, and rewrites.
+        """
+        path = tmp_path / "archive.babyl"
+        box: Any = mailbox.Babyl(str(path))
+        box.add(message("gone"))
+        box.add(message("old"))
+        kept = mailbox.BabylMessage(message("kept"))
+        kept.set_labels([] if label is None else [label])
+        box.add(kept)
+        box.close()
+
+        box = mailbox.Babyl(str(path))
+        del box[0]
+        box[1] = message("new")
+        if label is None:
+            box.close()
+        else:
+            with pytest.raises(AttributeError):
+                box.close()
+            assert os.listdir(tmp_path) == [path.name], "a temporary file was left behind"
+
+        again: Any = mailbox.Babyl(str(path))
+        written = path.read_bytes()
+        assert b"kept" in written and b"new" in written
+        for subject in (b"gone", b"old"):
+            assert (subject in written) == (label is not None)
+        assert len(again) == (2 if label is None else 4)
+        again.close()
+
+    def test_labels_added_since_opening_do_not_stop_the_rewrite(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        """The control on the condition: only labels read from the file fail."""
+        path = tmp_path / "archive.babyl"
+        box: Any = mailbox.Babyl(str(path))
+        box.add(message("gone"))
+        box.close()
+
+        box = mailbox.Babyl(str(path))
+        del box[0]
+        labelled = mailbox.BabylMessage(message("kept"))
+        labelled.set_labels(["mine", "yours"])
+        box.add(labelled)
+        box.close()
+
+        header = path.read_bytes().split(b"\037")[0]
+        assert b"mine" in header and b"yours" in header, "the header does not name the labels"
+        assert b"gone" not in path.read_bytes()
+
+    def test_the_rewrite_names_labels_no_survivor_carries(self, tmp_path: pathlib.Path) -> None:
+        """The labels are a term beside B: a plain replacement leaves the key's
+        labels in the table, and the rewrite puts them in the header."""
+        path = tmp_path / "archive.babyl"
+        box: Any = mailbox.Babyl(str(path))
+        labelled = mailbox.BabylMessage(message())
+        labelled.set_labels(self.LABELS)
+        box.add(labelled)
+        box[0] = message()
+        box.close()
+
+        header, stored = path.read_bytes().split(b"\037", 1)
+        assert all(label.encode() in header for label in self.LABELS)
+        assert b"label-" not in stored
 
     def test_labels_are_unioned_across_the_mailbox(self, tmp_path: pathlib.Path) -> None:
         babyl: Any = mailbox.Babyl(str(tmp_path / "archive.babyl"))
@@ -1830,6 +1987,295 @@ class TestMailboxWideOperations:
 
         assert isinstance(stored, bytes)
         assert b"s0" in stored
+        box.close()
+
+
+SINGLE_FILE = [mailbox.mbox, mailbox.MMDF, mailbox.Babyl]
+DIRECTORY = [mailbox.Maildir, mailbox.MH]
+
+
+def reopened(factory: Callable[..., Any], path: pathlib.Path, count: int = 4) -> Any:
+    """A freshly opened mailbox at `path` holding messages s0, s1, ..."""
+    box = factory(str(path))
+    for index in range(count):
+        box.add(message(f"s{index}"))
+    box.close()
+    return factory(str(path))
+
+
+def recorded_calls(
+    monkeypatch: pytest.MonkeyPatch, factory: Any, names: tuple[str, ...]
+) -> list[tuple[Any, ...]]:
+    """Record calls to the named methods of `factory`, still making them."""
+    calls: list[tuple[Any, ...]] = []
+
+    def recording(name: str, real: Callable[..., Any]) -> Callable[..., Any]:
+        def wrapper(self: Any, *args: Any) -> Any:
+            calls.append((name, *args))
+            return real(self, *args)
+
+        return wrapper
+
+    for name in names:
+        monkeypatch.setattr(factory, name, recording(name, getattr(factory, name)))
+    return calls
+
+
+class TestMappingOperators:
+    """`mailbox[key]`, `mailbox[key] = message`, `del mailbox[key]`,
+    `key in mailbox`, `len(mailbox)` and `iter(mailbox)`.
+
+    The base class writes three of these over the format's own methods, so
+    recording those calls shows which row prices the operator. The iteration
+    note is settled by changing the mailbox while the loop runs.
+    """
+
+    @pytest.mark.parametrize("factory", SINGLE_FILE + DIRECTORY)
+    def test_del_is_remove_and_a_lookup_is_get_message(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, factory: Any
+    ) -> None:
+        box = reopened(factory, tmp_path / "box")
+        key = next(iter(box.keys()))
+        calls = recorded_calls(monkeypatch, factory, ("get_message", "get_file", "remove"))
+
+        assert box[key]["Subject"] in {"s0", "s1", "s2", "s3"}
+        assert calls == [("get_message", key)]
+
+        calls.clear()
+        del box[key]
+        assert calls == [("remove", key)]
+        assert key not in box
+        with pytest.raises(KeyError):
+            del box[key]
+        box.close()
+
+    @pytest.mark.parametrize("factory", SINGLE_FILE + DIRECTORY)
+    def test_a_factory_is_given_the_file_instead(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, factory: Any
+    ) -> None:
+        reopened(factory, tmp_path / "box").close()
+        box = factory(str(tmp_path / "box"), factory=lambda stream: stream.read())
+        key = next(iter(box.keys()))
+        calls = recorded_calls(monkeypatch, factory, ("get_message", "get_file"))
+
+        assert b"Subject: s" in box[key]
+        assert calls == [("get_file", key)]
+        box.close()
+
+    @pytest.mark.parametrize("factory", SINGLE_FILE + DIRECTORY)
+    def test_assignment_replaces_and_never_adds(self, tmp_path: pathlib.Path, factory: Any) -> None:
+        box = reopened(factory, tmp_path / "box")
+        keys = box.keys()
+        before = {key: box.get_bytes(key) for key in keys}
+        missing = "absent" if factory is mailbox.Maildir else 99
+
+        with pytest.raises(KeyError):
+            box[missing] = message("nowhere")
+        assert {key: box.get_bytes(key) for key in box.keys()} == before
+
+        box[keys[1]] = message("replaced")
+        assert sorted(box.keys()) == sorted(keys), "a replacement changed the set of keys"
+        assert box[keys[1]]["Subject"] == "replaced"
+        box.close()
+
+    @pytest.mark.parametrize("factory", SINGLE_FILE)
+    def test_single_file_formats_answer_from_the_offsets(
+        self, tmp_path: pathlib.Path, factory: Any
+    ) -> None:
+        path = tmp_path / "box"
+        box = reopened(factory, path)
+        assert len(box) == 4 and 3 in box
+
+        other = factory(str(path))
+        assert other.add(message("late")) == 4
+        other.close()
+
+        assert len(box) == 4 and 4 not in box, "the file was read again"
+        box.close()
+        again = factory(str(path))
+        assert len(again) == 5 and 4 in again, "the second writer added nothing to miss"
+        again.close()
+
+    def test_asking_for_an_iterator_reads_nothing(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        listed = ListdirRecorder(monkeypatch)
+        for factory in DIRECTORY:
+            box = reopened(factory, tmp_path / factory.__name__)
+            listed.clear()
+            messages = iter(box)
+            assert listed.count() == 0, f"iter() of a {factory.__name__} listed a directory"
+            next(messages)
+            assert listed.count() > 0
+
+        for factory in SINGLE_FILE:
+            path = tmp_path / factory.__name__
+            box = reopened(factory, path)
+            messages = iter(box)
+            other = factory(str(path))
+            other.add(message("late"))
+            other.close()
+            assert [stored["Subject"] for stored in messages] == ["s0", "s1", "s2", "s3", "late"]
+            box.close()
+
+    @pytest.mark.parametrize("factory", SINGLE_FILE + DIRECTORY)
+    def test_each_message_is_read_as_the_loop_reaches_it(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, factory: Any
+    ) -> None:
+        box = reopened(factory, tmp_path / "box")
+        keys = box.keys()
+        calls = recorded_calls(monkeypatch, factory, ("get_message",))
+
+        for position, stored in enumerate(box, start=1):
+            assert isinstance(stored, mailbox.Message), "iteration yielded a key"
+            assert len(calls) == position, "a message was read ahead of the loop"
+        assert sorted(calls) == sorted(("get_message", key) for key in keys)
+        box.close()
+
+    @pytest.mark.parametrize("factory", DIRECTORY)
+    def test_a_directory_format_skips_a_message_deleted_ahead(
+        self, tmp_path: pathlib.Path, factory: Any
+    ) -> None:
+        box = reopened(factory, tmp_path / "box")
+        subjects = {key: box[key]["Subject"] for key in box.keys()}
+
+        seen: list[str] = []
+        gone = ""
+        for stored in box:
+            seen.append(stored["Subject"])
+            if len(seen) == 2:
+                ahead = next(key for key, subject in subjects.items() if subject not in seen)
+                gone = subjects[ahead]
+                del box[ahead]
+
+        assert len(seen) == 3 and gone not in seen
+        assert sorted([*seen, gone]) == ["s0", "s1", "s2", "s3"]
+
+    @pytest.mark.parametrize("factory", SINGLE_FILE)
+    @pytest.mark.parametrize("position", [1, 4])
+    @pytest.mark.parametrize("change", ["add", "delete"])
+    def test_a_single_file_loop_stops_at_an_add_or_a_delete(
+        self, tmp_path: pathlib.Path, factory: Any, position: int, change: str
+    ) -> None:
+        box = reopened(factory, tmp_path / "box")
+        messages = iter(box)
+        for _ in range(position):
+            next(messages)
+
+        if change == "add":
+            box.add(message("new"))
+        else:
+            del box[position - 1]
+
+        with pytest.raises(RuntimeError, match="changed size"):
+            next(messages)
+
+        for key in box.keys():
+            del box[key]
+        assert len(box) == 0, "looping over keys() did not delete every message"
+        box.close()
+
+    @pytest.mark.parametrize("factory", SINGLE_FILE)
+    def test_a_single_file_loop_survives_a_replacement(
+        self, tmp_path: pathlib.Path, factory: Any
+    ) -> None:
+        box = reopened(factory, tmp_path / "box")
+
+        seen = []
+        for stored in box:
+            seen.append(stored["Subject"])
+            if len(seen) == 1:
+                box[1] = message("replaced")
+
+        assert seen == ["s0", "replaced", "s2", "s3"]
+        box.close()
+
+    @pytest.mark.parametrize("factory", [mailbox.Mailbox, *SINGLE_FILE, *DIRECTORY])
+    def test_subscripting_a_class_gives_a_generic_alias(self, factory: Any) -> None:
+        alias = factory[mailbox.mboxMessage]
+
+        assert type(alias) is types.GenericAlias
+        assert alias.__origin__ is factory
+        assert alias.__args__ == (mailbox.mboxMessage,)
+
+
+class TestTheWithStatement:
+    """`Mailbox.__enter__()` | Same as `lock()`, `Mailbox.__exit__()` | Same
+    as `close()`, both from 3.15."""
+
+    @pytest.mark.skipif(sys.version_info < (3, 15), reason="mailboxes are context managers in 3.15")
+    @pytest.mark.parametrize("factory", SINGLE_FILE + DIRECTORY)
+    @pytest.mark.parametrize("fails", [False, True])
+    def test_it_locks_then_closes(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, factory: Any, fails: bool
+    ) -> None:
+        box = reopened(factory, tmp_path / "box")
+        key = box.keys()[1]
+        calls = recorded_calls(monkeypatch, factory, ("lock", "close"))
+
+        outcome = pytest.raises(ZeroDivisionError) if fails else contextlib.nullcontext()
+        with outcome:
+            with box as entered:
+                assert entered is box
+                assert calls == [("lock",)]
+                del box[key]
+                if fails:
+                    raise ZeroDivisionError
+
+        assert calls == [("lock",), ("close",)]
+        again = factory(str(tmp_path / "box"))
+        assert len(again) == 3, "the removal did not reach the disk"
+        again.close()
+
+    @pytest.mark.skipif(
+        sys.version_info >= (3, 15), reason="mailboxes are context managers in 3.15"
+    )
+    def test_it_is_refused_before_3_15(self, tmp_path: pathlib.Path) -> None:
+        box: Any = mailbox.mbox(str(tmp_path / "box"))
+        with pytest.raises(TypeError):
+            with box:
+                pass
+        box.close()
+
+
+class TestHeaderOperatorsAreInherited:
+    """The `Message` section's pointer to the `email` page, which prices these
+    operators for every class that leaves them alone."""
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "__getitem__",
+            "__setitem__",
+            "__delitem__",
+            "__contains__",
+            "__len__",
+            "__iter__",
+            "__str__",
+            "__bytes__",
+        ],
+    )
+    def test_no_message_class_overrides_them(self, name: str) -> None:
+        for message_class in (
+            mailbox.Message,
+            mailbox.MaildirMessage,
+            mailbox.mboxMessage,
+            mailbox.MMDFMessage,
+            mailbox.MHMessage,
+            mailbox.BabylMessage,
+        ):
+            assert getattr(message_class, name) is getattr(email.message.Message, name)
+
+    @pytest.mark.parametrize("factory", SINGLE_FILE + DIRECTORY)
+    def test_a_message_read_from_a_mailbox_carries_compat32(
+        self, tmp_path: pathlib.Path, factory: Any
+    ) -> None:
+        box = reopened(factory, tmp_path / "box", count=1)
+        assert message().policy is not email.policy.compat32
+
+        (stored,) = box
+
+        assert stored.policy is email.policy.compat32
         box.close()
 
 

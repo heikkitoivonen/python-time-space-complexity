@@ -395,6 +395,7 @@ DUNDER_MODULES = {
     "logging.config",
     "logging.handlers",
     "lzma",
+    "mailbox",
     "mailcap",
     "marshal",
     "math",
