@@ -38,8 +38,9 @@ Measurement scope:
   Unique prefixes match, ambiguous ones raise with `opt` set, and an exact
   match wins over a longer entry. `longopts` given as one string is
   accepted.
-* `GetoptError` carries `msg` and `opt`, `str()` of it is `msg`, and
-  `getopt.error` is the same class.
+* `GetoptError` carries `msg` and `opt`, and `getopt.error` is the same class.
+  `str()` of an error returns the `msg` object itself, asserted by identity on
+  a 100,000-character message.
 * Optional arguments (`::` and `=?`), attached and separate, and the
   in-order mode of a leading `-` are asserted on 3.14+; on earlier versions `o::` is asserted to require an
   argument, so the version boundary is checked from both sides.
@@ -344,6 +345,12 @@ class TestGetoptError:
 
     def test_opt_defaults_to_empty(self) -> None:
         assert getopt.GetoptError("message").opt == ""
+
+    def test_str_returns_the_message_object_itself(self) -> None:
+        msg = "m" * 100_000
+        error = getopt.GetoptError(msg, "size")
+        assert str(error) is msg
+        assert error.__str__() is msg
 
     def test_error_is_the_same_class(self) -> None:
         assert getopt.error is getopt.GetoptError

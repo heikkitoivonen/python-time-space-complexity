@@ -32,6 +32,7 @@ short-option clusters such as `-abc` are.
 |-----------|------|-------|-------|
 | `getopt.GetoptError(msg, opt='')` | O(1) | O(1) | Raised for an unknown option, a missing argument, an argument given to an option that takes none, or an ambiguous long-option prefix |
 | `GetoptError.msg`, `GetoptError.opt` | O(1) | O(1) | The message, and the option it concerns without its leading dashes |
+| `str(error)`, `GetoptError.__str__()` | O(1) | O(1) | `msg` itself, without `opt` |
 | `getopt.error` | O(1) | O(1) | An alias of `GetoptError` |
 
 ## Parsing Command-Line Arguments

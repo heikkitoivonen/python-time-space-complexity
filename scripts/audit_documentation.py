@@ -339,6 +339,13 @@ DUNDER_MODULES = {
     "fileinput",
     "fnmatch",
     "ftplib",
+    "gc",
+    "genericpath",
+    "getopt",
+    "getpass",
+    "gettext",
+    "glob",
+    "grp",
     "builtins",
 }
 # A class's own row prices its construction, and __annotate__ is annotation metadata.
