@@ -10,17 +10,19 @@ Sizes throughout. For a class: `m` is the names `dir()` reports, `c` the classes
 resolution order, `y` its metaclass chain's depth (1 for an ordinary class) and `h` the entries in
 its `__dict__`. For a callable: `p` is the parameters in its signature, `a` the arguments supplied
 to a call, `w` the links in a `__wrapped__`, `partial` or bound-method chain, and `r` the length of
-a rendering where producing one is the operation. For a code object: `i` is its instructions, `g`
-the global and attribute names it references, `f` its free variables, `v` its local variables and
-`x` a frame's current offset into it. For source text: `F` is the lines in the defining file, `t`
-the lines from a definition to the end of that file and `b` the lines in the definition's own
-block. For a docstring: `n` is its characters, `L` its lines and `z` its leading blank ones.
-Finally `d` is the frames on the stack and `M` the modules in `sys.modules`.
+a rendering where producing one is the operation, which is also taken as the cost of the `repr()`
+calls behind it. For a code object: `i` is its instructions, `g` the global and attribute names it
+references, `f` its free variables, `v` its local variables and `x` a frame's current offset into
+it. For source text: `F` is the lines in the defining file, `t` the lines from a definition to the
+end of that file and `b` the lines in the definition's own block. For a docstring: `n` is its
+characters, `L` its lines and `z` its leading blank ones. Finally `d` is the frames on the stack and
+`M` the modules in `sys.modules`.
 
-Two things are treated as O(1) unless a row says otherwise: reading one attribute with `getattr`,
-and one operation on a short string such as a name, a path or a suffix. Everything counted above is
-a number of *items* — lines, names, parameters, frames — not the characters inside one. The
-functions that walk the MRO in Python rather than in C are priced in `c`.
+Three things are treated as O(1) unless a row says otherwise: reading one attribute with `getattr`,
+one operation on a short string such as a name, a path or a suffix, and hashing or comparing one
+default, annotation or argument value. Everything counted above is a number of *items* — lines,
+names, parameters, frames — not the characters inside one. The functions that walk the MRO in Python
+rather than in C are priced in `c`.
 
 ## Complexity Reference
 
@@ -91,20 +93,32 @@ functions that walk the MRO in Python rather than in C are priced in `c`.
 | `Signature.from_callable(obj, *, follow_wrapped=True, ...)` | O(w·p), O(w·p + v) on Python 3.11 | O(w + p), O(w + p + v) on Python 3.11 | What `signature()` calls, with the same arguments |
 | `Signature.parameters` | O(1) | O(1) | The same `mappingproxy` on every access, over the ordered mapping built with the signature |
 | `Signature.return_annotation` | O(1) | O(1) | Attribute read; `Signature.empty` when absent |
-| `Signature.replace(*, parameters, return_annotation)` | O(p) | O(p) | Builds a new `Signature`; the original is untouched |
+| `Signature.replace(*, parameters, return_annotation)`, `copy.replace(sig, ...)`, `Signature.__replace__(...)` | O(p) | O(p) | Builds a new `Signature`; the original is untouched. `copy.replace()` and `__replace__()` are Python 3.13+ |
 | `Signature.bind(*args, **kwargs)`, `Signature.bind_partial(*args, **kwargs)` | O(p + a) | O(p + a) | a = arguments supplied; a `*args` or `**kwargs` parameter collects all of them. `bind()` raises `TypeError` on a missing required parameter, `bind_partial()` allows it |
 | `Signature.format(*, max_width=None, quote_annotation_strings=True)` | O(r) | O(r) | Python 3.13+. `str(sig)` is the same work. `quote_annotation_strings` is Python 3.14+ — passing it on 3.13 raises `TypeError` |
+| `str(sig)`, `repr(sig)`, `Signature.__str__()`, `Signature.__repr__()` | O(r) | O(r) | Formats every default and annotation on each call |
+| `sig1 == sig2`, `Signature.__eq__(other)` | O(p) | O(p) | Ignores the order of keyword-only parameters |
+| `hash(sig)`, `Signature.__hash__()` | O(p) | O(p) | Hashes every default and annotation on each call, so an unhashable one, such as a `[]` default, raises `TypeError` |
+| `copy.copy(sig)`, `Signature.__reduce__()` | O(p) | O(p) | A new `Signature` sharing every `Parameter`. Pickling adds the cost of pickling each default and annotation |
+| `Signature.__setstate__(state)` | O(1) | O(1) | Restores the return annotation |
 | `Signature.empty` | O(1) | O(1) | The sentinel for "no annotation" |
 | `inspect.Parameter(name, kind, *, default, annotation)` | O(1) | O(1) | Validates the name and the kind |
 | `Parameter.name`, `Parameter.kind`, `Parameter.default`, `Parameter.annotation` | O(1) | O(1) | Attribute reads on an immutable object |
 | `Parameter.kind.description` | O(1) | O(1) | The human-readable form of the kind, such as `'positional or keyword'` |
-| `Parameter.replace(*, name, kind, default, annotation)` | O(1) | O(1) | Builds a new `Parameter` |
+| `Parameter.replace(*, name, kind, default, annotation)`, `copy.replace(param, ...)`, `Parameter.__replace__(...)` | O(1) | O(1) | Builds a new `Parameter`. `copy.replace()` and `__replace__()` are Python 3.13+ |
+| `str(param)`, `repr(param)`, `Parameter.__str__()`, `Parameter.__repr__()` | O(r) | O(r) | Formats the default and annotation |
+| `param1 == param2`, `Parameter.__eq__(other)` | O(1) | O(1) | Compares name, kind, default and annotation |
+| `hash(param)`, `Parameter.__hash__()` | O(1) | O(1) | An unhashable default or annotation raises `TypeError` |
+| `copy.copy(param)`, `Parameter.__reduce__()`, `Parameter.__setstate__(state)` | O(1) | O(1) | The copy shares the default and annotation |
 | `Parameter.empty` | O(1) | O(1) | The same sentinel as `Signature.empty` |
 | `inspect.BoundArguments` | O(1) | O(1) | Holds the signature and the `arguments` mapping the bind produced |
 | `BoundArguments.arguments` | O(1) | O(1) | The mutable mapping itself, not a copy |
 | `BoundArguments.args`, `BoundArguments.kwargs` | O(p + a) | O(p + a) | Rebuilt from `arguments` on every access, variadic entries expanded |
 | `BoundArguments.signature` | O(1) | O(1) | The `Signature` the bind came from |
 | `BoundArguments.apply_defaults()` | O(p) | O(p) | Fills every unsupplied parameter that has a default |
+| `bound1 == bound2`, `BoundArguments.__eq__(other)` | O(p + a) | O(p) | Compares the signatures, then the arguments. A `BoundArguments` is not hashable |
+| `repr(bound)`, `BoundArguments.__repr__()` | O(r) | O(r) | Formats every value in `arguments` |
+| `copy.copy(bound)`, `BoundArguments.__getstate__()`, `BoundArguments.__setstate__(state)` | O(1) | O(1) | The copy shares the `arguments` mapping, so assigning an entry in one changes both |
 
 ### Argument specs and call binding
 
@@ -135,6 +149,10 @@ functions that walk the MRO in Python rather than in C are priced in `c`.
 | `inspect.FrameInfo`, `inspect.Traceback` | O(1) | O(1) | The records the four above yield. `FrameInfo` is a class from Python 3.11 |
 | `FrameInfo.frame`, `FrameInfo.filename`, `FrameInfo.lineno`, `FrameInfo.function`, `FrameInfo.code_context`, `FrameInfo.index`, `FrameInfo.positions` | O(1) | O(1) | Attribute reads. `positions` is Python 3.11+ |
 | `Traceback.filename`, `Traceback.lineno`, `Traceback.function`, `Traceback.code_context`, `Traceback.index`, `Traceback.positions` | O(1) | O(1) | The same fields without the frame; `positions` is Python 3.11+ |
+| `repr(frame_info)`, `FrameInfo.__repr__()` | O(x + context) | O(context) | Every field as `name=value`; the frame's own `repr()` resolves its current line |
+| `repr(traceback_info)`, `Traceback.__repr__()` | O(context) | O(context) | Every field as `name=value` |
+| `copy.copy(frame_info)`, `copy.copy(traceback_info)`, `FrameInfo.__getnewargs__()`, `Traceback.__getnewargs__()` | O(1) | O(1) | `__getnewargs__()` returns the fields without `positions`; the copy shares every field and keeps `positions`. Pickling a `FrameInfo` raises `TypeError`, because a frame cannot be pickled |
+| `copy.replace(frame_info, ...)`, `copy.replace(traceback_info, ...)`, `FrameInfo.__replace__(...)`, `Traceback.__replace__(...)` | O(1) | O(1) | Python 3.13+. The result has no `positions` attribute, so its `repr()` raises `AttributeError` |
 
 ### Constants and flags
 
@@ -145,7 +163,7 @@ functions that walk the MRO in Python rather than in C are priced in `c`.
 | `inspect.GEN_CREATED`, `inspect.GEN_RUNNING`, `inspect.GEN_SUSPENDED`, `inspect.GEN_CLOSED` | O(1) | O(1) | The strings `getgeneratorstate()` returns |
 | `inspect.CORO_CREATED`, `inspect.CORO_RUNNING`, `inspect.CORO_SUSPENDED`, `inspect.CORO_CLOSED` | O(1) | O(1) | The strings `getcoroutinestate()` returns |
 | `inspect.AGEN_CREATED`, `inspect.AGEN_RUNNING`, `inspect.AGEN_SUSPENDED`, `inspect.AGEN_CLOSED` | O(1) | O(1) | Python 3.12+; the strings `getasyncgenstate()` returns |
-| `inspect.BufferFlags` | O(1) | O(1) | Python 3.12+; an `IntFlag` of the buffer-protocol request flags |
+| `inspect.BufferFlags` | O(1) | O(1) | Python 3.12+; an `IntFlag` of the buffer-protocol request flags. [The `enum` page](enum.md) prices its operators and other dunders |
 
 ## Predicates Read Flags
 

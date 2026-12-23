@@ -124,6 +124,30 @@ Measurement scope:
   `getargvalues(frame).locals` supports `__setitem__` write-through on 3.13+
   and is a plain `dict` snapshot before, and a class's `findsource()` is
   timed against file size on both sides.
+* The comparison, hash and rendering dunders of `Signature`, `Parameter` and
+  `BoundArguments` are settled by defaults, annotations and argument values
+  that count their own `__eq__`, `__hash__` and `__repr__`: at 4 and 400
+  parameters, half of them keyword-only, a signature's hash, comparison and
+  rendering each make one call per default, and a second one makes as many
+  again. `*args` bindings of 4 and 400 values make one comparison and one
+  `repr()` per value at p = 1. That keyword-only parameters are matched
+  through a dict, rather than by a scan, is read from `_hash_basis()` in
+  Lib/inspect.py. Hashing a signature and comparing two each
+  have a traced peak over 5x and under 60x larger for 32,000 parameters than
+  for 2,000, where linear predicts 16x; `BoundArguments.__eq__` over 32,000
+  collected values peaks under 5 KB. A 200,000-character default puts over
+  200,000 bytes into the traced peak of each rendering dunder.
+* `copy.copy()` of the three is settled by identity: a new `Signature` over the
+  same `Parameter` objects, a new `Parameter` over the same default and
+  annotation, a new `BoundArguments` over the same mapping. All three round-trip
+  through pickle at every protocol, and a counting `__reduce__` on a default is
+  called once per pickle.
+* `FrameInfo` and `Traceback` format each of 3 and 300 `code_context` entries
+  once. `repr()` of a `FrameInfo` 1 and 10,000 statements into its frame's
+  function is timed, and costs more than 5x, which is the line-table walk in
+  the frame's own `repr()`; with context held at zero that is the only size
+  that moves. Copies share every field and `positions`; `copy.replace()` and
+  `__replace__()`, on 3.13+, leave `positions` out.
 * The reference rows no behavioural test reaches - the `Signature` and
   `Parameter` constructors, `from_callable()`, `format()`, the annotation
   formatters, `getabsfile()`, the coroutine and async-generator state
@@ -158,11 +182,21 @@ Not settled here:
 * `Parameter.kind.description` is an attribute of the kind enum member rather
   than of `Parameter`, so the audit cannot resolve it statically. It is
   asserted on a real signature in the signature example block.
+* The named-tuple dunders of `Attribute`, `FullArgSpec`, `Arguments`, `ArgInfo`
+  and `ClosureVars`. The classes are absent from the official API inventory,
+  so the audit does not ask for them, and the page does not price them.
+* A default, annotation or argument value whose own `__hash__` or `__eq__`
+  grows with its size, or whose `__repr__` costs more than the length it
+  returns. The page's cost model prices the first two at O(1) and the third at
+  that length, and the counters show how many are made in total, not which
+  value took each. Pickling cost beyond the one `__reduce__`
+  per default belongs to `pickle`.
 * Costs that depend on character counts rather than the page's line, name and
   parameter counts: the length of a source line, a path, a parameter name or
   an argument `repr`. The page's cost model, stated in its size-variable
   paragraph, prices an attribute read and one operation on a short string at
-  O(1) and counts items rather than characters, and no test varies them. `cleandoc()`'s
+  O(1) and counts items rather than characters, and no test varies them, the
+  200,000-character default above apart. `cleandoc()`'s
   leading-blank term is priced and timed, but in lines rather than
   characters.
 * Two superlinear terms are priced out of the page rather than into it,
@@ -181,10 +215,12 @@ Not settled here:
 
 from __future__ import annotations
 
+import copy
 import dis
 import inspect
 import linecache
 import pathlib
+import pickle
 import re
 import struct
 import subprocess
@@ -1766,6 +1802,434 @@ class TestSourceHelpers:
     def test_cleandoc_removes_the_common_margin(self) -> None:
         assert inspect.cleandoc("a\n    b\n      c\n") == "a\nb\n  c"
         assert inspect.cleandoc("\n\n  only\n\n") == "only"
+
+
+class Counting:
+    """A value that tallies the hash, equality, repr and pickle calls it takes."""
+
+    calls: dict[str, int] = {}
+
+    def __init__(self, key: int = 0) -> None:
+        self.key = key
+
+    def _tally(self, name: str) -> None:
+        self.calls[name] = self.calls.get(name, 0) + 1
+
+    def __hash__(self) -> int:
+        self._tally("hash")
+        return hash(self.key)
+
+    def __eq__(self, other: object) -> bool:
+        self._tally("eq")
+        return isinstance(other, Counting) and self.key == other.key
+
+    def __repr__(self) -> str:
+        self._tally("repr")
+        return f"<{self.key}>"
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        self._tally("reduce")
+        return (Counting, (self.key,))
+
+
+@pytest.fixture
+def calls() -> dict[str, int]:
+    """The shared tally of `Counting`, emptied for the test."""
+    Counting.calls.clear()
+    return Counting.calls
+
+
+def peak_bytes(func: Callable[[], Any]) -> int:
+    """Traced peak of one call, after a warm-up call."""
+    func()
+    tracemalloc.start()
+    try:
+        func()
+        return tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+
+def counted_signature(parameters: int, *, reverse_keywords: bool = False) -> inspect.Signature:
+    """`parameters` parameters, the second half keyword-only, each with its own
+    counting default."""
+    half = parameters // 2
+    keywords = range(half, parameters)
+    order = [*range(half), *(reversed(keywords) if reverse_keywords else keywords)]
+    return inspect.Signature(
+        [
+            inspect.Parameter(
+                f"arg{index}",
+                inspect.Parameter.POSITIONAL_OR_KEYWORD
+                if index < half
+                else inspect.Parameter.KEYWORD_ONLY,
+                default=Counting(index),
+            )
+            for index in order
+        ]
+    )
+
+
+def sample(alpha: int, beta: Any = 2, *rest: int, gamma: float = 1.0, **options: int) -> bool:
+    """Has every shape of parameter the pickled objects need to carry."""
+    return True
+
+
+class TestSignatureComparisonAndHash:
+    """`Signature.__eq__` and `__hash__` | O(p) | O(p), `Parameter`'s | O(1).
+
+    Defaults that count their calls separate one visit per parameter on every
+    call from a cached result.
+    """
+
+    @pytest.mark.parametrize("parameters", [4, 400])
+    def test_hashing_visits_each_default_once_per_call(
+        self, calls: dict[str, int], parameters: int
+    ) -> None:
+        signature = counted_signature(parameters)
+        first = hash(signature)
+        assert calls == {"hash": parameters}
+
+        assert hash(signature) == first
+        assert calls == {"hash": 2 * parameters}  # nothing was cached
+
+    @pytest.mark.parametrize("parameters", [4, 400])
+    def test_comparing_visits_each_default_once(
+        self, calls: dict[str, int], parameters: int
+    ) -> None:
+        left, right = counted_signature(parameters), counted_signature(parameters)
+        assert left == right
+        assert calls == {"eq": parameters}
+
+        assert left == right
+        assert calls == {"eq": 2 * parameters}  # nothing was cached
+
+    def test_keyword_only_order_does_not_matter(self, calls: dict[str, int]) -> None:
+        left = counted_signature(400)
+        right = counted_signature(400, reverse_keywords=True)
+        assert list(left.parameters) != list(right.parameters)
+
+        assert left == right
+        assert calls == {"eq": 400}
+        assert hash(left) == hash(right)
+
+    def test_positional_order_does_matter(self) -> None:
+        def forwards(alpha, beta): ...
+
+        def backwards(beta, alpha): ...
+
+        assert inspect.signature(forwards) != inspect.signature(backwards)
+
+    def test_an_annotation_is_hashed_and_compared_too(self, calls: dict[str, int]) -> None:
+        kind = inspect.Parameter.POSITIONAL_OR_KEYWORD
+        left, right = (
+            inspect.Parameter("alpha", kind, default=Counting(1), annotation=Counting(2))
+            for _ in range(2)
+        )
+        assert left == right
+        assert calls == {"eq": 2}
+        assert hash(left) == hash(right)
+        assert calls == {"eq": 2, "hash": 4}
+        assert left != left.replace(name="beta")
+        assert left != left.replace(kind=inspect.Parameter.KEYWORD_ONLY)
+
+        calls.clear()
+        returning = inspect.Signature(return_annotation=Counting(3))
+        hash(returning)
+        assert returning == inspect.Signature(return_annotation=Counting(3))
+        assert calls == {"hash": 1, "eq": 1}
+
+    def test_an_unhashable_default_or_annotation_is_refused(self) -> None:
+        def defaulted(alpha=[]): ...  # noqa: B006 - the unhashable default is the subject
+
+        signature = inspect.signature(defaulted)
+        parameter = signature.parameters["alpha"]
+        annotated = parameter.replace(default=1, annotation=[])
+        for value in (
+            signature,
+            parameter,
+            annotated,
+            inspect.Signature([annotated]),
+            inspect.Signature(return_annotation=[]),
+        ):
+            with pytest.raises(TypeError, match="unhashable type: 'list'"):
+                hash(value)
+
+    @pytest.mark.serial
+    def test_both_build_a_view_of_every_parameter(self) -> None:
+        def build(parameters: int) -> inspect.Signature:
+            kind = inspect.Parameter.KEYWORD_ONLY
+            return inspect.Signature(
+                [inspect.Parameter(f"arg{index}", kind) for index in range(parameters)]
+            )
+
+        few, many = (build(2_000), build(2_000)), (build(32_000), build(32_000))
+        hashing = [peak_bytes(lambda pair=pair: hash(pair[0])) for pair in (few, many)]
+        comparing = [peak_bytes(lambda pair=pair: pair[0] == pair[1]) for pair in (few, many)]
+
+        assert 5 * hashing[0] < hashing[1] < 60 * hashing[0], hashing
+        assert 5 * comparing[0] < comparing[1] < 60 * comparing[0], comparing
+
+
+class TestBoundArgumentsProtocols:
+    """`BoundArguments.__eq__` | O(p + a) | O(p) and `__repr__` | O(r) | O(r)."""
+
+    @staticmethod
+    def _collected(count: int) -> inspect.BoundArguments:
+        def target(*rest): ...
+
+        return inspect.signature(target).bind(*(Counting(index) for index in range(count)))
+
+    @pytest.mark.parametrize("arguments", [4, 400])
+    def test_each_collected_value_is_compared_and_formatted_once(
+        self, calls: dict[str, int], arguments: int
+    ) -> None:
+        left, right = self._collected(arguments), self._collected(arguments)
+        assert left == right
+        assert calls == {"eq": arguments}
+
+        calls.clear()
+        assert repr(left) == f"<BoundArguments (rest={left.arguments['rest']!r})>"
+        assert calls == {"repr": 2 * arguments}  # once here, once in the expectation
+
+    @pytest.mark.parametrize("parameters", [4, 400])
+    def test_the_signatures_are_compared_first(
+        self, calls: dict[str, int], parameters: int
+    ) -> None:
+        left, right = (counted_signature(parameters).bind() for _ in range(2))
+        assert left == right
+        assert calls == {"eq": parameters}
+
+        def one(alpha): ...
+
+        calls.clear()
+        signature = inspect.signature(one)
+        first = signature.bind(Counting())
+        assert first != signature.replace(return_annotation=int).bind(Counting())
+        assert calls == {}  # the arguments were not reached
+        assert first == signature.replace().bind(Counting())
+        assert calls == {"eq": 1}
+        assert first != signature.bind(Counting(1))
+        assert calls == {"eq": 2}
+
+    @pytest.mark.serial
+    def test_comparing_collected_values_allocates_no_second_tuple(self) -> None:
+        def target(*rest): ...
+
+        left, right = (inspect.signature(target).bind(*range(32_000)) for _ in range(2))
+        assert left == right
+        assert peak_bytes(lambda: left == right) < 5_000
+
+    def test_it_is_not_hashable(self) -> None:
+        with pytest.raises(TypeError, match="unhashable type: 'BoundArguments'"):
+            hash(inspect.signature(sample).bind(1))
+
+
+class TestSignatureRendering:
+    """`str()` and `repr()` of a `Signature` or `Parameter` | O(r) | O(r)."""
+
+    @pytest.mark.parametrize("parameters", [4, 400])
+    @pytest.mark.parametrize("render", [str, repr])
+    def test_every_default_and_annotation_is_formatted_on_each_call(
+        self, calls: dict[str, int], render: Callable[[Any], str], parameters: int
+    ) -> None:
+        signature = counted_signature(parameters).replace(return_annotation=Counting(parameters))
+        text = render(signature)
+        assert calls == {"repr": parameters + 1}
+        assert render(signature) == text
+        assert calls == {"repr": 2 * (parameters + 1)}
+
+        calls.clear()
+        parameter = signature.parameters["arg0"].replace(annotation=Counting(1))
+        assert "arg0: <1> = <0>" in render(parameter)
+        assert calls == {"repr": 2}
+
+    def test_the_repr_wraps_the_str(self) -> None:
+        signature = inspect.signature(sample)
+        assert repr(signature) == f"<Signature {signature}>"
+        parameter = signature.parameters["gamma"]
+        assert repr(parameter) == f'<Parameter "{parameter}">'
+
+    @pytest.mark.serial
+    def test_a_long_default_is_held_in_the_result(self) -> None:
+        def target(alpha="x" * 200_000): ...
+
+        signature = inspect.signature(target)
+        parameter = signature.parameters["alpha"]
+        bound = signature.bind()
+        bound.apply_defaults()
+        for render, value in (
+            (str, signature),
+            (repr, signature),
+            (str, parameter),
+            (repr, parameter),
+            (repr, bound),
+        ):
+            assert len(render(value)) > 200_000
+            assert peak_bytes(lambda render=render, value=value: render(value)) > 200_000
+
+
+class TestSignatureObjectsCopyAndPickle:
+    """`Signature.__reduce__` | O(p) | O(p); `Parameter`'s and
+    `BoundArguments`' copy hooks | O(1) | O(1). What a copy shares is settled
+    by identity."""
+
+    def test_copying_a_signature_shares_its_parameters(self) -> None:
+        signature = inspect.signature(sample)
+        cls, args, state = signature.__reduce__()  # type: ignore[misc]
+        assert cls is inspect.Signature
+        assert all(a is b for a, b in zip(args[0], signature.parameters.values(), strict=True))
+
+        copied = copy.copy(signature)
+        assert copied is not signature
+        assert copied == signature
+        assert copied.parameters is not signature.parameters
+        assert list(copied.parameters) == list(signature.parameters)
+        for name, parameter in signature.parameters.items():
+            assert copied.parameters[name] is parameter
+
+        target = inspect.Signature()
+        target.__setstate__(state)  # type: ignore[attr-defined]
+        assert target.return_annotation is signature.return_annotation
+        assert not target.parameters
+
+    def test_copying_a_parameter_shares_its_default_and_annotation(self) -> None:
+        default, annotation = object(), object()
+        parameter = inspect.Parameter(
+            "alpha", inspect.Parameter.KEYWORD_ONLY, default=default, annotation=annotation
+        )
+        copied = copy.copy(parameter)
+        assert copied is not parameter
+        assert (copied.name, copied.kind) == ("alpha", inspect.Parameter.KEYWORD_ONLY)
+        assert copied.default is default
+        assert copied.annotation is annotation
+
+        target = inspect.Parameter("beta", inspect.Parameter.KEYWORD_ONLY)
+        target.__setstate__(parameter.__reduce__()[2])  # type: ignore[attr-defined,misc]
+        assert target.name == "beta"
+        assert target.default is default
+        assert target.annotation is annotation
+
+    def test_copying_a_binding_shares_the_arguments_mapping(self) -> None:
+        bound = inspect.signature(sample).bind(1)
+        copied = copy.copy(bound)
+        assert copied is not bound
+        assert copied.signature is bound.signature
+        assert copied.arguments is bound.arguments
+
+        copied.arguments["beta"] = 3
+        assert bound.arguments["beta"] == 3
+
+        state: Any = bound.__getstate__()
+        assert state["arguments"] is bound.arguments
+
+    @pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+    def test_all_three_round_trip_through_pickle(
+        self, calls: dict[str, int], protocol: int
+    ) -> None:
+        signature = inspect.signature(sample)
+        bound = signature.bind(1, 2, 3, gamma=4.0, extra=5)
+        for value in (signature, signature.parameters["gamma"], bound):
+            assert pickle.loads(pickle.dumps(value, protocol)) == value
+
+        pickle.dumps(counted_signature(40), protocol)
+        assert calls == {"reduce": 40}
+
+    @pytest.mark.skipif(sys.version_info < (3, 13), reason="__replace__ is Python 3.13+")
+    def test_copy_replace_builds_a_new_object(self) -> None:
+        replace: Any = vars(copy)["replace"]
+        signature: Any = inspect.signature(sample)
+        parameter: Any = signature.parameters["beta"]
+        for narrowed in (
+            replace(signature, return_annotation=int),
+            signature.__replace__(return_annotation=int),
+        ):
+            assert narrowed.return_annotation is int
+            assert narrowed.parameters["beta"] is parameter
+        assert signature.return_annotation == "bool"
+        for changed in (replace(parameter, default=5), parameter.__replace__(default=5)):
+            assert changed.default == 5
+            assert changed.annotation is parameter.annotation
+        assert parameter.default == 2
+
+
+class TestFrameRecordProtocols:
+    """`FrameInfo.__repr__` | O(x + context), `Traceback.__repr__` | O(context),
+    and the O(1) copy and replace rows."""
+
+    @staticmethod
+    def _records(context: list[Any] | None) -> list[Any]:
+        frame = inspect.currentframe()
+        assert frame is not None
+        positions = dis.Positions(1, 1, 0, 4)
+        fields: tuple[Any, ...] = ("sample.py", 1, "sample", context, 0)
+        return [
+            inspect.FrameInfo(frame, *fields, positions=positions),  # type: ignore[call-arg]
+            inspect.Traceback(*fields, positions=positions),  # type: ignore[call-arg]
+        ]
+
+    @pytest.mark.parametrize("context", [3, 300])
+    def test_repr_formats_every_field_and_context_line(
+        self, calls: dict[str, int], context: int
+    ) -> None:
+        for record in self._records([Counting(index) for index in range(context)]):
+            calls.clear()
+            text = repr(record)
+            assert calls == {"repr": context}
+            names = [*record._fields, "positions"]
+            fields = ", ".join(f"{name}={getattr(record, name)!r}" for name in names)
+            assert text == f"{type(record).__name__}({fields})"
+
+    @pytest.mark.timing
+    def test_the_frame_s_repr_walks_the_line_table(self) -> None:
+        def measure(statements: int) -> float:
+            def probe() -> float:
+                frame = sys._getframe(1)
+                try:
+                    record = inspect.FrameInfo(frame, "sample.py", 1, "spread", None, None)
+                    return best_us(lambda: repr(record), inner=200)
+                finally:
+                    del frame
+
+            return TestStackContextReadsSource._deep_function(statements)(probe)
+
+        near, far = measure(1), measure(10_000)
+        assert far > 5 * near, f"10,000 statements in cost {far / near:.1f}x ({near:.2f}us)"
+
+    def test_copies_share_every_field_and_keep_positions(self) -> None:
+        for record in self._records(["pass\n"]):
+            args = record.__getnewargs__()
+            assert type(args) is tuple
+            assert all(a is b for a, b in zip(args, record, strict=True))
+            assert record.positions not in args
+
+            copied = copy.copy(record)
+            assert type(copied) is type(record)
+            assert copied is not record
+            assert all(a is b for a, b in zip(copied, record, strict=True))
+            assert copied.positions is record.positions
+
+    @pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+    def test_only_the_record_without_a_frame_pickles(self, protocol: int) -> None:
+        frame_info, traceback = self._records(["pass\n"])
+        with pytest.raises(TypeError, match="cannot pickle 'frame' object"):
+            pickle.dumps(frame_info, protocol)
+
+        loaded = pickle.loads(pickle.dumps(traceback, protocol))
+        assert loaded == traceback
+        assert loaded.positions == traceback.positions
+
+    @pytest.mark.skipif(sys.version_info < (3, 13), reason="__replace__ is Python 3.13+")
+    def test_replace_loses_the_positions(self) -> None:
+        replace: Any = vars(copy)["replace"]
+        for record in self._records(["pass\n"]):
+            for changed in (replace(record, lineno=2_000), record.__replace__(lineno=2_000)):
+                assert type(changed) is type(record)
+                assert changed.lineno == 2_000
+                assert changed.code_context is record.code_context
+                assert not hasattr(changed, "positions")
+                with pytest.raises(AttributeError, match="positions"):
+                    repr(changed)
 
 
 class TestRemainingReferenceRows:
