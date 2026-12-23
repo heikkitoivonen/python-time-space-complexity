@@ -25,16 +25,26 @@ Measurement scope:
   `MADV_NOHUGEPAGE`.
 * `read(k)`, `mm[i:j]` and `readline()` peak within 4 KiB of the bytes they
   return, measured at 1 MiB and 64 KiB; `write()` and `move()` of 1 MiB, and
-  `find()` over 16 MiB, peak under 4 KiB. `memoryview(mm)` and a slice of it
+  `find()` over 16 MiB, peak under 4 KiB, and so do contiguous and stepped
+  slice assignments of 1 MiB. A stepped slice selecting 1 MiB of a 16 MiB map
+  peaks between 1 and 2 MiB plus 4 KiB: the bytes are gathered in a buffer,
+  then copied into the result. `memoryview(mm)` and a slice of it
   peak under 4 KiB over a 16 MiB map, and `re.search()` over a 16 MiB map
   under 16 KiB. The scanning pattern's loop over a 1.2 MB file peaks under
   64 KiB.
 * `readline()` returning a 4-byte line costs under 4x across 64 KiB and
   16 MiB maps, where scanning the map would cost 256x; a 1 MiB line costs over
   64x a 1 KiB one.
+* A stepped slice and a stepped assignment cost between 2x and 32x at each 8x
+  step of the bytes selected, 1 Ki, 8 Ki and 64 Ki of them with step 2, where
+  constant cost would be 1x and quadratic 64x. Selecting 2,048 bytes with step
+  512 costs under 32x what step 2 costs, over 256x the range.
+* `repr()`, `len()`, `memoryview()`, `__buffer__(0)` and `__enter__()` run on a
+  page mapped with no access rights, where a child interpreter that reads one
+  byte dies of a signal; so none of them reads a mapped byte. Unix only: `prot` is a Unix argument.
 * `find()` over 1 MiB of `a` for `a`*(s-1) + `b` costs under 3x from s = 10 to
-  s = 1,000. `rfind()` for `a`*(s/2) + `b` + `a`*(s/2) costs over 20x across
-  the same step, which is the O(r·s) worst case. On random bytes
+  s = 1,000. `rfind()` for `a`*h + `b` + `a`*h costs over 20x from h = 5 to
+  h = 500, needles of 11 and 1,001 bytes, which is the O(r·s) worst case. On random bytes
   both cost over 8x and under 64x from 64 KiB to 1 MiB, the r term, where
   quadratic growth would cost 256x.
 * `resize()` doubles a 16 MiB private anonymous map with every page touched
@@ -43,12 +53,24 @@ Measurement scope:
   least one per two pages; the contents are kept; on a file it resizes the file too. Growing a shared anonymous
   map raises `ValueError` on 3.13+, and before 3.13 a subprocess that grows
   one and touches the new page dies of `SIGBUS`. Linux only.
-* `x in mm` is `True` for a single byte present and `False` for a two-byte
+* `x in mm` is `True` for a single byte present and `False` for a six-byte
   needle present; iteration yields `bytes` of length 1. Over 1 MiB a missing
-  single byte costs over 8x what it costs over 64 KiB.
+  single byte costs over 8x what it costs over 64 KiB. A subclass counting
+  `__getitem__()` calls sees 101 for a missing byte in a 100-byte map, 4 for a
+  match at index 3, and none from `find()`; it returns one-byte `bytes`, as
+  the C sequence slot behind the class's own iteration does. A missing byte in a 64 KiB map
+  peaks under 4 KiB. An `int` and an empty needle are `False`.
 * `write()` past the end raises `ValueError` and leaves the tail untouched;
   `mm[i:j] = data` of the wrong length raises `IndexError`; `mm[i]` reads and
-  writes `int`. `size()` of anonymous memory raises `OSError` on Unix through
+  writes `int`, and raises `IndexError` out of range, `TypeError` for a `bytes`
+  value and `ValueError` for 256. Deleting an item, a slice or a stepped slice
+  raises `TypeError` and leaves the bytes and the length alone. An out-of-range
+  index raises `IndexError` or `TypeError` by release, and deleting from a
+  closed map `ValueError` or `TypeError`, so the page bounds the claim to an
+  open map and an index in range. On a closed map `repr()` is
+  `<mmap.mmap closed=True>`, `close()` does nothing, and reading, item and
+  slice assignment, `len()`, `with`, `memoryview()` and iterating raise
+  `ValueError`. `size()` of anonymous memory raises `OSError` on Unix through
   3.14 and returns the mapped length from 3.15; with `trackfd=False` (3.13+)
   it raises `OSError` through 3.14 and `ValueError` from 3.15; it exceeds
   `len(mm)` for a map over part of a file. `set_name()` (3.15+, Linux) is run
@@ -60,7 +82,10 @@ Measurement scope:
   end otherwise. Slicing leaves the position where it was. A `length` past the end
   of the file raises `ValueError` on Unix, and an `offset` that is not a
   multiple of `ALLOCATIONGRANULARITY` raises `OSError`. `close()` and,
-  where available, `resize()` raise `BufferError` under a live `memoryview`.
+  where available, `resize()` raise `BufferError` under a live `memoryview`, and so
+  does leaving `with`, which leaves the map open. On 3.12+ `__buffer__(0)`
+  returns a `memoryview` that blocks `close()` until `__release_buffer__()`
+  releases it.
   On macOS `resize()` raises `SystemError` through 3.14 and is absent from
   3.15; this is checked only on macOS. `close()` leaves the file open. `ACCESS_COPY` writes and
   `flush()` leave the file unchanged; `ACCESS_DEFAULT` writes reach it.
@@ -75,7 +100,9 @@ Not settled here:
 * Disk and page-cache costs: the time to fault a page in from storage, and
   what `flush()` waits for, depend on the filesystem and device. `flush()` is
   priced O(q), the pages of the range it passes to `msync(MS_SYNC)` in
-  Modules/mmapmodule.c, and is only observed to reach the file.
+  Modules/mmapmodule.c. The test shows that the calls succeed and that the
+  write is in the file, which a shared map's writes are with or without
+  `flush()`, through the page cache.
 * `madvise()`'s O(q) is the kernel's work for the option given; only that the
   call succeeds is observed.
 * `resize()` is shown not to copy by its page faults, not by its time. O(p)
@@ -86,15 +113,24 @@ Not settled here:
   anonymous memory, `resize()` on Unix without `mremap()` other than macOS,
   the macOS flush at construction, and `flush()` on Windows. They follow the
   released Modules/mmapmodule.c and the official documentation. The
-  Linux-only tests here are guarded on `sys.platform` and skip elsewhere.
+  page-fault, `mremap()` and `msync()` tests here skip off Linux.
 * The `MAP_*`, `PROT_*` and `MADV_*` sets vary by OS; only the ones this
   build exposes are asserted to be integers.
+* That a refused deletion is O(1) follows from `mmap_ass_subscript()` in
+  Modules/mmapmodule.c, which raises before it reaches the mapped bytes.
+* `mm.attribute` and `__getattribute__()` are the generic attribute lookup
+  (`PyObject_GenericGetAttr` in Modules/mmapmodule.c); only that the two agree
+  is observed.
+* The timed stepped slices run over pages already touched. Stepping over
+  untouched memory adds page faults, which the page leaves out of its
+  bounds.
 * Element cost, file-backed versus anonymous memory for the search and read
   bounds, and huge pages are not varied.
 """
 
 from __future__ import annotations
 
+import itertools
 import mmap
 import os
 import pathlib
@@ -115,7 +151,13 @@ PAGE = pathlib.Path(__file__).parent.parent / "docs" / "stdlib" / "mmap.md"
 EXPECTED_BLOCKS = 7
 MIB = 1 << 20
 
-linux_only = pytest.mark.skipif(sys.platform != "linux", reason="Linux-only probe")
+counts_faults = pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="platform: one minor fault per touched page is how Linux fills ru_minflt",
+)
+mremap_only = pytest.mark.skipif(
+    sys.platform != "linux", reason="platform: resize() without a copy is Linux's mremap()"
+)
 resize_available = pytest.mark.skipif(
     sys.platform == "darwin" and sys.version_info >= (3, 15),
     reason="platform: macOS has no mremap(), so Python 3.15+ omits mmap.resize()",
@@ -164,6 +206,18 @@ def anonymous(size: int, **kwargs: Any) -> mmap.mmap:
     return mm
 
 
+def read_item(target: Any, key: Any) -> Any:
+    return target[key]
+
+
+def set_item(target: Any, key: Any, value: Any) -> None:
+    target[key] = value
+
+
+def delete_item(target: Any, key: Any) -> None:
+    del target[key]
+
+
 def read_at(handle: Any, size: int) -> bytes:
     """The first `size` bytes of the file behind `handle`, read past its buffer."""
     os.lseek(handle.fileno(), 0, os.SEEK_SET)
@@ -191,7 +245,7 @@ class TestMappingIsLazy:
     """`mmap.mmap(...)` | O(1) | O(1): no page is touched, whatever the length,
     unless `MAP_POPULATE` asks for all of them."""
 
-    @linux_only
+    @counts_faults
     @pytest.mark.serial
     def test_touching_every_page_faults_each_one(self) -> None:
         with anonymous(16 * MIB) as mm:
@@ -202,7 +256,7 @@ class TestMappingIsLazy:
         pages = 16 * MIB // mmap.PAGESIZE
         assert faults >= pages // 2, f"touching {pages} pages caused only {faults} faults"
 
-    @linux_only
+    @counts_faults
     @pytest.mark.serial
     def test_mapping_anonymous_memory_faults_nothing(self) -> None:
         before = minor_faults()
@@ -212,7 +266,7 @@ class TestMappingIsLazy:
 
         assert faults < 64, f"mapping 65,536 pages caused {faults} faults"
 
-    @linux_only
+    @counts_faults
     @pytest.mark.serial
     def test_mapping_a_file_faults_nothing(self, tmp_path: pathlib.Path) -> None:
         path = tmp_path / "sparse"
@@ -228,7 +282,7 @@ class TestMappingIsLazy:
 
         assert faults < 64, f"mapping a 65,536-page file caused {faults} faults"
 
-    @linux_only
+    @counts_faults
     @pytest.mark.serial
     def test_map_populate_faults_every_page_at_construction(self) -> None:
         flags = mmap.MAP_SHARED | mmap.MAP_POPULATE  # type: ignore[attr-defined]
@@ -303,7 +357,7 @@ class TestCloseReleasesTouchedPages:
             durations.append(time.perf_counter_ns() - start)
         return min(durations)
 
-    @linux_only
+    @counts_faults
     @pytest.mark.serial
     @pytest.mark.timing
     def test_the_cost_follows_touched_pages(self) -> None:
@@ -331,8 +385,115 @@ class TestCloseReleasesTouchedPages:
         mm.close()
 
         assert mm.closed is True
-        with pytest.raises(ValueError, match="closed"):
-            len(mm)
+        with pytest.raises((TypeError, ValueError)):
+            delete_item(mm, 0)
+        refused: dict[str, Callable[[], Any]] = {
+            "len": lambda: len(mm),
+            "read": mm.read,
+            "index": lambda: read_item(mm, 0),
+            "slice": lambda: read_item(mm, slice(0, 1)),
+            "assign": lambda: set_item(mm, 0, 1),
+            "assign a slice": lambda: set_item(mm, slice(0, 1), b"a"),
+            "with": mm.__enter__,
+            "memoryview": lambda: memoryview(mm),
+            "iterate": lambda: next(iter(mm)),
+            "in": lambda: b"a" in mm,
+        }
+        for name, call in refused.items():
+            with pytest.raises(ValueError, match="closed"):
+                pytest.fail(f"{name} returned {call()!r}")
+
+    def test_closing_twice_does_nothing(self) -> None:
+        mm = mmap.mmap(-1, 10)
+        mm.close()
+
+        mm.close()
+        mm.__exit__(None, None, None)
+
+        assert mm.closed
+
+    def test_the_context_manager_dunders(self) -> None:
+        mm = mmap.mmap(-1, 10)
+
+        assert mm.__enter__() is mm
+        assert not mm.closed
+        assert mm.__exit__(None, None, None) is None  # type: ignore[func-returns-value]
+        assert mm.closed
+
+    def test_leaving_the_block_under_a_view_leaves_the_map_open(self) -> None:
+        mm = mmap.mmap(-1, 10)
+        view: memoryview | None = None
+
+        with pytest.raises(BufferError, match="exported"):
+            with mm:
+                view = memoryview(mm)
+
+        assert view is not None
+        assert not mm.closed
+        assert len(mm) == 10 and view[0] == 0
+        view.release()
+        mm.close()
+        assert mm.closed
+
+    def test_attributes_come_from_the_generic_lookup(self) -> None:
+        with mmap.mmap(-1, 10) as mm:
+            assert mm.__getattribute__("closed") is mm.closed is False
+            with pytest.raises(AttributeError):
+                mm.__getattribute__("missing")
+
+
+class TestRepr:
+    """`repr(mm)` | O(1) | O(1): the map's own fields, or only `closed=True`."""
+
+    def test_an_open_map_shows_its_fields(self, file_of: Callable[[bytes], Any]) -> None:
+        offset = mmap.ALLOCATIONGRANULARITY
+        f = file_of(b"x" * (offset + 10))
+
+        with mmap.mmap(f.fileno(), 10, access=mmap.ACCESS_READ, offset=offset) as mm:
+            mm.seek(4)
+
+            assert repr(mm) == mm.__repr__()
+            assert repr(mm) == (
+                f"<mmap.mmap closed=False, access=ACCESS_READ, length=10, pos=4, offset={offset}>"
+            )
+            assert mm.tell() == 4
+
+    def test_a_closed_map_shows_only_that(self) -> None:
+        mm = mmap.mmap(-1, 10)
+        mm.close()
+
+        assert repr(mm) == "<mmap.mmap closed=True>"
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="platform: Windows' mmap() takes no prot argument"
+)
+class TestNoMappedByteIsRead:
+    """The O(1) rows that only consult the map object work on a page the
+    process may not read, where reading one byte is fatal."""
+
+    def test_the_fixed_cost_calls_run_on_an_unreadable_page(self) -> None:
+        with mmap.mmap(-1, mmap.PAGESIZE, prot=0) as mm:  # type: ignore[call-arg]
+            assert f"length={mmap.PAGESIZE}" in repr(mm)
+            assert len(mm) == mmap.PAGESIZE
+            assert mm.__enter__() is mm
+            with memoryview(mm) as view:
+                assert view.nbytes == mmap.PAGESIZE
+            if sys.version_info >= (3, 12):
+                mm.__release_buffer__(mm.__buffer__(0))
+
+    def test_reading_a_byte_of_that_page_is_fatal(self, tmp_path: pathlib.Path) -> None:
+        source = (
+            "import mmap\n"
+            "mm = mmap.mmap(-1, mmap.PAGESIZE, prot=0)\n"
+            "print(len(mm), flush=True)\n"
+            "mm[0]\n"
+        )
+
+        result = _run_block(source, tmp_path)
+
+        assert result.stdout.strip() == str(mmap.PAGESIZE), result
+        assert result.returncode in (-signal.SIGSEGV, -signal.SIGBUS), result
 
 
 class TestReadingCopiesWhatItReturns:
@@ -368,6 +529,8 @@ class TestReadingCopiesWhatItReturns:
 
         assert mm.read() == bytes(5)
         assert mm.read(10) == b""
+        mm.seek(len(mm) - 5)
+        assert mm.read(-1) == bytes(5)
 
     def test_readline_allocates_the_line(self, mm: mmap.mmap) -> None:
         mm[64 * 1024 - 1] = ord("\n")
@@ -429,10 +592,80 @@ class TestReadingCopiesWhatItReturns:
         assert mm.read_byte() == 0x41
         assert mm.tell() == 4
 
-    def test_a_stepped_slice_is_a_copy(self, mm: mmap.mmap) -> None:
+    def test_slices_are_copies(self, mm: mmap.mmap) -> None:
         mm[0:6] = b"abcdef"
 
-        assert mm[0:6:2] == b"ace"
+        whole, stepped = mm[0:6], mm[0:6:2]
+        mm[0] = ord("z")
+
+        assert type(whole) is type(stepped) is bytes
+        assert whole == b"abcdef" and stepped == b"ace"
+        mm[0] = ord("a")
+        assert mm[4::-2] == b"eca"
+        assert mm[4:2] == b""
+
+    def test_a_stepped_slice_allocates_what_it_selects(self, mm: mmap.mmap) -> None:
+        results: list[bytes] = []
+
+        peak = peak_bytes(lambda: results.append(mm[::16]))
+
+        assert len(results[0]) == MIB
+        assert MIB <= peak < 2 * MIB + 4096, f"1 MiB selected from 16 MiB peaked at {peak}"
+
+    def test_the_getitem_dunder_takes_both_keys(self, mm: mmap.mmap) -> None:
+        mm[0:6] = b"abcdef"
+
+        assert mm.__getitem__(0) == ord("a")
+        assert mm.__getitem__(slice(0, 6, 2)) == b"ace"
+        with pytest.raises(IndexError, match="out of range"):
+            read_item(mm, len(mm))
+        with pytest.raises(TypeError, match="must be integers"):
+            read_item(mm, "a")
+
+    def test_len_is_the_mapped_length(self, mm: mmap.mmap) -> None:
+        assert len(mm) == mm.__len__() == 16 * MIB
+
+
+class TestSteppedSlicesFollowTheBytesSelected:
+    """`mm[i:j:step]` and `mm[i:j:step] = data` | O(k): k = bytes selected."""
+
+    @pytest.mark.timing
+    @pytest.mark.parametrize("operation", ["read", "write"])
+    def test_cost_is_linear_in_the_bytes_selected(self, operation: str) -> None:
+        sizes = (1024, 8 * 1024, 64 * 1024)
+        durations = []
+        with mmap.mmap(-1, 2 * sizes[-1]) as mm:
+            touch_every_page(mm)
+            for size in sizes:
+                key = slice(0, 2 * size, 2)
+                data = b"y" * size
+                if operation == "read":
+                    durations.append(best_ns(lambda k=key: read_item(mm, k), inner=20))  # type: ignore[misc]
+                else:
+                    durations.append(
+                        best_ns(lambda k=key, d=data: set_item(mm, k, d), inner=20)  # type: ignore[misc]
+                    )
+
+        ratios = [after / before for before, after in itertools.pairwise(durations)]
+        assert all(2 < ratio < 32 for ratio in ratios), f"{operation}: {durations} ns, {ratios}"
+
+    @pytest.mark.timing
+    @pytest.mark.parametrize("operation", ["read", "write"])
+    def test_the_range_stepped_over_is_not_a_factor(self, operation: str) -> None:
+        count = 2048
+        data = b"y" * count
+        durations = []
+        with mmap.mmap(-1, 512 * count) as mm:
+            touch_every_page(mm)
+            for step in (2, 512):
+                key = slice(0, step * count, step)
+                if operation == "read":
+                    durations.append(best_ns(lambda k=key: read_item(mm, k), inner=50))  # type: ignore[misc]
+                else:
+                    durations.append(best_ns(lambda k=key: set_item(mm, k, data), inner=50))  # type: ignore[misc]
+
+        ratio = durations[1] / durations[0]
+        assert ratio < 32, f"{operation} over 256x the range: {durations} ns, x{ratio:.2f}"
 
 
 class TestWritingCopiesInPlace:
@@ -478,9 +711,48 @@ class TestWritingCopiesInPlace:
         assert mm[len(mm) - 4 :] == bytes(4)
         assert len(mm) == 4 * MIB
 
+    @pytest.mark.parametrize("step", [1, 4])
+    def test_slice_assignment_allocates_nothing(self, mm: mmap.mmap, step: int) -> None:
+        data = b"y" * MIB
+        key = slice(0, MIB * step, step)
+
+        peak = peak_bytes(lambda: set_item(mm, key, data))
+
+        assert mm[key] == data
+        assert peak < 4096, f"assigning 1 MiB with step {step} peaked at {peak}"
+
     def test_slice_assignment_must_keep_the_length(self, mm: mmap.mmap) -> None:
-        with pytest.raises(IndexError, match="wrong size"):
-            mm[0:2] = b"abc"
+        for key in (slice(0, 2), slice(0, 4, 2)):
+            for data in (b"a", b"abc"):
+                with pytest.raises(IndexError, match="wrong size"):
+                    set_item(mm, key, data)
+        with pytest.raises(TypeError, match="bytes-like"):
+            set_item(mm, slice(0, 2), "ab")
+
+        assert mm[0:4] == bytes(4)
+
+    def test_item_assignment_takes_a_byte_value(self, mm: mmap.mmap) -> None:
+        mm.__setitem__(0, 255)
+        mm.__setitem__(slice(1, 5, 2), b"ab")
+
+        assert mm[0:5] == b"\xffa\x00b\x00"
+        with pytest.raises(ValueError, match="range"):
+            set_item(mm, 0, 256)
+        with pytest.raises(IndexError, match="out of range"):
+            set_item(mm, len(mm), 1)
+
+    def test_deletion_is_refused(self, mm: mmap.mmap) -> None:
+        mm[0:6] = b"abcdef"
+
+        for key in (0, -1, slice(0, 2), slice(0, 6, 2), slice(0, 0)):
+            with pytest.raises(TypeError, match="deletion"):
+                delete_item(mm, key)
+            with pytest.raises(TypeError, match="deletion"):
+                mm.__delitem__(key)
+        with pytest.raises((IndexError, TypeError)):
+            delete_item(mm, len(mm))
+
+        assert mm[0:6] == b"abcdef" and len(mm) == 4 * MIB
 
     def test_write_byte_advances_and_refuses_the_end(self, mm: mmap.mmap) -> None:
         mm.seek(len(mm) - 1)
@@ -496,6 +768,10 @@ class TestWritingCopiesInPlace:
         with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
             with pytest.raises(TypeError, match="readonly"):
                 mm.write(b"x")
+            with pytest.raises(TypeError, match="readonly"):
+                mm[0] = 1
+            with pytest.raises(TypeError, match="readonly"):
+                delete_item(mm, 0)
 
 
 class TestPosition:
@@ -555,6 +831,35 @@ class TestViewsShareMemory:
                 mm.close()
         assert mm.closed
 
+    @pytest.mark.skipif(sys.version_info < (3, 12), reason="__buffer__ was added in 3.12")
+    def test_the_buffer_dunders(self) -> None:
+        mm = mmap.mmap(-1, 10)
+
+        view = mm.__buffer__(0)
+
+        assert isinstance(view, memoryview)
+        mm[0] = 9
+        assert view[0] == 9
+        with pytest.raises(BufferError, match="exported"):
+            mm.close()
+        mm.__release_buffer__(view)
+        with pytest.raises(ValueError, match="released"):
+            view.nbytes  # noqa: B018
+        mm.close()
+        assert mm.closed
+
+    def test_every_view_has_to_be_released(self) -> None:
+        mm = mmap.mmap(-1, 10)
+        first, second = memoryview(mm), memoryview(mm)
+
+        first.release()
+        with pytest.raises(BufferError, match="exported"):
+            mm.close()
+
+        second.release()
+        mm.close()
+        assert mm.closed
+
     @resize_available
     def test_resize_waits_for_the_view(self) -> None:
         with mmap.mmap(-1, mmap.PAGESIZE) as mm:
@@ -579,6 +884,37 @@ class TestIterationIsNotASubstringTest:
             assert b"n" in mm
             assert b"needle" not in mm
             assert mm.find(b"needle", 0) == 0
+            assert b"" not in mm
+            assert mm[0] == ord("n")
+            assert ord("n") not in mm
+
+    def test_it_indexes_one_position_at_a_time(self) -> None:
+        calls: list[int] = []
+
+        class Counting(mmap.mmap):
+            def __getitem__(self, key: Any) -> Any:
+                calls.append(key)
+                return bytes([super().__getitem__(key)])
+
+        with Counting(-1, 100) as mm:
+            mm[3] = ord("x")
+
+            assert b"y" not in mm
+            assert calls == list(range(101))  # the last one raises IndexError
+            calls.clear()
+            assert b"x" in mm
+            assert calls == [0, 1, 2, 3]
+            calls.clear()
+            assert mm.find(b"x", 0) == 3
+            assert calls == []
+
+    def test_a_miss_holds_nothing(self) -> None:
+        with mmap.mmap(-1, 64 * 1024) as mm:
+            assert b"\x01" not in mm
+
+            peak = peak_bytes(lambda: b"\x01" in mm)
+
+        assert peak < 4096, f"a miss over 64 KiB peaked at {peak}"
 
     @pytest.mark.timing
     def test_a_miss_walks_the_whole_map(self) -> None:
@@ -668,7 +1004,7 @@ class TestSearching:
 
 class TestSizeResizeAndFlush:
     """`size()` asks the file; `resize()` remaps on Linux without copying;
-    `flush()` reaches the file except under `ACCESS_READ` and `ACCESS_COPY`."""
+    shared writes are in the file, `ACCESS_COPY` ones never are."""
 
     def test_size_is_the_file_not_the_map(self, file_of: Callable[[bytes], Any]) -> None:
         f = file_of(b"x" * 10_000)
@@ -701,7 +1037,7 @@ class TestSizeResizeAndFlush:
         with mmap.mmap(f.fileno(), 0, trackfd=False) as mm, pytest.raises(expected):  # type: ignore[call-arg]
             mm.size()
 
-    @linux_only
+    @mremap_only
     def test_resize_changes_the_file_and_keeps_the_bytes(
         self, file_of: Callable[[bytes], Any]
     ) -> None:
@@ -714,7 +1050,7 @@ class TestSizeResizeAndFlush:
             assert os.fstat(f.fileno()).st_size == 8192
             assert mm[0:4] == b"abcd" and mm[4096:] == bytes(4096)
 
-    @linux_only
+    @mremap_only
     @pytest.mark.serial
     def test_resize_does_not_copy_the_bytes(self) -> None:
         size = 16 * MIB
@@ -742,7 +1078,7 @@ class TestSizeResizeAndFlush:
         assert rereading < 64, f"rereading {pages} moved pages faulted {rereading}"
         assert kept == pages
 
-    @linux_only
+    @mremap_only
     @pytest.mark.skipif(sys.version_info < (3, 13), reason="the check arrived in 3.13")
     def test_shared_anonymous_memory_cannot_grow_on_313(self) -> None:
         with mmap.mmap(-1, mmap.PAGESIZE) as mm:
@@ -751,7 +1087,7 @@ class TestSizeResizeAndFlush:
             mm.resize(mmap.PAGESIZE // 2)
             assert len(mm) == mmap.PAGESIZE // 2
 
-    @linux_only
+    @mremap_only
     @pytest.mark.skipif(sys.version_info >= (3, 13), reason="raises ValueError from 3.13")
     def test_growing_shared_anonymous_memory_faults_before_313(
         self, tmp_path: pathlib.Path
@@ -783,9 +1119,14 @@ class TestSizeResizeAndFlush:
         with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_COPY) as mm, pytest.raises(TypeError):
             mm.resize(8)
 
-    @linux_only
-    def test_flush_reaches_the_file(self, file_of: Callable[[bytes], Any]) -> None:
-        f = file_of(b"abcd" * 1024)
+    @pytest.mark.skipif(
+        sys.platform != "linux",
+        reason="platform: only Linux's msync() is checked, see the docstring",
+    )
+    def test_flush_accepts_a_range_and_the_write_is_in_the_file(
+        self, file_of: Callable[[bytes], Any]
+    ) -> None:
+        f = file_of(b"abcd" * mmap.PAGESIZE)
 
         with mmap.mmap(f.fileno(), 0) as mm:
             mm[0:4] = b"WXYZ"
@@ -804,7 +1145,7 @@ class TestSizeResizeAndFlush:
 
         assert read_at(f, 4) == b"abcd"
 
-    @pytest.mark.skipif(not hasattr(mmap.mmap, "madvise"), reason="no madvise() here")
+    @pytest.mark.skipif(sys.platform == "win32", reason="platform: Windows has no madvise()")
     def test_madvise_accepts_its_options(self) -> None:
         with mmap.mmap(-1, 4 * mmap.PAGESIZE) as mm:
             for name in ("MADV_NORMAL", "MADV_SEQUENTIAL", "MADV_WILLNEED"):

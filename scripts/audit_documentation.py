@@ -401,6 +401,8 @@ DUNDER_MODULES = {
     "math",
     "math.integer",
     "mimetypes",
+    "mmap",
+    "modulefinder",
     "builtins",
 }
 # A class's own row prices its construction, and __annotate__ is annotation metadata.
