@@ -2,7 +2,7 @@
 
 docs/stdlib/http.md covers four modules: the `http` enumerations, `http.client`,
 `http.server`, `http.cookies` and `http.cookiejar`. Round trips are external to
-every bound on the page. Nothing here opens a socket: the client is driven
+every bound on the page. Nothing here connects or binds a socket: the client is driven
 through a fake socket that records what was written, and the server's handlers
 are driven directly, so the counts below are exact rather than timed.
 
@@ -66,10 +66,35 @@ Measurement scope:
   extension, while a known one still resolves through the map.
 * `Morsel[attr] = value`, `setdefault` and `update` refuse a control
   character placed after 10,000 ordinary ones, so each reads the whole value:
-  the O(v) in those rows. On 3.14.11+ and 3.15.3+ the same three refuse a
-  `;` after 10,000 ordinary characters in `path`, `domain` and `expires`, and
-  store one in `comment`; earlier releases store it in all four. `js_output`
+  the O(v) in those rows. On 3.14.11+ and 3.15.3+ the same three and
+  `|=` refuse a `;` after 10,000 ordinary characters in `path`, `domain`,
+  `expires` and `samesite`, and store one in `comment`; earlier releases store
+  it in all five. `js_output`
   warns DeprecationWarning on 3.15 and not before.
+* The control-character scan reached `Morsel` in two steps. Lib/http/cookies.py
+  from the release tags, executed on each side of both boundaries, refuses a
+  `\\x7f` in `set`, `[attr] =` and `setdefault` from 3.11.15, 3.12.13, 3.13.12
+  and 3.14.3, and in `update`, `|=` and `__setstate__` one patch release later;
+  between them `|=` is `dict.__ior__`, which also stores an unreserved key.
+  The tests run on the later side and skip on older patch releases.
+* Leaving `with response` reads nothing: over a raw stream that counts, a body
+  of four `io.DEFAULT_BUFFER_SIZE` is no further along after the block than
+  before it, and the next `getresponse()` on the connection raises
+  BadStatusLine from the body's bytes. Iterating that body to its end first
+  lets the next response parse, as does iterating a three-line chunked body.
+* `next(response)` returns one line, and the whole of a 100,000-byte body that
+  holds no newline.
+* Leaving `with server` closes the listening socket of a server built with
+  `bind_and_activate=False`, so nothing binds. `ThreadingHTTPServer` returns
+  from it while a request thread is blocked; the control, `daemon_threads`
+  set to False, keeps that thread in the list `server_close()` joins.
+* `len(jar)`, `if jar:`, `str(jar)` and `repr(jar)` each reach every cookie
+  through the same walk, counted through a watched `values()`.
+* `Morsel.__eq__` against another `Morsel` compares four things, each varied
+  alone; against a plain `dict` it returns NotImplemented and `dict.__eq__`
+  answers from the attributes. `__setstate__` finds a control character after
+  10,000 ordinary ones, and `pickle.loads` raises for such a morsel.
+* `repr(IncompleteRead)` is a byte count: 51 characters for a body of 1,000,000 bytes.
 * `BaseCookie.load` is atomic only where the parser *refuses*. `'a=1; path'`
   discards everything, because a reserved key with no value returns; `'a=1;
   ;;;'` keeps `a`, because the pattern stops matching and the loop breaks
@@ -93,8 +118,8 @@ Measurement scope:
   raises and leaves `session` behind.
 * The jar walk (`deepvalues`) collects each level before descending, so its
   memory is the widest level it meets - with one domain and one path that is
-  every cookie. Counted at 20 cookies under one path, through a
-  watched `values()`, which is how it reaches each level.
+  every cookie. Shown at 20 cookies under one path: one stored after the walk
+  reached them neither joins it nor breaks it, as it would a live dict view.
 * `LWPCookieJar` keeps a cookie's port and comment; `MozillaCookieJar` drops
   both. Round-tripped and compared for the port and the comment separately.
 * `getresponse()` skips only `100 Continue`. A `103 Early Hints` ends the loop
@@ -154,8 +179,8 @@ Not settled here:
 * `max_response_headers` on the tunnel's CONNECT response and on a chunked
   body's trailer block. Both pass the limit through in Lib/http/client.py on
   3.15; only an ordinary response is driven here.
-* Chunked transfer encoding and trailer blocks. The response rows scope b to
-  decoded body bytes and say so; no test drives a chunked peer.
+* What chunked framing and trailer blocks cost. The response rows scope b to
+  decoded body bytes and say so.
 * `revert()`'s deep copy as a mechanism. The test establishes that the old
   contents survive a refused file, which is the behaviour the row promises;
   retaining the original dictionary without copying would satisfy it too.
@@ -174,14 +199,21 @@ Not settled here:
   document them. The same holds for the compiled regex objects the module
   keeps at module level.
 
+* `HTTPResponse.__del__`, which `io` supplies: it closes the response as it is
+  collected, and deallocation is not priced.
+
 Axes not varied: non-ASCII header values and cookie values, `blocksize` other
-than the default beyond the one two-chunk check, explicit chunked transfer
-encoding, directory entry counts beyond the 21 used for the stat counts, name
+than the default beyond the one two-chunk check, chunked transfer encoding
+beyond iterating one short body, directory entry counts beyond the 21 used for the stat counts, name
 lengths in the directory sort (the L in its comparison term is reasoned from
 the key function, not measured), path component counts beyond the six used for
 the join count, and jar shapes other than the 5x3x1 and 1x1x20 used to separate
 the domain term from the cookie term. `Morsel.set()` with a `;` in the value
-is not exercised; the page makes no claim about it.
+is not exercised; the page makes no claim about it. The rendering rows for
+`Cookie`, `CookieJar`, `Morsel` and `BaseCookie` are settled by what the text
+holds, not by timing it, and `Morsel.__eq__` by its result rather than by the
+length of the values compared. The `attrs`, `header` and `sep` arguments of the
+`output()` family are taken as fixed-size.
 """
 
 import contextlib
@@ -195,10 +227,13 @@ import io
 import os
 import os.path
 import pathlib
+import pickle
 import re
 import subprocess
 import sys
 import textwrap
+import threading
+import types
 import urllib.request
 import warnings
 from typing import Any
@@ -211,6 +246,9 @@ EXPECTED_BLOCKS = 6
 
 # The first patch release of each minor whose Morsel rejects control characters.
 MORSEL_CONTROL_CHECK = {(3, 11): 15, (3, 12): 13, (3, 13): 12, (3, 14): 3}
+
+# The first whose `update()`, `|=` and `__setstate__()` do too.
+MORSEL_UPDATE_CHECK = {(3, 11): 16, (3, 12): 14, (3, 13): 13, (3, 14): 4}
 
 
 class FakeSocket:
@@ -307,6 +345,34 @@ class TestHTTPStatus:
         assert http.HTTPStatus.OK.phrase == "OK"
         assert http.HTTPStatus.OK.name == "OK"
 
+    def test_new_member_builds_an_unregistered_member(self) -> None:
+        """`__new_member__` | O(1) | A new object each time, which lookup never reaches."""
+        make = getattr(http.HTTPStatus, "__new_member__")  # noqa: B009 - not in typeshed
+
+        made = make(http.HTTPStatus, 404, "Phrase", "Description")
+
+        assert made.phrase == "Phrase"
+        assert made == 404
+        assert made is not http.HTTPStatus.NOT_FOUND
+        assert http.HTTPStatus(404).phrase == "Not Found"
+        make(http.HTTPStatus, 799, "Phrase")
+        with pytest.raises(ValueError):
+            http.HTTPStatus(799)
+
+    @pytest.mark.parametrize("enumeration, value", [("HTTPStatus", 404), ("HTTPMethod", "GET")])
+    def test_lookup_never_calls_new_member(
+        self, enumeration: str, value: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cls = getattr(http, enumeration)
+        calls: list[Any] = []
+        monkeypatch.setattr(cls, "__new_member__", lambda *args: calls.append(args))
+
+        assert cls(value) == value
+        with pytest.raises(ValueError):
+            cls(type(value)(799))
+
+        assert calls == []
+
     @pytest.mark.skipif(sys.version_info < (3, 12), reason="category properties are 3.12+")
     def test_the_category_properties_are_range_checks(self) -> None:
         def flag(status: http.HTTPStatus, name: str) -> bool:
@@ -333,6 +399,22 @@ class TestHTTPMethod:
         assert method("GET") is method.GET
         assert method.GET == "GET"
         assert isinstance(method.GET.description, str)
+
+    def test_repr_names_the_member_without_its_value(self) -> None:
+        """`repr(HTTPMethod.GET)` | O(1) | Where HTTPStatus shows the value too."""
+        assert repr(http.HTTPMethod.GET) == "<HTTPMethod.GET>"
+        assert repr(http.HTTPStatus.OK) == "<HTTPStatus.OK: 200>"
+
+    def test_new_member_builds_an_unregistered_member(self) -> None:
+        """`__new_member__` | O(n) | A `str` subclass instance holding a copy of the value."""
+        make = getattr(http.HTTPMethod, "__new_member__")  # noqa: B009 - not in typeshed
+
+        made = make(http.HTTPMethod, "GET", "Description")
+
+        assert made.description == "Description"
+        assert made == "GET"
+        assert made is not http.HTTPMethod.GET
+        assert http.HTTPMethod("GET") is http.HTTPMethod.GET
 
 
 class TestParseHeaders:
@@ -659,6 +741,119 @@ class TestHTTPResponse:
         assert not hasattr(http.client.HTTPResponse, "raw")
 
 
+class CountingRaw(io.RawIOBase):
+    """The network side of a kept-alive connection, counting the bytes taken from it."""
+
+    def __init__(self, data: bytes) -> None:
+        self.source = io.BytesIO(data)
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any, /) -> int:
+        return self.source.readinto(buffer)
+
+
+class KeptAliveSocket(FakeSocket):
+    """Each response reads the same stream through a buffer of its own, as sockets do."""
+
+    def __init__(self, reply: bytes) -> None:
+        super().__init__()
+        self.raw = CountingRaw(reply)
+
+    def makefile(self, *args: Any, **kwargs: Any) -> Any:
+        unclosing = CountingRaw(b"")
+        unclosing.source = self.raw.source
+        return io.BufferedReader(unclosing)
+
+
+class TestHTTPResponseProtocols:
+    """`with response`, `iter(response)` and `next(response)`."""
+
+    NEXT = b"HTTP/1.1 204 No Content\r\n\r\n"
+
+    def exchange(self, reply: bytes) -> tuple[Any, KeptAliveSocket, Any]:
+        connection = http.client.HTTPConnection("example.com")
+        sock = KeptAliveSocket(reply)
+        connection.sock = sock  # type: ignore[assignment]
+        connection.request("GET", "/")
+        return connection, sock, connection.getresponse()
+
+    def unread(self) -> bytes:
+        """A response whose body no single buffer holds."""
+        body = b"line\n" * (4 * io.DEFAULT_BUFFER_SIZE // 5)
+        return b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body
+
+    def test_the_with_block_yields_the_response_and_closes_it(self) -> None:
+        response = response_over(TestHTTPResponse.REPLY)
+
+        with response as entered:
+            assert entered is response
+            assert not response.isclosed()
+
+        assert response.closed and response.isclosed()
+        with pytest.raises(ValueError, match="closed file"), response:
+            pass
+
+    def test_leaving_the_block_reads_nothing_more(self) -> None:
+        """O(1): the unread body stays where it was, on the connection."""
+        reply = self.unread()
+        connection, sock, response = self.exchange(reply)
+
+        with response:
+            taken = sock.raw.source.tell()
+
+        assert 0 < taken < len(reply)
+        assert sock.raw.source.tell() == taken
+        connection.request("GET", "/next")
+        with pytest.raises(http.client.BadStatusLine):
+            connection.getresponse()
+
+    def test_reading_to_the_end_leaves_the_connection_usable(self) -> None:
+        """The control: the same body, iterated first.
+
+        The next reply is supplied after the first is consumed, as a server
+        answering a later request would.
+        """
+        chunked = (
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+            b"6\r\nab\ncd\n\r\n2\r\ne\n\r\n0\r\n\r\n"
+        )
+        long = self.unread()
+        body = long.partition(b"\r\n\r\n")[2]
+        for reply, lines in (
+            (long, body.splitlines(keepends=True)),
+            (chunked, [b"ab\n", b"cd\n", b"e\n"]),
+        ):
+            connection, sock, response = self.exchange(reply)
+
+            assert list(response) == lines
+            assert response.isclosed()
+            sock.raw.source.write(self.NEXT)
+            sock.raw.source.seek(len(reply))
+            connection.request("GET", "/next")
+            assert connection.getresponse().status == 204
+
+    def test_iterating_takes_one_line_at_a_time(self) -> None:
+        response = response_over(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nab\ncd\n")
+
+        assert iter(response) is response
+        assert next(response) == b"ab\n"
+        assert response.read() == b"cd\n"
+        assert list(response) == []
+        assert response.isclosed() and not response.closed
+        with response:
+            pass
+        assert response.closed
+
+    def test_a_body_with_no_newline_is_one_line(self) -> None:
+        """O(n) in the line, which nothing caps."""
+        body = b"x" * 100_000
+        head = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body)
+
+        assert next(response_over(head + body)) == body
+
+
 class TestHTTPMessage:
     """`HTTPMessage[name]` | O(h + v) | A scan of the names, not a dict lookup."""
 
@@ -742,6 +937,13 @@ class TestClientExceptions:
         assert error.expected == 5000
         assert len(error.partial) == 1000
 
+    def test_incomplete_read_renders_a_count_not_the_bytes(self) -> None:
+        """`repr(error)`, `str(error)` | O(1) | The text does not follow the body."""
+        error = http.client.IncompleteRead(b"x" * 1_000_000, 5)
+
+        assert repr(error) == "IncompleteRead(1000000 bytes read, 5 more expected)"
+        assert str(error) == repr(error)
+
     def test_remote_disconnected_is_also_a_connection_error(self) -> None:
         assert issubclass(http.client.RemoteDisconnected, ConnectionResetError)
 
@@ -771,6 +973,66 @@ class TestServerClasses:
 
         assert issubclass(http.server.ThreadingHTTPServer, socketserver.ThreadingMixIn)
         assert http.server.ThreadingHTTPServer.daemon_threads is True
+
+    def test_the_with_block_yields_the_server_and_closes_its_socket(self) -> None:
+        """Every server class; the certificate is read at activation, not here."""
+        tls = ("HTTPSServer", "ThreadingHTTPSServer")
+        for name in ("HTTPServer", "ThreadingHTTPServer", *tls):
+            if name in tls and sys.version_info < (3, 14):
+                continue
+            extra = {"certfile": "unread.pem"} if name in tls else {}
+            server = getattr(http.server, name)(
+                ("127.0.0.1", 0),
+                http.server.BaseHTTPRequestHandler,
+                bind_and_activate=False,
+                **extra,
+            )
+            closes: list[Any] = []
+            real = server.server_close
+            server.server_close = lambda closes=closes, real=real: closes.append(real())
+
+            with server as entered:
+                assert entered is server
+                assert server.socket.fileno() != -1
+
+            assert len(closes) == 1, name
+            assert server.socket.fileno() == -1, name
+
+    @pytest.mark.parametrize("daemon", [True, False])
+    def test_leaving_a_threading_server_does_not_wait_for_requests(self, daemon: bool) -> None:
+        """Its threads are daemons, which `server_close()` does not join.
+
+        The control sets `daemon_threads` to False, so close has a thread to join.
+        """
+        entered, release = threading.Event(), threading.Event()
+        threads: list[threading.Thread] = []
+
+        class Blocking(http.server.ThreadingHTTPServer):
+            daemon_threads = daemon
+
+            def finish_request(self, request: Any, client_address: Any) -> None:
+                threads.append(threading.current_thread())
+                entered.set()
+                release.wait(60)
+
+            def shutdown_request(self, request: Any) -> None:
+                pass
+
+        server = Blocking(
+            ("127.0.0.1", 0), http.server.BaseHTTPRequestHandler, bind_and_activate=False
+        )
+        try:
+            with server:
+                server.process_request(None, None)  # type: ignore[arg-type]
+                assert entered.wait(60)
+                joined = list(getattr(server, "_threads"))  # noqa: B009 - what close joins
+                if not daemon:
+                    release.set()
+            assert joined == ([] if daemon else threads)
+            assert threads[0].is_alive() is daemon
+        finally:
+            release.set()
+            threads[0].join(60)
 
     def test_allow_reuse_address_is_set(self) -> None:
         assert http.server.HTTPServer.allow_reuse_address == 1
@@ -1187,6 +1449,37 @@ class TestCookieParsing:
         assert len(lines) == 5
         assert all(line.startswith("Set-Cookie: ") for line in lines)
 
+    def test_str_is_output_and_repr_leaves_the_attributes_out(self) -> None:
+        cookie = http.cookies.SimpleCookie()
+        cookie.load('zeta="a b"; Path=/x; alpha=2')
+
+        assert str(cookie) == cookie.output()
+        assert str(cookie) == 'Set-Cookie: alpha=2\r\nSet-Cookie: zeta="a b"; Path=/x'
+        assert repr(cookie) == "<SimpleCookie: alpha='2' zeta='a b'>"
+
+    def test_assignment_encodes_a_value_and_stores_a_morsel(self) -> None:
+        """`BaseCookie[name] = value` | O(len(name) + v) | O(1) for a `Morsel`."""
+        cookie = http.cookies.SimpleCookie()
+        encoded: list[Any] = []
+        real = cookie.value_encode
+
+        def counting(value: Any) -> Any:
+            encoded.append(value)
+            return real(value)
+
+        cookie.value_encode = counting  # type: ignore[method-assign]
+        morsel = http.cookies.Morsel()
+        morsel.set("other", "v", "v")
+
+        cookie["a"] = "x y"
+        cookie["bad name"] = morsel
+
+        assert encoded == ["x y"]
+        assert cookie["a"].coded_value == '"x y"'
+        assert cookie["bad name"] is morsel, "stored as it is, the name unchecked"
+        with pytest.raises(http.cookies.CookieError, match="Illegal"):
+            cookie["bad name"] = "text"
+
     def test_js_output_wraps_the_same_content(self) -> None:
         cookie = http.cookies.SimpleCookie()
         cookie.load("a=1")
@@ -1301,6 +1594,108 @@ class TestMorsel:
         assert rendered.startswith("name=value")
         assert "Path=/x" in rendered
         assert "Secure" in rendered
+
+    def test_str_is_output_and_repr_wraps_the_output_string(self) -> None:
+        morsel = http.cookies.Morsel()
+        morsel.set("name", "value", "value")
+        morsel["path"] = "/x"
+
+        assert str(morsel) == morsel.output() == "Set-Cookie: name=value; Path=/x"
+        assert repr(morsel) == "<Morsel: name=value; Path=/x>"
+
+    def test_equality_compares_attributes_name_and_both_values(self) -> None:
+        """`morsel == other` | O(v) | Each compared part is varied alone."""
+
+        def morsel(key: str, value: str, coded: str, path: str) -> Any:
+            made = http.cookies.Morsel()
+            made.set(key, value, coded)
+            made["path"] = path
+            return made
+
+        base = morsel("k", "v", "c", "/")
+
+        assert base == morsel("k", "v", "c", "/")
+        for other in (("K", "v", "c", "/"), ("k", "V", "c", "/"), ("k", "v", "C", "/")):
+            assert base != morsel(*other)
+        assert base != morsel("k", "v", "c", "/x")
+
+    def test_equality_with_a_dict_sees_only_the_attributes(self) -> None:
+        morsel = http.cookies.Morsel()
+        morsel.set("name", "value", "value")
+
+        assert morsel.__eq__(dict(morsel)) is NotImplemented
+        assert morsel == dict(morsel)
+        assert morsel != {**morsel, "path": "/x"}
+
+    def test_getstate_holds_the_name_and_values_by_reference(self) -> None:
+        morsel = http.cookies.Morsel()
+        name, value, coded = "n" * 10_000, "v" * 10_000, "c" * 10_000
+        morsel.set(name, value, coded)
+        morsel["path"] = "/x"
+
+        state = getattr(morsel, "__getstate__")()  # noqa: B009 - typeshed lacks it
+
+        assert state.keys() == {"key", "value", "coded_value"}
+        assert state["key"] is name
+        assert state["value"] is value and state["coded_value"] is coded
+        restored = pickle.loads(pickle.dumps(morsel))
+        assert restored == morsel and restored["path"] == "/x"
+
+    def test_class_getitem_is_a_generic_alias(self) -> None:
+        alias = http.cookies.Morsel[str]
+
+        assert isinstance(alias, types.GenericAlias)
+        assert alias.__origin__ is http.cookies.Morsel
+
+    @pytest.mark.skipif(
+        sys.version_info[2] < MORSEL_UPDATE_CHECK.get(sys.version_info[:2], 0),
+        reason="version: update(), |= and __setstate__() check for control characters "
+        "from 3.11.16, 3.12.14, 3.13.13 and 3.14.4",
+    )
+    def test_update_and_setstate_scan_the_values(self) -> None:
+        """O(v) each: the offending character is the last of 10,001.
+
+        `update()` scans what its dict of the entries holds, so a pair that a
+        later one with the same key replaces is not looked at.
+        """
+        tail = "v" * 10_000 + "\x7f"
+        morsel = http.cookies.Morsel()
+        morsel.set("name", "value", "value")
+        setstate = getattr(morsel, "__setstate__")  # noqa: B009 - typeshed lacks it
+
+        with pytest.raises(http.cookies.CookieError, match="Control characters"):
+            morsel.update({"comment": tail})
+        with pytest.raises(http.cookies.CookieError, match="Control characters"):
+            morsel |= {"comment": tail}
+        with pytest.raises(http.cookies.CookieError, match="Invalid attribute"):
+            morsel |= {"unreserved": "x"}
+        replaced = http.cookies.Morsel()
+        replaced.update([("path", tail), ("path", "/")])  # type: ignore[arg-type]
+        assert replaced["path"] == "/"
+        for field in ("key", "value", "coded_value"):
+            state = {"key": "k", "value": "v", "coded_value": "c", field: tail}
+            with pytest.raises(http.cookies.CookieError, match="Control characters"):
+                setstate(state)
+        assert (morsel.key, morsel.value, morsel["comment"]) == ("name", "value", "")
+        with pytest.raises(http.cookies.CookieError) as refusal:
+            morsel["path"] = tail
+        assert repr(tail) in str(refusal.value), "the message quotes what it refused"
+        with pytest.raises(http.cookies.CookieError) as refusal:
+            setstate({"key": tail, "value": "v", "coded_value": "c"})
+        assert repr(tail) in str(refusal.value), "a name is quoted whole too"
+
+        setattr(morsel, "_value", tail)  # noqa: B010 - what an unchecked writer would leave
+        dumped = pickle.dumps(morsel)
+        with pytest.raises(http.cookies.CookieError, match="Control characters"):
+            pickle.loads(dumped)
+
+    def test_in_place_or_updates_the_same_morsel(self) -> None:
+        morsel = original = http.cookies.Morsel()
+
+        morsel |= {"path": "/x"}
+
+        assert morsel is original
+        assert morsel["path"] == "/x"
 
     def test_the_reserved_names_are_keys_not_attributes(self) -> None:
         """`morsel.path` raises; only key, value and coded_value are attributes."""
@@ -1472,6 +1867,33 @@ class TestJarLookup:
         assert len(jar) == 15
         assert len(list(jar)) == 15
 
+    def test_len_truth_and_rendering_all_walk_every_cookie(self) -> None:
+        """`len(jar)` | O(c + e) | No count is kept, so `if jar:` walks as well."""
+        jar = self.filled()
+        visited = 0
+
+        class Watched(dict):  # type: ignore[type-arg]
+            def values(self) -> Any:
+                nonlocal visited
+                visited += len(self)
+                return super().values()
+
+        stored = getattr(jar, "_cookies")  # noqa: B009 - jar internals
+        for domain, paths in stored.items():
+            for path, names in paths.items():
+                stored[domain][path] = Watched(names)
+
+        for operation in (len, bool, str, repr):
+            visited = 0
+            operation(jar)
+            assert visited == 15, operation
+
+    def test_rendering_a_jar_renders_each_cookie(self) -> None:
+        jar = self.filled(sites=2, paths=1)
+
+        assert str(jar) == f"<CookieJar[{', '.join(str(cookie) for cookie in jar)}]>"
+        assert repr(jar) == f"<CookieJar[{', '.join(repr(cookie) for cookie in jar)}]>"
+
 
 class TestJarMutation:
     """set_cookie, the clear family, and extraction."""
@@ -1593,6 +2015,17 @@ class TestCookieAttributes:
     def test_is_expired_compares_against_now(self) -> None:
         assert stored_cookie(".x.example.com", "/", "n", expires=1).is_expired() is True
         assert stored_cookie(".x.example.com", "/", "n").is_expired() is False
+
+    def test_str_shows_five_fields_and_repr_every_one(self) -> None:
+        cookie = stored_cookie(
+            ".x.example.com", "/p", "n", port="8080", comment="note", rest={"custom": "extra"}
+        )
+
+        assert str(cookie) == "<Cookie n=v for .x.example.com:8080/p>"
+        rendered = repr(cookie)
+        for name in (*inspect.signature(http.cookiejar.Cookie).parameters,):
+            assert f"{name}=" in rendered, name
+        assert "'note'" in rendered and "'extra'" in rendered
 
     def test_nonstandard_attributes_are_a_dict(self) -> None:
         cookie = stored_cookie(".x.example.com", "/", "n")
@@ -1922,7 +2355,7 @@ class TestCodexReviewFindings:
         "3.11.15, 3.12.13, 3.13.12 and 3.14.3",
     )
     def test_reserved_key_writes_scan_the_value(self) -> None:
-        """O(v): `[attr] =`, `setdefault` and `update` all read the value through.
+        """O(v): `[attr] =` and `setdefault` both read the value through.
 
         A control character at the far end of a long value is refused, so each
         write inspects the whole value rather than a prefix.
@@ -1935,8 +2368,6 @@ class TestCodexReviewFindings:
             morsel["path"] = tail
         with pytest.raises(http.cookies.CookieError, match="Control characters"):
             morsel.setdefault("domain", tail)
-        with pytest.raises(http.cookies.CookieError, match="Control characters"):
-            morsel.update({"comment": tail})
         morsel["path"] = tail[:-1]
         assert morsel["path"] == tail[:-1]
 
@@ -1948,6 +2379,7 @@ class TestCodexReviewFindings:
             "path": lambda morsel: morsel.__setitem__("path", tail),
             "domain": lambda morsel: morsel.setdefault("domain", tail),
             "expires": lambda morsel: morsel.update({"expires": tail}),
+            "samesite": lambda morsel: morsel.__ior__({"samesite": tail}),
         }
 
         for attribute, write in writes.items():
@@ -1965,6 +2397,7 @@ class TestCodexReviewFindings:
             lambda morsel: morsel.__setitem__("comment", tail),
             lambda morsel: morsel.setdefault("comment", tail),
             lambda morsel: morsel.update({"comment": tail}),
+            lambda morsel: morsel.__ior__({"comment": tail}),
         ):
             morsel = http.cookies.Morsel()
             del morsel["comment"]
@@ -2218,22 +2651,22 @@ class TestCodexReviewFindings:
     def test_the_jar_walk_materializes_each_level(self) -> None:
         """The w in the space column: a level is collected whole before descending.
 
-        The walk copies the level's values into a list as wide as the level,
-        which is the w term.
+        Growing a dict while one of its views is iterated raises RuntimeError, so
+        a walk that finishes over the original 20 holds a snapshot of them;
+        Lib/http/cookiejar.py makes it with `list(mapping.values())`.
         """
         jar = http.cookiejar.CookieJar()
         for index in range(20):
             jar.set_cookie(stored_cookie(".x.example.com", "/", f"n{index}"))
-        widths: list[int] = []
+        level = getattr(jar, "_cookies")[".x.example.com"]["/"]  # noqa: B009 - jar internals
+        view = iter(level.values())
+        next(view)
 
-        class Watched(dict):  # type: ignore[type-arg]
-            def values(self) -> Any:
-                collected = list(super().values())
-                widths.append(len(collected))
-                return collected
+        walk = iter(jar)
+        names = [next(walk).name]
+        jar.set_cookie(stored_cookie(".x.example.com", "/", "late"))
+        names.extend(cookie.name for cookie in walk)
 
-        inner = getattr(jar, "_cookies")[".x.example.com"]["/"]  # noqa: B009
-        getattr(jar, "_cookies")[".x.example.com"]["/"] = Watched(inner)  # noqa: B009
-
-        assert len(jar) == 20
-        assert 20 in widths, f"the innermost level is collected whole: {widths}"
+        assert names == [f"n{index}" for index in range(20)]
+        with pytest.raises(RuntimeError, match="changed size"):
+            next(view)

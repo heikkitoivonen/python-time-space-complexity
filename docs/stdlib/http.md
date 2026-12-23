@@ -49,7 +49,8 @@ headers an application sends, or the body in either direction.
 
 ### HTTPStatus
 
-An `IntEnum` in `http`, built once at import.
+An `IntEnum` in `http`, built once at import. [The `enum` page](enum.md) prices what it shares with
+every enumeration: `str()`, `format()`, iteration and `HTTPStatus[name]`.
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
@@ -57,16 +58,19 @@ An `IntEnum` in `http`, built once at import.
 | `HTTPStatus(code)` | O(1) | O(1) | Indexes the value-to-member dict and returns the existing member; an unknown code raises ValueError |
 | `HTTPStatus.phrase`, `HTTPStatus.description` | O(1) | O(1) | The short reason phrase and the longer sentence; both are stored on the member |
 | `HTTPStatus.is_informational`, `HTTPStatus.is_success`, `HTTPStatus.is_redirection`, `HTTPStatus.is_client_error`, `HTTPStatus.is_server_error` | O(1) | O(1) | Python 3.12+; one range comparison |
+| `HTTPStatus.__new_member__(cls, value, phrase, description)` | O(1) | O(1) | Makes one member while the class is built; `HTTPStatus(code)` does not reach it |
 
 ### HTTPMethod
 
-A `StrEnum` in `http`, Python 3.11+.
+A `StrEnum` in `http`, Python 3.11+. [The `enum` page](enum.md) covers the rest of it too.
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `HTTPMethod.GET`, any member by name | O(1) | O(1) | Class attribute; the member is also the method string |
 | `HTTPMethod(name)` | O(1) | O(1) | As for `HTTPStatus`, over the method names |
 | `HTTPMethod.description` | O(1) | O(1) | Stored on the member |
+| `repr(HTTPMethod.GET)`, `HTTPMethod.__repr__()` | O(1) | O(1) | `<HTTPMethod.GET>`: the class and member names, without the value |
+| `HTTPMethod.__new_member__(cls, value, description)` | O(n) | O(n) | n = the value's length; makes one member while the class is built, and `HTTPMethod(name)` does not reach it |
 
 ### http.client functions and constants
 
@@ -113,15 +117,18 @@ A readable stream over the connection, returned by `getresponse()`.
 | `HTTPResponse.url`, `HTTPResponse.geturl()` | O(1) | O(1) | Neither is populated by `http.client`: the constructor accepts a `url` argument and discards it without assigning the attribute, so `geturl()` raises AttributeError on a response built here. `urllib.request` sets `response.url` itself afterwards, which is where the accessor works |
 | `HTTPResponse.getcode()`, `HTTPResponse.info()` | O(1) | O(1) | The `urllib.response` spelling of `status` and `headers` |
 | `HTTPResponse.readline(limit)`, `HTTPResponse.read1(n)` | O(limit) / O(n) | same | The buffered-reader interface over the body, each bounded by its argument |
+| `iter(response)`, `HTTPResponse.__iter__()` | O(1) | O(1) | Returns the response itself |
+| `next(response)`, `HTTPResponse.__next__()` | O(n) | O(n) | n = one line of the body, read by `readline()` with no limit, so a body with no newline arrives whole |
 | `HTTPResponse.peek(n)` | O(r) | O(r) | r = bytes actually returned. n is only a hint to the underlying buffered stream, which may return more or fewer, and may refill an empty buffer from the socket first. Nothing is consumed |
-| `HTTPResponse.close()`, `HTTPResponse.isclosed()`, `HTTPResponse.readable()`, `HTTPResponse.flush()` | O(1) | O(1) | Closing does not drain an unread body; the connection cannot be reused until it is |
+| `HTTPResponse.close()`, `HTTPResponse.isclosed()`, `HTTPResponse.readable()`, `HTTPResponse.flush()` | O(1) | O(1) | Closing does not read the rest of the body. Whatever was not yet buffered stays on a kept-alive connection, where the next response is parsed from it, so read a body to its end before reusing the connection |
+| `with response`, `HTTPResponse.__enter__()`, `HTTPResponse.__exit__()` | O(1) | O(1) | Enters as the response itself, or raises `ValueError` once it is closed; leaving calls `close()`, unread body and all |
 | `HTTPResponse.fileno()` | O(1) | O(1) | Delegates to the stream the connection made over the socket |
 | `HTTPResponse.debuglevel` | O(1) | O(1) | As for the connection |
 
 ### HTTPMessage
 
 The headers of a request or response. A subclass of `email.message.Message`,
-so [the `email` page's bounds](email.md) apply; the caps above keep h and v
+so [the `email` page's bounds](email.md) apply, its dunder methods included; the caps above keep h and v
 small for anything `http.client` parsed.
 
 | Operation | Time | Space | Notes |
@@ -139,6 +146,7 @@ small for anything `http.client` parsed.
 |-----------|------|-------|-------|
 | `http.client.HTTPException`, `http.client.NotConnected`, `http.client.InvalidURL`, `http.client.UnknownProtocol`, `http.client.UnknownTransferEncoding`, `http.client.UnimplementedFileMode`, `http.client.BadStatusLine`, `http.client.LineTooLong`, `http.client.RemoteDisconnected`, `http.client.ImproperConnectionState`, `http.client.CannotSendRequest`, `http.client.CannotSendHeader`, `http.client.ResponseNotReady` | O(1) | O(1) | Raising and constructing only |
 | `http.client.IncompleteRead(partial, expected)` | O(1) | O(r) | r = bytes already read, which it keeps in `.partial`, so catching it near a large truncated body retains that body |
+| `repr(error)`, `IncompleteRead.__repr__()`, `str(error)` | O(1) | O(1) | Counts the bytes in `.partial` rather than showing them |
 
 ### HTTPServer, ThreadingHTTPServer, HTTPSServer and ThreadingHTTPSServer
 
@@ -150,6 +158,7 @@ each connection a thread rather than serving them one at a time.
 |-----------|------|-------|-------|
 | `HTTPServer(address, handler)`, `HTTPSServer(...)`, `ThreadingHTTPServer(...)`, `ThreadingHTTPSServer(...)` | O(1) + a name lookup | O(1) | Binding resolves the host name once, for `server_name` |
 | `HTTPServer.server_name`, `HTTPServer.server_port` | O(1) | O(1) | Recorded at bind time |
+| `with HTTPServer(...) as server`, `HTTPServer.__enter__()`, `HTTPServer.__exit__()` | O(1) | O(1) | Enters as the server itself; leaving calls `server_close()`, which closes the listening socket. A threading server's request threads are daemons, so it does not wait for them |
 | Serving one request | The handler's cost | O(n) + one thread | n = the request's headers; the handler rows below give the rest. A threading server's memory grows with connections held open, not with requests served |
 
 ### BaseHTTPRequestHandler
@@ -210,29 +219,36 @@ values.
 | `BaseCookie(rawdata)`, `SimpleCookie(rawdata)` | `load()` | `load()` | A non-empty argument is loaded during construction, at that row's cost |
 | `BaseCookie.load(rawdata)` | O(n) | O(n) | n = the header's length. The string is parsed into pending items and applied only once parsing finished, so a value the *parser* refuses leaves the object untouched. Two endings do not: junk the pattern cannot match ends the parse quietly and applies what came before it, and a name `Morsel.set` rejects raises `CookieError` part way through applying, as from 3.14.11 and 3.15.3 does a quoted attribute value other than `comment` holding a `;` |
 | `BaseCookie[name]` | O(1) | O(1) | Dict lookup |
-| `BaseCookie[name] = value` | O(v) | O(v) | Encodes the value through `value_encode` |
-| `BaseCookie.output(attrs, header, sep)` | O(c·L·log c + c·v) | O(c·v) | c = cookies held, L = the longest name, v = one rendered cookie's length; the items are sorted by name first, so output is alphabetical rather than in insertion order |
+| `BaseCookie[name] = value`, `BaseCookie.__setitem__(name, value)` | O(len(name) + v) | O(len(name) + v) | Encodes the value through `value_encode`, then checks and stores it as `Morsel.set()` does. A `Morsel` is stored as it is, in O(1) and unchecked |
+| `BaseCookie.output(attrs, header, sep)`, `str(cookie)`, `BaseCookie.__str__()` | O(c·L·log c + c·v) | O(c·v) | c = cookies held, L = the longest name, v = one rendered cookie's length; the items are sorted by name first, so output is alphabetical rather than in insertion order |
+| `repr(cookie)`, `BaseCookie.__repr__()` | O(c·L·log c + c·v) | O(c·(L + v)) | Sorted the same way, but only names and decoded values, so v here is one value's length |
 | `BaseCookie.js_output(attrs)` | O(c·L·log c + c·v) | O(c·v) | The same sorted content, each wrapped in a script element. Deprecated in Python 3.15 |
 | `BaseCookie.value_encode(val)`, `BaseCookie.value_decode(val)`, `SimpleCookie.value_encode(val)`, `SimpleCookie.value_decode(val)` | O(v) | O(v) | `BaseCookie` passes the value through; `SimpleCookie` quotes and unquotes it |
 
 ### Morsel
 
-One cookie: its value plus the reserved attributes. From 3.11.15, 3.12.13, 3.13.12 and 3.14.3,
-and on 3.15, every write below scans the values it is given for control characters and refuses
-them; earlier patch releases store them unscanned. From 3.14.11 and 3.15.3, the writes to a single
-attribute - `Morsel[attr] = value`, `setdefault()` and `update()` - also refuse a `;` in any
-attribute but `comment`.
+One cookie: its value plus the reserved attributes. The writes below scan the values they are given
+for control characters and refuse them: `set()`, `Morsel[attr] = value` and `setdefault()` from
+3.11.15, 3.12.13, 3.13.12 and 3.14.3, and `update()`, `|=` and `__setstate__()` from 3.11.16,
+3.12.14, 3.13.13 and 3.14.4. All of them do on 3.15, and earlier patch releases store the values
+unscanned. From 3.14.11 and 3.15.3, the attribute writes - `Morsel[attr] = value`, `setdefault()`,
+`update()` and `|=` - also refuse a `;` in any attribute but `comment`. The space bounds are for
+accepted input: a refusal's message quotes what it refused, name and values whole.
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `Morsel()` | O(1) | O(1) | Every reserved key is created empty, so the key set is fixed and no accessor below grows with anything |
 | `Morsel.set(key, val, coded_val)` | O(len(key) + v) | O(len(key)) | Checks the name against the reserved set, lowercasing it to do so, and against the legal-character set, and scans all three strings for control characters. The values are then stored by reference; the space is the lowercased name |
-| `Morsel[attr] = value` | O(v) | O(1) | Only a reserved attribute; any other key raises `CookieError`. The value is scanned for control characters, which are refused, and from 3.14.11 and 3.15.3 for a `;`, refused in every attribute but `comment` |
+| `Morsel[attr] = value`, `Morsel.__setitem__(attr, value)` | O(v) | O(1) | Only a reserved attribute; any other key raises `CookieError`. The value is scanned for control characters, which are refused, and from 3.14.11 and 3.15.3 for a `;`, refused in every attribute but `comment` |
 | `Morsel.isReservedKey(K)` | O(len(K)) | O(len(K)) | Lowercases the key, then looks it up; the lookup is the O(1) part, and nothing here follows how many cookies exist |
-| `Morsel.output(attrs, header)`, `Morsel.js_output(attrs)`, `Morsel.OutputString(attrs)` | O(v) | O(v) | The value plus the reserved keys that were set, of which there is a fixed number. `js_output` is deprecated in Python 3.15 |
+| `Morsel.output(attrs, header)`, `str(morsel)`, `Morsel.__str__()`, `Morsel.js_output(attrs)`, `Morsel.OutputString(attrs)`, `repr(morsel)`, `Morsel.__repr__()` | O(v) | O(v) | The value plus the reserved keys that were set, of which there is a fixed number. `str()` is `output()` with its defaults, `Set-Cookie:` included. `js_output` is deprecated in Python 3.15 |
 | `Morsel.copy()` | O(1) | O(1) | A new `Morsel` over the fixed key set, independent of the original |
-| `Morsel.update(values)` | O(u·v) | O(u) | u = entries supplied, which are collected into a dict before any key is checked, so an invalid batch is allocated before it is refused; each value is scanned for control characters, and from 3.14.11 and 3.15.3 for a `;` |
+| `morsel == other`, `Morsel.__eq__(other)` | O(v) | O(1) | Compares the attributes, the name and both forms of the value. A plain `dict` is compared with the attributes alone |
+| `Morsel.update(values)`, `morsel \|= values`, `Morsel.__ior__(values)` | O(u·v) | O(u) | u = entries supplied, which are collected into a dict before any key is checked, so an invalid batch is allocated before it is refused; each value in that dict is scanned for control characters, and from 3.14.11 and 3.15.3 for a `;`. Where `update()` does not scan for control characters, `\|=` is the plain `dict` one: it accepts any key, and the rows here assume none was added that way |
 | `Morsel.setdefault(key, val)` | O(v) | O(1) | Validates the key and scans the value for control characters, then behaves as `dict.setdefault`. On a morsel that still has its full key set it never stores, because every reserved key already exists as an empty string; after `del morsel['domain']` it does |
+| `Morsel.__getstate__()` | O(1) | O(1) | The name and both forms of the value, by reference; pickling adds the attributes as dict items |
+| `Morsel.__setstate__(state)` | O(len(key) + v) | O(1) | Scans all three for control characters, so `pickle.loads()` raises `CookieError` for a morsel holding one |
+| `Morsel[str]`, `Morsel.__class_getitem__(str)` | O(1) | O(1) | A `types.GenericAlias` |
 | `Morsel.key`, `Morsel.value`, `Morsel.coded_value` | O(1) | O(1) | The name, the decoded value, and the value as it appears in the header |
 | `Morsel.expires`, `Morsel.path`, `Morsel.comment`, `Morsel.domain`, `Morsel.secure`, `Morsel.httponly`, `Morsel.samesite`, `Morsel.version`, `Morsel.partitioned` | O(1) | O(1) | Reserved *keys*, read as `morsel['path']`: unlike `key`, `value` and `coded_value` they are not attributes, and `morsel.path` raises AttributeError. `max-age` is a key too, spelled with the dash. `partitioned` is Python 3.14+ |
 
@@ -254,8 +270,9 @@ what makes a lookup cheaper than a scan of the whole jar.
 | `CookieJar.clear_session_cookies()` | As `len()` | O(w) | Walks every cookie for the discard flag, over the same traversal |
 | `CookieJar.clear_expired_cookies()` | As `len()` | O(w) | The same walk against the clock. `add_cookie_header` calls it, so every request already pays it |
 | `CookieJar.set_policy(policy)` | O(1) | O(1) | |
-| `len(jar)` | O(c + e) | O(w) | Walks the three levels and counts; the jar keeps no count. e = levels left empty by earlier `clear()` calls, which are not pruned. The walk collects each level into a list before descending, so w, the widest level it meets, is its memory - with one domain and one path that is every cookie |
-| `iter(jar)` | O(1) | O(1) | A generator; the walk above happens as it is consumed |
+| `len(jar)`, `CookieJar.__len__()` | O(c + e) | O(w) | Walks the three levels and counts; the jar keeps no count, and `if jar:` pays for the same walk. e = levels left empty by earlier `clear()` calls, which are not pruned. The walk collects each level into a list before descending, so w, the widest level it meets, is its memory - with one domain and one path that is every cookie |
+| `iter(jar)`, `CookieJar.__iter__()` | O(1) | O(1) | A generator; the walk above happens as it is consumed |
+| `str(jar)`, `CookieJar.__str__()`, `repr(jar)`, `CookieJar.__repr__()` | `len()` + O(c·v) | O(w + c·v) | Every cookie rendered as in [the `Cookie` rows](#cookie), over the same traversal |
 | `FileCookieJar(filename, delayload, policy)` | O(1) | O(1) | Opens nothing |
 | `FileCookieJar.save(filename, ignore_discard, ignore_expires)` | `len()` + O(c·v) | O(w + v) or O(w + c·v) | One line per cookie, over the same traversal - so it visits retained empty levels even when nothing is written. `MozillaCookieJar` writes each line as it goes; `LWPCookieJar` builds the whole file in memory first |
 | `FileCookieJar.load(filename, ...)` | O(n + c·v) | O(c·v) | n = file size; adds to what the jar already holds |
@@ -281,6 +298,7 @@ all, and nothing stops later assignment.
 | `Cookie.name`, `Cookie.value`, `Cookie.domain`, `Cookie.path`, `Cookie.port`, `Cookie.secure`, `Cookie.expires`, `Cookie.discard`, `Cookie.comment`, `Cookie.comment_url`, `Cookie.version`, `Cookie.rfc2109`, `Cookie.port_specified`, `Cookie.domain_specified`, `Cookie.domain_initial_dot` | O(1) | O(1) | Read and written directly |
 | `Cookie.is_expired(now)` | O(1) | O(1) | One comparison |
 | `Cookie.has_nonstandard_attr(name)`, `Cookie.get_nonstandard_attr(name, default)`, `Cookie.set_nonstandard_attr(name, value)` | O(1) | O(1) | A dict of the attributes no field covers |
+| `str(cookie)`, `Cookie.__str__()`, `repr(cookie)`, `Cookie.__repr__()` | O(v) | O(v) | v = the fields rendered: `str()` shows the name, value, domain, port and path, `repr()` every field |
 
 ### CookiePolicy and DefaultCookiePolicy
 
@@ -567,7 +585,7 @@ assert policy.allowed_domains() is None               # nothing restricted
 - **Python 3.12+**: `HTTPStatus.is_success` and its four siblings; `HTTPConnection.get_proxy_response_headers()`; `SimpleHTTPRequestHandler.index_pages`
 - **Python 3.13+**: `CGIHTTPRequestHandler` is deprecated; it is removed in Python 3.15
 - **Python 3.14+**: `HTTPSServer` and `ThreadingHTTPSServer`; `Morsel.partitioned`
-- **Python 3.14.11+ and 3.15.3+**: setting a `Morsel` attribute other than `comment` to a value containing `;` raises `CookieError`, through `[attr] =`, `setdefault()` or `update()`
+- **Python 3.14.11+ and 3.15.3+**: setting a `Morsel` attribute other than `comment` to a value containing `;` raises `CookieError`, through `[attr] =`, `setdefault()`, `update()` or `|=`
 - **Python 3.15+**: `CGIHTTPRequestHandler` is removed; the blank line ending a header block no longer counts toward the 100-line cap, so 100 headers parse; `HTTPConnection(max_response_headers=...)` sets that cap per connection; `SimpleHTTPRequestHandler.default_content_type` and `extra_response_headers`; `BaseCookie.js_output()` and `Morsel.js_output()` are deprecated
 
 ## Related Documentation
