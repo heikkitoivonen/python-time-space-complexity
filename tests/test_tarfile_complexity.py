@@ -19,7 +19,8 @@ Measurement scope:
   for 1,400 bytes of text; it restores a file object's position. Appending (`'a'`) to an archive of 200 members of
   64 KiB reads every header, at least 200 x 512 bytes and under 2% of the
   archive, and a following `getmembers()` reads nothing more and returns all
-  200.
+  200. `TarFile(mode='a')` reads and keeps a header per member too, for 200
+  and 2,000 of them.
 * `getmembers()` on a plain seekable archive reads the same number of bytes
   whether its 200 members hold 1 KiB or 256 KiB each, at least one 512-byte
   block per member and under 2% of the larger archive. Through gzip, bzip2,
@@ -37,16 +38,46 @@ Measurement scope:
   `extractall()` still extracts every member. `next()` on a plain archive
   reads the same bytes whether the member it passes holds 1 KiB or 1 MiB;
   through gzip it reads at least the compressed size of the 1 MiB member.
+* `iter()` on a `TarFile` returns a new generator and reads nothing; over 100
+  members of 1 KiB each step past the first reads at most 513 bytes on a plain
+  archive. A second pass over a plain and a `'r|gz'` archive reads nothing and
+  yields the same objects, and a new loop after two `next()` calls starts from
+  the first member. After a break at the 50th member, a new loop yields those
+  50 objects without reading and then reads on. With `stream=True` on 3.13+, a
+  second loop continues after the member the first broke on, and a third yields
+  nothing.
+* `name in tar` reads the archive to its end and is `False` for a name the
+  archive holds, which `getnames()` finds. A `TarInfo` subclass recording
+  `__eq__` calls is compared once per member, over 50 and 500 members, on the
+  first call and on the second. With `stream=True` on 3.13+, `getnames()` is
+  empty and a loop over the archive finds the name.
+* `with` enters as the `TarFile` itself and raises `OSError` on a closed one.
+  Leaving normally writes the two zero blocks and the padding. Leaving on an
+  exception, in `'w'`, `'x'`, `'a'`, `'w:'` with each compression and `'w|gz'`,
+  closes the `TarFile`, lets the exception through and writes no
+  end-of-archive block: the uncompressed bytes end with the last member's
+  data. The archive the `'a'` case extends has its padding removed first;
+  inside that padding, zero blocks would follow the new members. An
+  interrupted archive lists its members without an error, while one cut inside
+  a member raises `ReadError` when the listing gets there. The caller's
+  `fileobj` is open after either exit, and a file `open()` opened by name is
+  closed. `TarFile.close()` is called once by a normal exit and never by the
+  other.
 * `extractfile(tarinfo)` reads no bytes until the reader is read, and then
   reads the member's size; `extractfile(name)` reads every header first.
   Reading 8 MiB in 64 KiB pieces peaks under 1 MiB of traced allocation, and
   `read()` peaks over 8 MiB. After loading a 200-member gzip archive of 64 KiB
   random members, reading the last member reads over 90% of the compressed
-  file again and reading the first reads under 10%; the same reads on a plain
+  file again, reading the first then reads under 10%, and reading the last once
+  more, a seek forwards, over 90%; the first two reads on a plain
   archive read 64 KiB each. Iterating a 200-member gzip archive and reading
   each member as it arrives reads the compressed file at most 1.05 times. In a
   `'r|gz'` stream, reading a member the
-  archive has passed raises `StreamError`. A directory has no reader.
+  archive has passed raises `StreamError`. A directory has no reader. After
+  2,000 and 20,000 cached members, and with the reader's class replaced so its
+  buffer is not counted, a regular file's `TarInfo` peaks under 4 KiB and a
+  hard link to it at one pointer per member or more: the lookup slices the
+  member list.
 * `extract()` of an 8 MiB member peaks under 1 MiB of traced allocation, and
   no single read of the archive exceeds 64 KiB. `extractall()` of a
   200-member gzip archive reads the compressed file at most 1.05 times;
@@ -81,7 +112,13 @@ Measurement scope:
   raises `HeaderError` for a corrupted checksum and an empty buffer;
   `fromtarfile()` reads the next header, long name included, from an open
   archive; `replace()` shares `pax_headers` when shallow and copies it when
-  deep; each `is*()` predicate is asserted against the type constants.
+  deep; each `is*()` predicate is asserted against the type constants. A
+  member from `gettarinfo()` or `add()` replaced with `deep=True` peaks over the
+  archive's own size, at 1 MiB and at 8 MiB in a `BytesIO`, and under 64 KiB
+  with `deep=False`; on an archive opened by name in `'w'` mode it raises
+  `TypeError`, from a filter given to `add()` too. `repr()` holds the name and
+  the address, and is unchanged by the other attributes. A copy and a pickle
+  round trip of a member read from an archive give a separate, unequal object.
 * `list()` prints one name per member with `verbose=False`, only the given
   members with `members=`, and an `ls -l` style line with `verbose=True`.
 * Exceptions are asserted by their hierarchy and by the calls that raise
@@ -112,6 +149,14 @@ Not settled here:
 * `AbsolutePathError` is raised only for a name that is still absolute once
   its leading slashes are stripped, such as a Windows drive path. Its test is
   guarded on `sys.platform == "win32"` and does not run on Linux.
+* A `TarInfo` read from an archive or built by hand pickles at protocol 2 and
+  later; one from `gettarinfo()` or `add()` takes its `TarFile` along, as
+  `copy.deepcopy()` does. Protocols 0 and 1 refuse any class with `__slots__`
+  and no `__getstate__()`. All of it is `object`'s machinery, so the page
+  prices `replace()` and not pickling.
+* `replace(deep=True)` is measured on `BytesIO` archives and on files opened by
+  name in `'w'` mode. What it copies for another file object depends on that
+  object's own support for `copy.deepcopy()`.
 * Sparse members, device files (creating them needs privileges) and
   non-default `encoding` and `errors` are not exercised.
 * Undocumented names are not on the page: the `*open` class methods behind
@@ -125,10 +170,14 @@ Not settled here:
 from __future__ import annotations
 
 import contextlib
+import copy
+import inspect
 import io
 import os
 import pathlib
+import pickle
 import re
+import struct
 import subprocess
 import sys
 import tarfile
@@ -136,12 +185,12 @@ import textwrap
 import tracemalloc
 import warnings
 from collections.abc import Callable
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 import pytest
 
 PAGE = pathlib.Path(__file__).parent.parent / "docs" / "stdlib" / "tarfile.md"
-EXPECTED_BLOCKS = 12
+EXPECTED_BLOCKS = 13
 # The start of an absolute path: a bare root is only absolute with a drive on Windows.
 ABSOLUTE_ROOT = "C:/" if sys.platform == "win32" else "/"
 
@@ -295,6 +344,17 @@ class TestOpeningReadsOneHeader:
             assert source.read_bytes == after_open, "getmembers() read more after 'a'"
             assert len(members) == 200
         assert 200 * 512 <= after_open < len(archive) * 0.02
+
+    def test_the_constructor_appending_reads_every_header(self) -> None:
+        for count in (200, 2_000):
+            source = CountingBytesIO(build(count, 0))
+
+            with tarfile.TarFile(fileobj=source, mode="a") as tar:
+                read = source.read_bytes
+
+                assert read >= count * 512
+                assert len(tar.getmembers()) == count
+                assert source.read_bytes == read, "getmembers() read more after 'a'"
 
     def test_is_tarfile_reads_the_first_header_only(self) -> None:
         source = CountingBytesIO(self.ARCHIVE)
@@ -467,6 +527,227 @@ class TestIterationCachesEveryHeader:
             assert source.read_bytes - before >= len(archive) // 3 - 64 * 1_024
 
 
+class TestIteratingReplaysTheCache:
+    """`iter(tar)` | O(1) | O(1): a new generator that starts from the first
+    member, taking headers already read from the cache."""
+
+    def test_iter_reads_nothing_and_each_step_reads_one_header(self) -> None:
+        source = CountingBytesIO(build(100, 1_024))
+
+        with tarfile.open(fileobj=source, mode="r:") as tar:
+            opened = source.read_bytes
+            steps = iter(tar)
+
+            assert inspect.isgenerator(steps)
+            assert steps is not iter(tar)
+            assert source.read_bytes == opened, "iter() read from the archive"
+            next(steps)
+            assert source.read_bytes == opened, "opening had read the first header already"
+            for _ in range(99):
+                before = source.read_bytes
+                next(steps)
+                # One byte checks that the previous member's data is all there.
+                assert 512 <= source.read_bytes - before <= 513
+
+    @pytest.mark.parametrize("mode", ["r:", "r|gz"])
+    def test_a_second_pass_reads_nothing(self, mode: str) -> None:
+        source = CountingBytesIO(build(100, 1_024, "w:gz" if "gz" in mode else "w"))
+
+        with open_tar(fileobj=source, mode=mode) as tar:
+            first = list(tar)
+            read = source.read_bytes
+            second = list(tar)
+
+        assert source.read_bytes == read
+        assert len(second) == 100
+        assert all(a is b for a, b in zip(first, second, strict=True))
+
+    def test_a_loop_after_a_break_replays_the_cache_then_reads_on(self) -> None:
+        source = CountingBytesIO(build(100, 1_024))
+
+        with tarfile.open(fileobj=source, mode="r:") as tar:
+            seen: list[tarfile.TarInfo] = []
+            for info in tar:
+                seen.append(info)
+                if len(seen) == 50:
+                    break
+            read = source.read_bytes
+            again = iter(tar)
+
+            assert all(next(again) is info for info in seen)
+            assert source.read_bytes == read, "replaying the cache read from the archive"
+            assert next(again).name == "m00050"
+            assert source.read_bytes > read
+            assert len(list(again)) == 49
+
+    def test_a_loop_starts_from_the_first_member_after_next(self) -> None:
+        with tarfile.open(fileobj=io.BytesIO(build(4, 10))) as tar:
+            tar.next()
+            tar.next()
+
+            assert [info.name for info in tar] == ["m00000", "m00001", "m00002", "m00003"]
+
+    @pytest.mark.skipif(sys.version_info < (3, 13), reason="stream= added in 3.13")
+    @pytest.mark.parametrize("mode", ["r:gz", "r|gz"])
+    def test_stream_true_resumes_instead(self, mode: str) -> None:
+        archive = io.BytesIO(build(4, 10, "w:gz"))
+
+        with open_tar(fileobj=archive, mode=mode, stream=True) as tar:
+            for info in tar:
+                if info.name == "m00001":
+                    break
+
+            assert [info.name for info in tar] == ["m00002", "m00003"]
+            assert list(tar) == []
+
+
+class RecordingComparisons(tarfile.TarInfo):
+    """A TarInfo that records comparisons and leaves the answer to `object`."""
+
+    compared: ClassVar[list[str]] = []
+
+    def __eq__(self, other: object) -> bool:
+        RecordingComparisons.compared.append(self.name)
+        return super().__eq__(other)
+
+    __hash__ = tarfile.TarInfo.__hash__
+
+
+class TestMembershipIsNotALookup:
+    """`name in tar` | O(n), plus iterating the archive | always `False`.
+
+    A recording `__eq__` shows that every member is compared on every call, and
+    `getnames()` is the control that does find the name.
+    """
+
+    def test_a_name_is_never_found(self) -> None:
+        source = CountingBytesIO(build(50, 10))
+
+        with tarfile.open(fileobj=source, mode="r:") as tar:
+            opened = source.read_bytes
+
+            assert "m00000" not in cast(Any, tar)
+            assert source.read_bytes - opened >= 49 * 512, "the walk stopped early"
+            assert "m00000" in tar.getnames()
+            assert tar.getmembers()[0] in tar
+
+    def test_every_call_compares_every_member(self) -> None:
+        for count in (50, 500):
+            archive = io.BytesIO(build(count, 0))
+            with tarfile.open(fileobj=archive, tarinfo=RecordingComparisons) as tar:
+                for _ in range(2):
+                    RecordingComparisons.compared.clear()
+                    assert "m00000" not in cast(Any, tar)
+                    assert RecordingComparisons.compared == tar.getnames()
+
+    @pytest.mark.skipif(sys.version_info < (3, 13), reason="stream= added in 3.13")
+    def test_stream_true_leaves_only_a_loop(self) -> None:
+        archive = build(3, 10)
+
+        with open_tar(fileobj=io.BytesIO(archive), stream=True) as tar:
+            assert tar.getnames() == []
+        with open_tar(fileobj=io.BytesIO(archive), stream=True) as tar:
+            assert any(info.name == "m00001" for info in tar)
+
+
+class TestLeavingTheBlock:
+    """`with tar:` | O(1): entering checks that the `TarFile` is open, and
+    leaving on an exception closes it without the end-of-archive blocks."""
+
+    @staticmethod
+    def interrupted(mode: str, **target: Any) -> Any:
+        """Write two 700-byte members, then leave the block on an exception."""
+        tar: Any = open_tar(mode=mode, **target)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            with tar:
+                for name in ("a", "b"):
+                    tar.addfile(member(name, size=700), io.BytesIO(b"x" * 700))
+                raise RuntimeError("interrupted")
+        return tar
+
+    def test_entering_returns_the_tarfile(self) -> None:
+        tar: Any = tarfile.open(fileobj=io.BytesIO(build(1, 1)))
+
+        with tar as entered:
+            assert entered is tar
+        assert tar.closed
+        with pytest.raises(OSError, match="closed"):
+            with tar:
+                pass
+
+    @pytest.mark.parametrize("mode", ["w", "w|gz", *(f"w:{name}" for name in COMPRESSIONS)])
+    def test_an_exception_leaves_the_end_blocks_out(self, mode: str) -> None:
+        buffer = io.BytesIO()
+
+        tar = self.interrupted(mode, fileobj=buffer)
+
+        assert tar.closed
+        assert not buffer.closed
+        with tarfile.open(fileobj=io.BytesIO(buffer.getvalue())) as archive:
+            assert archive.getnames() == ["a", "b"]
+            stream: Any = archive.fileobj
+            stream.seek(0)
+            raw = stream.read()
+        # A header and two data blocks for each member, and nothing after them.
+        assert len(raw) == 2 * (512 + 1_024)
+
+    def test_leaving_normally_writes_them_and_keeps_the_fileobj_open(self) -> None:
+        buffer = io.BytesIO()
+
+        tar: Any = tarfile.open(fileobj=buffer, mode="w")
+        with tar:
+            tar.addfile(member("a", size=700), io.BytesIO(b"x" * 700))
+
+        assert tar.closed
+        assert not buffer.closed
+        assert len(buffer.getvalue()) == 10_240
+
+    def test_only_a_normal_exit_calls_close(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls: list[tarfile.TarFile] = []
+        close = tarfile.TarFile.close
+
+        def recording(tar: tarfile.TarFile) -> None:
+            calls.append(tar)
+            close(tar)
+
+        monkeypatch.setattr(tarfile.TarFile, "close", recording)
+
+        self.interrupted("w", fileobj=io.BytesIO())
+        assert calls == []
+
+        with tarfile.open(fileobj=io.BytesIO(), mode="w") as tar:
+            pass
+        assert calls == [tar]
+
+    def test_a_file_opened_by_name_is_closed(self, tmp_path: pathlib.Path) -> None:
+        path = tmp_path / "interrupted.tar"
+        for mode, members in (("x", 2), ("w", 2), ("a", 3)):
+            if mode == "a":
+                # One member and its end-of-archive blocks, without the padding.
+                path.write_bytes(build(1, 700)[: 512 + 1_024 + 1_024])
+            tar = self.interrupted(mode, name=path)
+
+            assert tar.fileobj.closed
+            assert path.stat().st_size == members * (512 + 1_024)
+
+        tar = cast(Any, tarfile.open(path, "w"))
+        with tar:
+            pass
+        assert tar.fileobj.closed
+
+    def test_an_archive_cut_inside_a_member_does_raise(self) -> None:
+        buffer = io.BytesIO()
+        with pytest.raises(OSError, match="unexpected end of data"):
+            with tarfile.open(fileobj=buffer, mode="w") as tar:
+                tar.addfile(member("whole", size=10), io.BytesIO(bytes(10)))
+                tar.addfile(member("cut", size=5_000), io.BytesIO(bytes(10)))
+
+        buffer.seek(0)
+        with tarfile.open(fileobj=buffer) as tar:
+            with pytest.raises(tarfile.ReadError, match="unexpected end of data"):
+                tar.getmembers()
+
+
 class TestExtractfileReadsOnDemand:
     """`extractfile()` | O(1) for a TarInfo, O(n) for a name, and reading it."""
 
@@ -516,14 +797,14 @@ class TestExtractfileReadsOnDemand:
         assert pieces_peak < 1_024 * 1_024, f"read(64 KiB) peaked at {pieces_peak} bytes"
         assert whole_peak > size, f"read() peaked at only {whole_peak} bytes"
 
-    def test_going_back_in_a_compressed_archive_decompresses_again(self) -> None:
+    def test_seeking_in_a_compressed_archive_decompresses_its_way_there(self) -> None:
         archive = build(200, 64 * 1_024, "w:gz")
         source = CountingBytesIO(archive)
 
         with tarfile.open(fileobj=source, mode="r:gz") as tar:
             members = tar.getmembers()
             reads: dict[str, int] = {}
-            for label, index in (("last", -1), ("first", 0)):
+            for label, index in (("last", -1), ("first", 0), ("ahead", -1)):
                 before = source.read_bytes
                 reader = tar.extractfile(members[index])
                 assert reader is not None
@@ -532,6 +813,7 @@ class TestExtractfileReadsOnDemand:
 
         assert reads["last"] > len(archive) * 0.9, reads
         assert reads["first"] < len(archive) * 0.1, reads
+        assert reads["ahead"] > len(archive) * 0.9, reads
 
     def test_reading_each_member_while_iterating_is_one_pass(self) -> None:
         archive = build(200, 16 * 1_024, "w:gz")
@@ -568,6 +850,26 @@ class TestExtractfileReadsOnDemand:
 
             with pytest.raises(tarfile.StreamError):
                 reader.read()
+
+    def test_only_a_hard_link_slices_the_member_list(self) -> None:
+        pointer = struct.calcsize("P")
+        for count in (2_000, 20_000):
+            buffer = io.BytesIO()
+            with tarfile.open(fileobj=buffer, mode="w") as tar:
+                for index in range(count):
+                    tar.addfile(member(f"m{index}"))
+                tar.addfile(member("link", tarfile.LNKTYPE, linkname=f"m{count - 1}"))
+            buffer.seek(0)
+            with tarfile.open(fileobj=buffer) as tar:
+                # The reader's own buffer would hide the freed slice from the peak.
+                cast(Any, tar).fileobject = lambda _tar, info: info.name
+                target, link = tar.getmembers()[-2:]
+                assert tar.extractfile(link) == target.name
+                direct = peak_bytes(lambda tar=tar, info=target: tar.extractfile(info))
+                linked = peak_bytes(lambda tar=tar, info=link: tar.extractfile(info))
+
+            assert direct < 4_096, f"{count} members: {direct} bytes for a regular file"
+            assert linked >= count * pointer, f"{count} members: {linked} bytes for a hard link"
 
     def test_a_directory_has_no_reader(self) -> None:
         buffer = io.BytesIO()
@@ -937,6 +1239,60 @@ class TestTarInfo:
         assert deep.pax_headers is not info.pax_headers
         assert deep.pax_headers == info.pax_headers
         assert (info.name, shallow.name, deep.name) == ("a", "b", "c")
+
+    def test_a_deep_replace_of_a_member_from_a_file_copies_the_archive(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        path = tmp_path / "file"
+        path.write_bytes(b"x")
+
+        for size in (1_024 * 1_024, 8 * 1_024 * 1_024):
+            buffer = io.BytesIO()
+            with tarfile.open(fileobj=buffer, mode="w") as tar:
+                tar.addfile(member("big", size=size), io.BytesIO(bytes(size)))
+                tar.add(path, arcname="added")
+                length = buffer.tell()
+                assert length > size
+                for info in (tar.gettarinfo(path, arcname="made"), tar.getmembers()[-1]):
+                    deep = peak_bytes(lambda info=info: info.replace(name="y"))
+                    shallow = peak_bytes(lambda info=info: info.replace(name="y", deep=False))
+
+                    assert deep > length, f"deep=True peaked at only {deep} bytes"
+                    assert shallow < 64 * 1_024, f"deep=False peaked at {shallow} bytes"
+
+    def test_a_deep_replace_raises_for_an_archive_on_disk(self, tmp_path: pathlib.Path) -> None:
+        path = tmp_path / "file"
+        path.write_bytes(b"x")
+
+        with tarfile.open(tmp_path / "out.tar", "w") as tar:
+            with pytest.raises(TypeError, match="cannot pickle"):
+                tar.add(path, arcname="deep", filter=lambda info: info.replace(uid=0))
+            tar.add(path, arcname="shallow", filter=lambda info: info.replace(uid=0, deep=False))
+
+            assert tar.getnames() == ["shallow"]
+
+    def test_repr_shows_the_name_and_address_only(self) -> None:
+        info = member("notes.txt")
+        before = repr(info)
+
+        assert before == f"<TarInfo 'notes.txt' at {id(info):#x}>"
+        info.size, info.mode, info.uname = 12_345, 0o600, "someone"
+        assert repr(info) == before
+
+    @pytest.mark.parametrize(
+        "duplicate", [copy.copy, copy.deepcopy, lambda info: pickle.loads(pickle.dumps(info))]
+    )
+    def test_a_copy_is_a_separate_unequal_object(
+        self, duplicate: Callable[[tarfile.TarInfo], tarfile.TarInfo]
+    ) -> None:
+        with tarfile.open(fileobj=io.BytesIO(build(1, 10))) as tar:
+            info = tar.getmembers()[0]
+
+        twin = duplicate(info)
+
+        assert twin.get_info() == info.get_info()
+        assert twin is not info
+        assert twin != info
 
     def test_defaults(self) -> None:
         info = tarfile.TarInfo()

@@ -507,6 +507,8 @@ DUNDER_MODULES = {
     "sys.monitoring",
     "sysconfig",
     "syslog",
+    "tabnanny",
+    "tarfile",
     "tempfile",
     "builtins",
 }

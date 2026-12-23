@@ -19,10 +19,12 @@ filter's path resolution: each grows with the length of one member's name, not w
 |-----------|------|-------|-------|
 | `tarfile.open(name=None, mode='r', fileobj=None, bufsize=10240, **kwargs)` | O(1) | O(1) | Reading reads the first header only; `'r'` and `'r:*'` try each decompressor on the start of the file first |
 | `tarfile.open(name, 'a')` | O(n) | O(n) | Appending walks every header to find the end of the archive, and keeps them |
-| `tarfile.open(..., stream=True)` | O(1) | O(1) | Python 3.13+: headers are not cached, so iterating holds one at a time and `getmembers()` returns an empty list |
-| `tarfile.TarFile(name=None, mode='r', fileobj=None, format=DEFAULT_FORMAT, ...)` | O(1) | O(1) | Uncompressed only; `open()` picks the compression and calls it |
+| `tarfile.open(..., stream=True)` | O(1) | O(1) | Python 3.13+, in a reading mode: headers are not cached, so iterating holds one at a time and `getmembers()` returns an empty list |
+| `tarfile.TarFile(name=None, mode='r', fileobj=None, format=DEFAULT_FORMAT, ...)` | O(1), or O(n) with `mode='a'` | O(1), or O(n) with `mode='a'` | Uncompressed only; `open()` picks the compression and calls it |
 | `tarfile.is_tarfile(name)` | O(1) | O(1) | Opens the archive and reads its first header, and restores a file object's position |
-| `TarFile.close()` | O(1) | O(1) | Writing modes append two zero blocks and pad the archive to a multiple of 10,240 bytes |
+| `TarFile.close()` | O(1) | O(1) | Writing modes append two zero blocks and pad the archive to a multiple of 10,240 bytes; a `fileobj` you passed stays open |
+| `with tar:`, `TarFile.__enter__()` | O(1) | O(1) | Returns the `TarFile` itself; raises `OSError` once it is closed |
+| Leaving the `with` block, `TarFile.__exit__(type, value, traceback)` | O(1) | O(1) | Calls `close()` when the block finished. When it raised, closes without writing the end-of-archive blocks, and the exception propagates |
 
 ### TarFile Reading
 
@@ -30,18 +32,20 @@ filter's path resolution: each grows with the length of one member's name, not w
 |-----------|------|-------|-------|
 | `TarFile.getmembers()` | O(n) first call on a plain seekable file, O(B) compressed or streamed; then O(1) | O(n) | Seeks past member data when it can, and must decompress through it when it cannot; returns the same cached list every time |
 | `TarFile.getnames()` | O(n), plus `getmembers()` on the first call | O(n) | A new list per call |
-| `TarFile.getmember(name)` | O(n), plus `getmembers()` on the first call | O(1) | Every call scans the member list from the end, so the last duplicate wins |
+| `TarFile.getmember(name)` | O(n), plus `getmembers()` on the first call | O(n) on the first call, then O(1) | Every call scans the member list from the end, so the last duplicate wins |
+| `iter(tar)`, `TarFile.__iter__()` | O(1) | O(1) | A new generator that reads nothing yet. It starts from the first member and takes headers already read from the cache, so once one loop has reached the end, the next reads nothing; with `stream=True` it resumes where the last loop stopped |
 | `TarFile.next()`, iterating a `TarFile` | O(1) per member plain, O(s) compressed or streamed | O(1) per member | Each header is appended to the member cache, in stream modes too, so iterating to the end holds O(n) unless `stream=True` |
-| `TarFile.extractfile(member)` | O(1) for a regular file's `TarInfo`, plus `getmember()` for a name | O(1) | Returns a buffered reader; nothing is read until you read it. A link's target is looked up by name, as `getmember()` does |
-| Reading an `extractfile()` object | O(s), plus O(B) to rewind a compressed archive | O(s) for `read()`, O(k) for `read(k)` | k = bytes asked for. A compressed archive can seek backwards only by decompressing again from the start; a stream cannot at all |
+| `name in tar` | O(n), plus iterating the archive on the first call | O(n) on the first call, then O(1) | Always `False`: a `TarFile` has no `__contains__()`, so each `TarInfo` is compared with the string, and a `TarInfo` equals only itself. Compare names instead: `name in tar.getnames()`, or a loop over the archive with `stream=True` |
+| `TarFile.extractfile(member)` | O(1) for a regular file's `TarInfo`, plus `getmember()` for a name | O(1) for a regular file's `TarInfo`, O(n) for a name or a link | Returns a buffered reader, or `None` for a member that is neither a file nor a link, such as a directory; the member's data is not read until you read it. A link's target is looked up by name, as `getmember()` does |
+| Reading an `extractfile()` object | O(s), plus O(B) to reach it in a compressed archive | O(s) for `read()`, O(k) for `read(k)` | k = bytes asked for. A compressed archive seeks forwards by decompressing what lies between, and backwards only by decompressing again from the start; a stream cannot go back at all |
 | `TarFile.list(verbose=True, *, members=None)` | O(n) after iterating the archive | O(n) | Prints one line per member to standard output |
 
 ### TarFile Extraction
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `TarFile.extract(member, path='', set_attrs=True, *, numeric_owner=False, filter=None)` | O(s), plus `getmember()` for a name | O(1) | Copies in fixed-size chunks; a member behind the current position of a compressed archive costs a rewind, as reading does |
-| `TarFile.extractall(path='.', members=None, *, numeric_owner=False, filter=None)` | O(n + S + d log d) plain, O(B + d log d) compressed | O(n) | One pass when `members` is omitted or in archive order; directory attributes are set last, after their contents are written |
+| `TarFile.extract(member, path='', set_attrs=True, *, numeric_owner=False, filter=None)` | O(s), plus O(B) to reach it in a compressed archive and `getmember()` for a name | O(1) for a regular file's `TarInfo`, O(n) for a name | Copies in fixed-size chunks; reaches a member of a compressed archive as reading does |
+| `TarFile.extractall(path='.', members=None, *, numeric_owner=False, filter=None)` | O(n + S + d log d) plain, O(B + d log d) compressed in archive order | O(n) | One pass when `members` is omitted or in archive order; in another order, each step backwards in a compressed archive costs a rewind; directory attributes are set last, after their contents are written |
 | `TarFile.extraction_filter` | O(1) | O(1) | The filter used when a call passes none; `None` means the version's default |
 | `TarFile.errorlevel` | O(1) | O(1) | 0 skips a member that fails to extract, 1 raises fatal errors (the default), 2 raises `ExtractError` too |
 
@@ -62,7 +66,8 @@ filter's path resolution: each grows with the length of one member's name, not w
 | `TarInfo.frombuf(buf, encoding, errors)` | O(1) | O(1) | Parses one 512-byte block; raises `HeaderError` on a bad one |
 | `TarInfo.fromtarfile(tarfile)` | O(1) | O(1) | Reads the next header, including any long-name or pax blocks, from an open `TarFile` |
 | `TarInfo.tobuf(format=DEFAULT_FORMAT, encoding=ENCODING, errors='surrogateescape')` | O(1) | O(1) | A multiple of 512 bytes; a long name adds extended blocks |
-| `TarInfo.replace(**attrs, deep=True)` | O(1) | O(1) | Returns a copy; `deep=True` also copies `pax_headers` |
+| `TarInfo.replace(**attrs, deep=True)` | O(1), or O(B) for a deep copy of a member made from a file | O(1), or O(B) | Returns a copy; `deep=True` also copies `pax_headers`. A `TarInfo` made by `gettarinfo()` or `add()` refers to its `TarFile`, which `deep=True` copies too: an uncompressed archive in a `BytesIO` is copied whole, and a file opened in mode `'w'` raises `TypeError`. Pass `deep=False` for those, as in a filter given to `add()` |
+| `repr(info)`, `TarInfo.__repr__()` | O(1) | O(1) | Shows the name and the object's address, no other attribute |
 | `TarInfo.isfile()`, `TarInfo.isreg()`, `TarInfo.isdir()`, `TarInfo.issym()`, `TarInfo.islnk()`, `TarInfo.ischr()`, `TarInfo.isblk()`, `TarInfo.isfifo()`, `TarInfo.isdev()` | O(1) | O(1) | Compare `type` against the type constants |
 | `TarInfo.name`, `TarInfo.size`, `TarInfo.mtime`, `TarInfo.mode`, `TarInfo.type`, `TarInfo.linkname`, `TarInfo.uid`, `TarInfo.gid`, `TarInfo.uname`, `TarInfo.gname`, `TarInfo.chksum`, `TarInfo.devmajor`, `TarInfo.devminor`, `TarInfo.offset`, `TarInfo.offset_data`, `TarInfo.sparse`, `TarInfo.pax_headers` | O(1) | O(1) | Plain attributes |
 
@@ -114,6 +119,7 @@ with tarfile.open(fileobj=buffer, mode='r') as tar:  # O(1) - reads the first he
 
 `getmember()` has no index to use. Every call scans the cached list from the end, so looking up
 every member by name is quadratic. Build a dictionary once, or pass the `TarInfo` you already have.
+`name in tar` is not a lookup at all: it walks the archive and is always `False`.
 
 ```python
 import io
@@ -133,12 +139,15 @@ with tarfile.open(fileobj=buffer) as tar:
 
     by_name = {member.name: member for member in tar}  # O(n) once
     assert by_name['a.txt'] is latest  # O(1) per lookup afterwards
+
+    assert 'a.txt' not in tar  # O(n) - compares TarInfo objects with a string
+    assert 'a.txt' in tar.getnames()  # O(n)
 ```
 
 ### Reading Member Data
 
-For a regular file, `extractfile()` returns a reader and reads nothing. `read()` holds the whole
-member; `read(k)` holds `k` bytes. Passing the `TarInfo` skips the name lookup.
+Given a regular file's `TarInfo`, `extractfile()` returns a reader and reads nothing; given a name,
+it looks the member up first. `read()` holds the whole member; `read(k)` holds `k` bytes.
 
 ```python
 import io
@@ -347,6 +356,38 @@ with tarfile.open(fileobj=buffer) as tar:
     assert tar.getnames() == ['src', 'src/a.txt', 'src/b.txt', 'src/generated.txt']
 ```
 
+### Interrupted Writes
+
+Leaving the `with` block on an exception closes the archive without its end-of-archive blocks. An
+exception raised between two members leaves an archive that still reads back without an error, only
+shorter, so listing it does not show that members are missing. Write to a temporary name and rename
+it once the block has finished.
+
+```python
+import io
+import tarfile
+
+buffer = io.BytesIO()
+try:
+    with tarfile.open(fileobj=buffer, mode='w') as tar:
+        for name in ['a.txt', 'b.txt', 'c.txt']:
+            if name == 'c.txt':
+                raise RuntimeError('interrupted')
+            info = tarfile.TarInfo(name)
+            info.size = 5
+            tar.addfile(info, io.BytesIO(b'hello'))  # O(s)
+except RuntimeError as error:
+    assert str(error) == 'interrupted'
+else:
+    raise AssertionError('the exception did not propagate')
+
+assert len(buffer.getvalue()) == 2 * (512 + 512)  # two headers and their data, nothing after
+
+buffer.seek(0)
+with tarfile.open(fileobj=buffer) as tar:
+    assert tar.getnames() == ['a.txt', 'b.txt']  # O(n) - no error, and no 'c.txt'
+```
+
 ### Building Headers by Hand
 
 A header is one 512-byte block, plus extended blocks for a name that does not fit. `replace()`
@@ -421,10 +462,12 @@ assert not tarfile.is_tarfile(io.BytesIO(b'not an archive' * 100))
 - Read large members with `read(k)` in a loop, so memory follows the chunk
 - Open an archive with too many members to hold with `stream=True` on Python 3.13+, and iterate it
 - Pass `filter='data'` for archives you did not create
+- Pass `deep=False` to `TarInfo.replace()` in a filter given to `add()`, so it does not copy the archive
 
 ❌ **Avoid**:
 
 - `getmember()` in a loop - O(n) per call
+- `name in tar` - it walks the whole archive and is always `False`
 - Reading members of a `.tar.gz` out of order - each step backwards decompresses from the start
 - Expecting a `|` stream mode to bound memory - every header is still cached
 - `extractfile(member).read()` on a member too large to hold in memory
