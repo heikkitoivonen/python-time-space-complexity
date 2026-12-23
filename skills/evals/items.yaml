@@ -223,7 +223,7 @@
   case: worst
   time: {key: "O(n + N)", accept: ["O(N + n)"]}
   space: {key: "O(n + N)", accept: ["O(N + n)"]}
-  source: {page: docs/stdlib/collections.md, row: "| `len(cm)` | O(n + N) | O(n + N) |"}
+  source: {page: docs/stdlib/collections.md, row: "| `len(cm)`, `ChainMap.__len__()` | O(n + N) | O(n + N) |"}
 
 - id: statistics-median
   stratum: tail
@@ -1064,7 +1064,7 @@
   case: worst
   time: {key: "O(i)", accept: ["O(i + 1)", "O(1 + i)"]}
   space: {key: "O(1)"}
-  source: {page: docs/stdlib/collections.md, row: "| `cm[key]` | O(i) | O(1) |"}
+  source: {page: docs/stdlib/collections.md, row: "| `cm[key]`, `ChainMap.__getitem__(key)` | O(i) | O(1) |"}
 
 - id: chainmap-to-dict
   stratum: tail
