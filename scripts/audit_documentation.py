@@ -500,6 +500,12 @@ DUNDER_MODULES = {
     "string.templatelib",
     "stringprep",
     "struct",
+    "sunau",
+    "symtable",
+    "sys",
+    "sys.monitoring",
+    "sysconfig",
+    "syslog",
     "builtins",
 }
 # A class's own row prices its construction, and __annotate__ is annotation metadata.

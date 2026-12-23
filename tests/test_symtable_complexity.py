@@ -53,6 +53,23 @@ Measurement scope:
   reads and the local it assigns through `nonlocal`, and not the local it
   does not use; `Symbol.is_cell()` is true for those
   and false for the same name seen free in the nested function.
+* `repr()` of a module, function and class table is asserted in full, and again
+  on tables whose raw C object is swapped, before their first `repr()`, for one
+  that has a name and nothing else, so it reads no symbol and no child. `repr()` of a
+  `Symbol` is asserted in full on either side of 3.13. For names and filenames
+  of 2,000, 20,000 and 200,000 characters the text is those characters and at
+  most 40 more, and the traced peak stays under 4 bytes per character shown,
+  the names being ASCII.
+* `pickle.dumps()` at every protocol and `copy.deepcopy()` raise `TypeError`
+  for a module, function and class table, and for a `Symbol` bound to a
+  function or a class. A recording object in a table's symbol cache is never
+  reached before the refusal. A `Symbol` with no namespace round-trips, and its
+  pickle grows by the characters its name does.
+* Tables and symbols are asserted unequal across two builds of one source, and
+  symbols across a dropped and refetched child.
+* A `SymbolTableType` member has the `str()`, `format()` and hash of its value,
+  and copies and pickles to itself. What these cost is settled in
+  tests/test_enum_complexity.py.
 * Every fenced Python block runs in its own subprocess, and a mutated
   assertion in one of them is asserted to fail.
 
@@ -76,14 +93,20 @@ Not settled here:
   per table, so `lookup()` space can reach O(t). The rows price the usual
   one or two; repeated definitions are asserted only at two.
 
+* The page does not price `copy.copy()`, which `object` supplies: it is
+  asserted to give a second, unequal wrapper sharing the table and its cached
+  symbols.
+
 Intentionally undocumented: `SymbolTableFactory` and `main` are module-level
 implementation details outside `__all__` and the official documentation.
 """
 
 from __future__ import annotations
 
+import copy
 import gc
 import pathlib
+import pickle
 import re
 import subprocess
 import symtable
@@ -91,6 +114,7 @@ import sys
 import textwrap
 import time
 import tracemalloc
+import types
 import warnings
 import weakref
 from collections.abc import Callable, Iterator
@@ -455,6 +479,161 @@ class TestClassAndSymbol:
             assert not hasattr(symtable.Symbol, name)
 
 
+class TestReprShowsNamesOnly:
+    """`SymbolTable.__repr__()` and `Symbol.__repr__()` | O(k) | O(k), where k is
+    the characters shown: a repr that listed symbols or children would grow with
+    the table, and would walk its child list."""
+
+    def test_a_table_shows_its_name_and_filename(self) -> None:
+        table = build("def f(): pass\nclass C: pass\n", "app.py")
+        function = table.lookup("f").get_namespace()
+        cls = table.lookup("C").get_namespace()
+
+        assert repr(table) == "<SymbolTable for module app.py>"
+        assert repr(function) == "<Function SymbolTable for f in app.py>"
+        assert repr(cls) == "<Class SymbolTable for C in app.py>"
+
+    def test_neither_symbols_nor_children_are_read(self) -> None:
+        table = build("def f(a):\n    return lambda: a\nclass C:\n    def m(self): pass\n")
+        function = table.lookup("f").get_namespace()
+        cls = table.lookup("C").get_namespace()
+
+        for subject, expected in (
+            (table, "<SymbolTable for module <test>>"),
+            (function, "<Function SymbolTable for f in <test>>"),
+            (cls, "<Class SymbolTable for C in <test>>"),
+        ):
+            name_only = types.SimpleNamespace(name=subject.get_name())
+            subject._table = name_only  # type: ignore[attr-defined]  # noqa: SLF001
+
+            with pytest.raises(AttributeError):
+                subject.get_identifiers()
+            with pytest.raises(AttributeError):
+                subject.get_children()
+            assert repr(subject) == expected
+
+    def test_a_symbol_shows_its_scope_and_flags_from_313(self) -> None:
+        table = build("import os\ndef f(a):\n    global g\n    return lambda: a\n")
+        function = table.lookup("f").get_namespace()
+        shown = [repr(table.lookup("os")), *(repr(function.lookup(n)) for n in ("a", "g"))]
+
+        if sys.version_info >= (3, 13):
+            assert shown == [
+                "<symbol 'os': LOCAL, DEF_IMPORT>",
+                "<symbol 'a': CELL, DEF_PARAM>",
+                "<symbol 'g': GLOBAL_EXPLICIT, DEF_GLOBAL>",
+            ]
+        else:
+            assert shown == ["<symbol 'os'>", "<symbol 'a'>", "<symbol 'g'>"]
+
+    @pytest.mark.parametrize("size", [2_000, 20_000, 200_000])
+    def test_the_text_and_its_peak_follow_the_characters(self, size: int) -> None:
+        name = "n" * size
+        table = build(f"def {name}(): pass\n", "F" * size)
+        symbol = table.lookup(name)
+        shown = {table: size, symbol.get_namespace(): 2 * size, symbol: size}
+
+        for subject, characters in shown.items():
+            text = repr(subject)
+            peak = peak_bytes(lambda s=subject: repr(s))
+
+            assert characters < len(text) <= characters + 40
+            assert characters < peak < 4 * len(text), f"{len(text)} characters peaked at {peak}"
+
+
+class TestCopyingAndPickling:
+    """Tables, and symbols that are namespaces, hold the compiler's own object,
+    which refuses; other symbols pickle in O(k)."""
+
+    PROTOCOLS = range(pickle.HIGHEST_PROTOCOL + 1)
+    SOURCE = "import os\ndef f(): pass\nclass C: pass\n"
+
+    def refuses(self, subject: object) -> None:
+        for protocol in self.PROTOCOLS:
+            with pytest.raises(TypeError, match="cannot pickle 'symtable entry' object"):
+                pickle.dumps(subject, protocol)
+        with pytest.raises(TypeError, match="cannot pickle 'symtable entry' object"):
+            copy.deepcopy(subject)
+
+    def test_tables_refuse(self) -> None:
+        table = build(self.SOURCE)
+        function = table.lookup("f").get_namespace()
+        cls = table.lookup("C").get_namespace()
+
+        for subject in (table, function, cls):
+            self.refuses(subject)
+
+    def test_the_refusal_comes_before_the_cached_symbols(self) -> None:
+        reached: list[int] = []
+
+        class Recorder:
+            def __reduce_ex__(self, protocol: Any) -> tuple[Any, ...]:
+                reached.append(protocol)
+                return (Recorder, ())
+
+        table = build(self.SOURCE)
+        table._symbols["os"] = Recorder()  # type: ignore[attr-defined]  # noqa: SLF001
+        self.refuses(table)
+
+        assert reached == []
+        copy.deepcopy(table._symbols)  # type: ignore[attr-defined]  # noqa: SLF001
+        assert len(reached) == 1, "the recorder does not notice being copied"
+
+    def test_a_namespace_symbol_refuses(self) -> None:
+        table = build(self.SOURCE)
+
+        self.refuses(table.lookup("f"))
+        self.refuses(table.lookup("C"))
+
+    def test_other_symbols_round_trip(self) -> None:
+        symbol = build(self.SOURCE).lookup("os")
+
+        restored = [pickle.loads(pickle.dumps(symbol, p)) for p in self.PROTOCOLS]
+        for other in [*restored, copy.deepcopy(symbol)]:
+            assert vars(other) == vars(symbol)
+            assert other.is_imported()
+            assert other != symbol
+
+    def test_a_symbol_pickle_grows_with_its_name(self) -> None:
+        sizes = (2_000, 20_000, 200_000)
+        pickles = [len(pickle.dumps(build("n" * s + " = 1\n").lookup("n" * s))) for s in sizes]
+
+        for size, length in zip(sizes, pickles, strict=True):
+            assert size < length < size + 500
+
+    def test_a_shallow_copy_shares_the_table_and_its_symbols(self) -> None:
+        table = build(self.SOURCE)
+        duplicate = copy.copy(table)
+
+        assert duplicate is not table and duplicate != table
+        assert duplicate._table is table._table  # type: ignore[attr-defined]  # noqa: SLF001
+        assert duplicate.lookup("os") is table.lookup("os")
+
+
+class TestTablesAndSymbolsCompareByIdentity:
+    """Equal content is not enough: only the cached object equals itself."""
+
+    SOURCE = "def f():\n    x = 1\n"
+
+    def test_two_builds_share_nothing(self) -> None:
+        first, second = build(self.SOURCE), build(self.SOURCE)
+
+        assert first != second
+        assert first.lookup("f") != second.lookup("f")
+        assert first.lookup("f").get_namespace() != second.lookup("f").get_namespace()
+
+    def test_a_symbol_outlives_its_dropped_table_unequal_to_the_next(self) -> None:
+        table = build(self.SOURCE)
+        child = TestChildTablesKeepTheirCachesWhileHeld.child
+        kept = child(table).lookup("x")
+        gc.collect()
+
+        again = child(table).lookup("x")
+
+        assert vars(again) == vars(kept)
+        assert again != kept
+
+
 def walk(table: symtable.SymbolTable) -> list[tuple[str, str]]:
     found = [(table.get_name(), str(table.get_type()))]
     for child in table.get_children():
@@ -510,6 +689,16 @@ class TestVersionBoundaries:
         else:
             assert type(kind) is str
             assert not hasattr(symtable, "SymbolTableType")
+
+    @pytest.mark.skipif(sys.version_info < (3, 13), reason="added in 3.13")
+    def test_a_member_behaves_as_its_string(self) -> None:
+        for member in symtable.SymbolTableType:  # type: ignore[attr-defined]
+            assert str(member) == format(member) == member.value
+            assert type(str(member)) is str
+            assert hash(member) == hash(member.value)
+            assert copy.copy(member) is copy.deepcopy(member) is member
+            for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+                assert pickle.loads(pickle.dumps(member, protocol)) is member
 
     def test_annotate_tables_from_314(self) -> None:
         with_def = walk(build("def f(): pass\n"))
