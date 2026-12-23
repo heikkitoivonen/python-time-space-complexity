@@ -14,7 +14,8 @@ searched (`sys.path`, or a package's `__path__`), `s` is the registered file suf
 entries in one directory a finder lists, `n` is the bytes in a module's source or bytecode file,
 `m` is the time and space the module's body itself takes, `t` is the finders on `sys.meta_path`, `c`
 is the entries in `sys.path_importer_cache`, `b` and `f` are the built-in and frozen module tables of the
-build, and `D` is the frames on the call stack. For distributions, `d` is the distributions found on
+build, `D` is the frames on the call stack, and `r` is the entries in one package's own `__path__`: one for a
+regular package, one per portion for a namespace package. For distributions, `d` is the distributions found on
 the path, `h` is the headers in one `METADATA` file, `E` is the entry points read, `F` is the entries
 in the file lists read (`RECORD`, or an egg-info `installed-files.txt` or `SOURCES.txt`), summed
 over the distributions read, and `q` is the top-level names the distributions declare. Parsing is priced in
@@ -57,6 +58,8 @@ the entries in a zip archive.
 | `importlib.machinery.ModuleSpec(name, loader, *, origin=None, loader_state=None, is_package=None)` | O(1) | O(1) | |
 | `ModuleSpec.name`, `ModuleSpec.loader`, `ModuleSpec.origin`, `ModuleSpec.loader_state`, `ModuleSpec.submodule_search_locations`, `ModuleSpec.has_location`, `ModuleSpec.parent` | O(1) | O(1) | Attributes; `parent` is a split of `name` |
 | `ModuleSpec.cached` | O(1) | O(1) | Derived from `origin` on first access and stored |
+| `spec == other`, `ModuleSpec.__eq__(other)` | O(r) | O(1) | Compares every attribute but `loader_state`; two finds of one unloaded regular module are equal, and two of one unloaded namespace package are not. Defining equality leaves a spec unhashable |
+| `repr(spec)`, `ModuleSpec.__repr__()` | O(r) | O(r) | Spells out every search location |
 | `PathFinder.discover(parent=None)` | O(p + Σ e·s) | O(p + Σ e) | Python 3.15+. A generator: nothing is looked at until it is consumed, then each distinct entry of `sys.path`, or of `parent`'s search locations, runs its finder's `discover()`, which the sum adds up; each directory's finder, and the listing its `find_spec()` fills, stays in `sys.path_importer_cache`. `ValueError` for a `parent` that is not a package |
 | `importlib.machinery.PathFinder.find_spec(fullname, path=None, target=None)` | O(p·s) | O(1) | One path entry finder per entry, stopping at the first hit, plus O(e) for each directory listed for the first time or since it changed; a namespace package visits every entry and collects its portions, O(p) |
 | `PathFinder.invalidate_caches()` | O(c) | O(c) | Snapshots `sys.path_importer_cache`, drops relative entries and calls each cached finder's `invalidate_caches()` |
@@ -66,6 +69,7 @@ the entries in a zip archive.
 | `FileFinder.discover(parent=None)` | O(e·s) | O(e) | Python 3.15+. A generator over the directory's modules and packages, one `find_spec()` each on every call |
 | `FileFinder.invalidate_caches()` | O(1) | O(1) | Forgets the mtime, so the next search relists |
 | `FileFinder.path_hook(*loader_details)`, `FileFinder.path` | O(1) | O(1) | The hook it returns does one `isdir()` per path entry |
+| `repr(finder)`, `FileFinder.__repr__()` | O(1) | O(1) | The path; the cached listing is not shown |
 | `PathFinder.find_module(fullname, path=None)` | O(p·s) | O(1) | Python 3.11 only, deprecated: costs what `PathFinder.find_spec()` does, then returns its loader or `None` |
 | `FileFinder.find_loader(fullname)` | O(s) | O(e) | Python 3.11 only, deprecated: costs what `FileFinder.find_spec()` does, then returns its loader and namespace portions as a pair |
 | `importlib.machinery.BuiltinImporter.find_spec(fullname, path=None, target=None)` | O(b) | O(1) | Scans the built-in table |
@@ -82,7 +86,11 @@ the entries in a zip archive.
 | `SourcelessFileLoader.get_source(fullname)`, `SourcelessFileLoader.name`, `SourcelessFileLoader.path` | O(1) | O(1) | `get_source()` is always `None` |
 | `ExtensionFileLoader.create_module(spec)`, `ExtensionFileLoader.exec_module(module)` | O(1) | O(1) | Python-side; `create_module()` loads the shared library and runs its init function, `exec_module()` its exec slots |
 | `ExtensionFileLoader.get_code(fullname)`, `ExtensionFileLoader.get_source(fullname)`, `ExtensionFileLoader.get_filename(fullname)`, `ExtensionFileLoader.is_package(fullname)`, `ExtensionFileLoader.name`, `ExtensionFileLoader.path` | O(1) | O(1) | `get_code()` and `get_source()` are always `None`; `is_package()` compares the filename against each suffix, O(s) |
-| `importlib.machinery.NamespacePath(name, path, path_finder)` | O(p) | O(p) | The type of a namespace package's `__path__`, public from 3.15. Construction copies the parent path; iterating it, `len()` and `in` compare that copy with the parent path, O(p), and call `path_finder` again, O(p·s), only when the parent path changed or `importlib.invalidate_caches()` ran |
+| `loader == other`, `SourceFileLoader.__eq__(other)`, `SourcelessFileLoader.__eq__(other)`, `ExtensionFileLoader.__eq__(other)`; `hash(loader)`, `SourceFileLoader.__hash__()`, `SourcelessFileLoader.__hash__()`, `ExtensionFileLoader.__hash__()` | O(1) | O(1) | Equal when the class and the instance `__dict__` match; the hash is of `name` and `path` |
+| `importlib.machinery.NamespacePath(name, path, path_finder)` | O(p) | O(p) | The type of a namespace package's `__path__`, public from 3.15. Construction copies the parent path |
+| `iter(path)`, `NamespacePath.__iter__()`, `len(path)`, `NamespacePath.__len__()`, `path[index]`, `NamespacePath.__getitem__(index)`, `item in path`, `NamespacePath.__contains__(item)` | O(p), O(p + r) for `in` | O(p) | Every read copies the parent path to compare it with the last copy, and calls `path_finder` again, at `PathFinder.find_spec()`'s cost, only when the parent path changed or `importlib.invalidate_caches()` ran. Inside another namespace package the parent path is itself a `NamespacePath`, so reading it checks that level too |
+| `path[index] = entry`, `NamespacePath.__setitem__(index, entry)` | O(1) | O(1) | Changes the stored entries without that check; the next recomputation that finds the package replaces them |
+| `repr(path)`, `NamespacePath.__repr__()` | O(r) | O(r) | The stored entries, also without the check, so it can show a path the next read would recompute |
 | `importlib.machinery.NamespaceLoader` | O(1) | O(1) | Constructing one snapshots the parent path, O(p); `create_module()` and `exec_module()` do nothing; `get_source()` is `''`, `get_code()` compiles it, `is_package()` is `True`; the package's `__path__` is recomputed, O(p·s), whenever `sys.path` or the parent's `__path__` changes |
 | `importlib.machinery.WindowsRegistryFinder.find_spec(fullname, path=None, target=None)` | O(s) | O(1) | Windows only: one registry lookup, one `stat()` and a suffix match |
 | `importlib.machinery.AppleFrameworkLoader.create_module(spec)`, `AppleFrameworkLoader.name`, `AppleFrameworkLoader.path` | O(1) | O(1) | iOS only, Python 3.13+: `create_module()` reads the `.fwork` redirect, then loads as `ExtensionFileLoader` does |
@@ -107,6 +115,7 @@ the entries in a zip archive.
 | `InspectLoader.is_package(fullname)` | O(1) | O(1) | Raises `ImportError` unless overridden |
 | `FileLoader.get_data(path)` | O(n) | O(n) | The whole file |
 | `FileLoader.get_filename(fullname)`, `FileLoader.get_resource_reader(module)`, `FileLoader.name`, `FileLoader.path` | O(1) | O(1) | |
+| `loader == other`, `FileLoader.__eq__(other)`, `hash(loader)`, `FileLoader.__hash__()` | O(1) | O(1) | Equal when the class and the instance `__dict__` match, so whatever a subclass stores there is compared too, at its own cost; the hash is of `name` and `path` |
 | `SourceLoader.get_code(fullname)` | O(n) | O(n) | `path_stats()` on the source, `get_data()` on the cache path and then the source, `set_data()` to write the cache; each is the subclass's method |
 | `SourceLoader.get_source(fullname)` | O(n) | O(n) | `get_data()` then `decode_source()` |
 | `SourceLoader.source_to_code(data, path, fullname=None)` | O(n) | O(n) | `compile()`; `fullname` is Python 3.15+ |
@@ -118,7 +127,7 @@ the entries in a zip archive.
 |-----------|------|-------|-------|
 | `importlib.resources.files(anchor=None)` | O(1) | O(1) | A file-system package; a `str` anchor is imported first, and a namespace package resolves and checks each of its portions. A zip archive is opened and its central directory read, O(z), on every call, and the first probe of the result indexes the names, O(z), once. No anchor (Python 3.12+) walks the whole call stack, O(D), to find the caller's module |
 | `importlib.resources.as_file(traversable)` | O(1) | O(1) | A real file is yielded as the same object; a resource inside a zip is copied to a temporary file, O(n), and from Python 3.12 a directory copied whole |
-| `Traversable.joinpath(*descendants)` | O(1) | O(1) | For a file-system path. A namespace package's `MultiplexedPath` lists its portions, empty or not, for a segment that spans them, and joins as a plain path once a segment resolves to one directory: at worst O(r + k) on Python 3.11, which stops at the first match; O(r + k log k) from 3.12, where the protocol default it now uses sorts every portion to merge them |
+| `Traversable.joinpath(*descendants)`, `traversable / child`, `Traversable.__truediv__(child)` | O(1) | O(1) | For a file-system path; `/` is `joinpath()` with one argument. A namespace package's `MultiplexedPath` lists its portions, empty or not, for a segment that spans them, and joins as a plain path once a segment resolves to one directory: at worst O(r + k) on Python 3.11, which stops at the first match; O(r + k log k) from 3.12, where the protocol default it now uses sorts every portion to merge them |
 | `Traversable.iterdir()` | O(k) | O(k) | A namespace package lists every portion, empty or not, and merges them: O(r + k) on Python 3.11 and O(r + k log k) from 3.12, which sorts them; a zip archive filters every entry, O(z) |
 | `Traversable.read_bytes()`, `Traversable.read_text(encoding=None)` | O(n) | O(n) | The whole resource |
 | `Traversable.open(mode='r', *args, **kwargs)`, `Traversable.is_dir()`, `Traversable.is_file()`, `Traversable.name` | O(1) | O(1) | One `stat()` or archive lookup |
@@ -131,6 +140,9 @@ the entries in a zip archive.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `importlib.resources.abc.Traversable`, `importlib.resources.abc.ResourceReader`, `importlib.resources.abc.TraversableResources` | O(1) | O(1) | Protocols; their concrete costs are the rows above |
+| `class Sub(Traversable)`, `Traversable.__init_subclass__()` | O(1) | O(1) | Ordinary class creation |
+| `Traversable.__subclasshook__(C)` | O(L), O(L²) from 3.14 | O(1) | L = classes in the MRO of `C`, searched for each protocol member; from 3.14 every class that lacks one costs another walk of the MRO. On 3.11 the hook raises `TypeError`. `issubclass(C, Traversable)` raises it on every version, because `name` is not a method, while `isinstance(obj, Traversable)` works |
+| `Traversable[T]`, `Traversable.__class_getitem__(T)` | O(1) | O(1) | Raises `TypeError`: the protocol is not generic |
 | `ResourceReader.open_resource(resource)`, `ResourceReader.resource_path(resource)`, `ResourceReader.is_resource(path)`, `ResourceReader.contents()`, `TraversableResources.files()` | Defined by the subclass | Defined by the subclass | Abstract |
 | `TraversableResources.open_resource(resource)`, `TraversableResources.is_resource(path)`, `TraversableResources.contents()` | O(1) | O(1) | `files().joinpath()` and one operation; `contents()` is O(k) |
 | `TraversableResources.resource_path(resource)` | O(1) | O(1) | Always raises `FileNotFoundError`; the file-system path protocol is not offered |
@@ -153,23 +165,38 @@ the entries in a zip archive.
 | `Distribution.read_text(filename)` | O(n) | O(n) | One file, or `None` |
 | `Distribution.locate_file(path)` | O(1) | O(1) | A path join |
 | `importlib.metadata.PackageMetadata` | O(1) | O(1) | Protocol of the parsed `METADATA` file |
-| `PackageMetadata.get(name, failobj=None)`, `metadata[key]`, `key in metadata` | O(h) | O(1) | A case-insensitive scan over the headers |
-| `PackageMetadata.get_all(name, failobj=None)`, `iter(metadata)` | O(h) | O(h) | The scan, keeping every match or every name |
-| `len(metadata)` | O(1) | O(1) | The stored header count |
+| `PackageMetadata.get(name, failobj=None)`, `metadata[key]`, `PackageMetadata.__getitem__(key)` | O(h) | O(1) | A case-insensitive scan over the headers. A missing key raises `KeyError` from 3.15; before that `metadata[key]` is `None`, with a `DeprecationWarning` from 3.12 |
+| `key in metadata`, `PackageMetadata.__contains__(key)` | O(h) | O(1), O(h) on 3.11 | The same scan, over a lower-cased copy of the names on 3.11 |
+| `PackageMetadata.get_all(name, failobj=None)` | O(h) | O(h) | The scan, keeping every match |
+| `iter(metadata)`, `PackageMetadata.__iter__()` | O(h) | O(1) | A generator over the header names, repeated ones included; O(h) is consuming it |
+| `len(metadata)`, `PackageMetadata.__len__()` | O(1) | O(1) | The stored header count |
 | `PackageMetadata.json` | O(h²) | O(h) | One scan per header, and a `get_all()` scan for each multi-use key |
+| `class Sub(PackageMetadata)`, `PackageMetadata.__init_subclass__()` | O(1) | O(1) | Ordinary class creation |
+| `PackageMetadata.__subclasshook__(C)`, `SimplePath.__subclasshook__(C)` | O(L), O(L²) from 3.14 | O(1) | L = classes in the MRO of `C`, searched for each protocol member; from 3.14 every class that lacks one costs another walk of the MRO. On 3.11 the hook raises `TypeError`. `isinstance()` and `issubclass()` against either protocol raise it on every version: neither is `@runtime_checkable` |
+| `PackageMetadata[T]`, `PackageMetadata.__class_getitem__(T)` | O(1) | O(1) | Raises `TypeError`: the protocol is not generic |
 | `importlib.metadata.EntryPoint(name, value, group)` | O(1) | O(1) | From 3.15 matches `value` against `pattern` here, raising `ValueError` for a malformed one |
 | `EntryPoint.name`, `EntryPoint.value`, `EntryPoint.group`, `EntryPoint.dist`, `EntryPoint.pattern` | O(1) | O(1) | |
 | `EntryPoint.module`, `EntryPoint.attr`, `EntryPoint.extras` | O(1) | O(1) | Up to 3.14 the regex over `value` runs again on every access; from 3.15 the match made at construction is kept |
 | `EntryPoint.matches(**params)` | O(1) | O(1) | One attribute compare per keyword |
+| `entry == other`, `EntryPoint.__eq__(other)`, `entry < other`, `EntryPoint.__lt__(other)`, `hash(entry)`, `EntryPoint.__hash__()` | O(1) | O(1) | By name, value and group, ignoring `dist`; comparing with `None`, a string or a tuple raises `AttributeError`, `==` included |
+| `repr(entry)`, `EntryPoint.__repr__()` | O(1) | O(1) | |
+| `entry.name = value`, `EntryPoint.__setattr__(name, value)` | O(1) | O(1) | Raises `AttributeError`: entry points are immutable |
+| `entry[index]`, `EntryPoint.__getitem__(index)` | O(1) | O(1) | Up to 3.12 only, with a `DeprecationWarning`: indexes the name, value and group |
 | `EntryPoint.load()` | O(1) | O(1) | `import_module()` and a `getattr()` per dotted attribute; the import's own cost if the module is not loaded |
 | `importlib.metadata.EntryPoints(iterable)` | O(E) | O(E) | A tuple from Python 3.12, a list before |
-| `EntryPoints.select(**params)`, `EntryPoints.names`, `EntryPoints.groups`, `entry_points[name]` | O(E) | O(E) | Linear scans; subscripting takes a name and is a `select()` rather than a dictionary lookup; a position raises `KeyError` from Python 3.12 |
+| `EntryPoints.select(**params)`, `EntryPoints.names`, `EntryPoints.groups`, `entry_points[name]`, `EntryPoints.__getitem__(name)` | O(E) | O(E) | Linear scans; subscripting takes a name and is a `select()` rather than a dictionary lookup; a position raises `KeyError` from Python 3.12 |
+| `repr(entry_points)`, `EntryPoints.__repr__()` | O(E) | O(E) | Every entry point spelled out |
 | `importlib.metadata.PackagePath` | O(1) | O(1) | A `PurePosixPath` with `PackagePath.hash`, `PackagePath.size` and `PackagePath.dist` |
+| `path / other`, `PackagePath.__truediv__(other)`, `other / path`, `PackagePath.__rtruediv__(other)` | O(1) | O(1) | The new `PackagePath` has no `dist`, `size` or `hash`, so its `locate()` and `read_text()` raise `AttributeError` |
+| `path == other`, `PackagePath.__eq__(other)`, `hash(path)`, `PackagePath.__hash__()`, `path < other`, `PackagePath.__lt__(other)`, `path <= other`, `PackagePath.__le__(other)`, `path > other`, `PackagePath.__gt__(other)`, `path >= other`, `PackagePath.__ge__(other)` | O(1) | O(1) | By path alone: the same relative path in two distributions is one set member |
+| `str(path)`, `PackagePath.__str__()`, `os.fspath(path)`, `PackagePath.__fspath__()`, `bytes(path)`, `PackagePath.__bytes__()`, `repr(path)`, `PackagePath.__repr__()` | O(1) | O(1) | The path as recorded, relative to the distribution's root; `open()` would resolve it against the working directory, so open `locate()` instead |
+| `copy.copy(path)`, `pickle.dumps(path)`, `PackagePath.__reduce__()` | O(1) | O(1) | Rebuilds from the path alone, so the copy has no `dist`, `size` or `hash` |
 | `PackagePath.read_text(encoding='utf-8')`, `PackagePath.read_binary()` | O(n) | O(n) | The whole file |
 | `PackagePath.locate()` | O(1) | O(1) | `dist.locate_file()` |
-| `importlib.metadata.PackageNotFoundError`, `PackageNotFoundError.name` | O(1) | O(1) | Raised by every by-name lookup that finds nothing |
+| `importlib.metadata.PackageNotFoundError`, `PackageNotFoundError.name`, `str(error)`, `PackageNotFoundError.__str__()` | O(1) | O(1) | Raised by every by-name lookup that finds nothing |
 | `importlib.metadata.MetadataNotFound` | O(1) | O(1) | Python 3.15+; a `FileNotFoundError` raised by `Distribution.metadata`, and the lookups built on it, for a distribution with no metadata file |
 | `importlib.metadata.SimplePath` | O(1) | O(1) | The path protocol `Distribution.locate_file()` returns; in `importlib.metadata.__all__` from 3.15 |
+| `simple_path / other`, `SimplePath.__truediv__(other)` | Defined by the implementation | Defined by the implementation | A path join, O(1), on the `pathlib.Path` a `PathDistribution` returns |
 | `importlib.metadata.DistributionFinder`, `DistributionFinder.Context(**kwargs)`, `Context.name`, `Context.path` | O(1) | O(1) | `path` defaults to `sys.path` |
 | `DistributionFinder.find_distributions(context)` | Defined by the subclass | Defined by the subclass | Abstract |
 | `importlib.metadata.MetadataPathFinder.find_distributions(context)` | O(p + d) | O(d) | The `sys.meta_path` finder behind `distributions()` |
@@ -432,7 +459,7 @@ with tempfile.TemporaryDirectory() as tmp:
 A directory with no `__init__.py` becomes a namespace package, unless some entry on the path
 supplies a regular module or package of that name, and its `__path__` is every matching directory,
 so finding it visits all p entries rather than stopping at the first. The
-`__path__` is recomputed, O(t + p·s), whenever `sys.path` changes, so a portion added later is seen.
+`__path__` is recomputed, O(p·s), whenever `sys.path` changes, so a portion added later is seen.
 
 ```python
 import importlib
@@ -453,7 +480,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert list(package.__path__) == [str(Path(tmp, 'one', 'nspkg'))]
 
         sys.path.insert(0, str(Path(tmp, 'two')))
-        assert len(package.__path__) == 2  # O(t + p·s) - recomputed on the change
+        assert len(package.__path__) == 2  # O(p·s) - recomputed on the change
         assert importlib.import_module('nspkg.b').__name__ == 'nspkg.b'
     finally:
         del sys.path[:2]
@@ -697,7 +724,7 @@ assert registry._by_name == {}
 - **Python 3.12+**: Removed `importlib.find_loader()`, `importlib.abc.Finder`, `MetaPathFinder.find_module()`, `PathEntryFinder.find_loader()`, `PathEntryFinder.find_module()`, `Loader.module_repr()`, `PathFinder.find_module()`, `FileFinder.find_loader()` and the `importlib.util` decorators `set_package()`, `set_loader()` and `module_for_loader()`; `EntryPoints` is a tuple rather than a list, and `entry_points()` with no selector returns one rather than a dict-like `SelectableGroups`; `files()` takes an `anchor`, which may be a plain module or omitted; added `Anchor`; `Distribution.files` drops entries whose file is missing; added `_incompatible_extension_module_restrictions`
 - **Python 3.13+**: The functional resources API accepts several path names, and `contents()` alone is deprecated; added `Distribution.origin` and `AppleFrameworkLoader`; `EntryPoint` is no longer indexable as a tuple
 - **Python 3.14+**: Removed `importlib.abc.ResourceReader`, `Traversable` and `TraversableResources`, which live in `importlib.resources.abc`; deprecated `SourceLoader.path_mtime()`, `DEBUG_BYTECODE_SUFFIXES` and `OPTIMIZED_BYTECODE_SUFFIXES`
-- **Python 3.15+**: Removed `load_module()` from `Loader`, `InspectLoader`, `FileLoader`, `SourceFileLoader` and `NamespaceLoader`, and `cache_from_source()`'s `debug_override`; the import system no longer sets a module's `__cached__`, which `__spec__.cached` replaces; `source_to_code()` takes a `fullname`; added `MetaPathFinder.discover()`, `PathEntryFinder.discover()` and the public `NamespacePath`; `importlib.metadata` adds `MetadataNotFound`, raised where a distribution has no metadata file, and `distribution()` reads the match's metadata to prefer one that has it; an `EntryPoint` validates its value once, at construction
+- **Python 3.15+**: Removed `load_module()` from `Loader`, `InspectLoader`, `FileLoader`, `SourceFileLoader` and `NamespaceLoader`, and `cache_from_source()`'s `debug_override`; the import system no longer sets a module's `__cached__`, which `__spec__.cached` replaces; `source_to_code()` takes a `fullname`; added `MetaPathFinder.discover()`, `PathEntryFinder.discover()` and the public `NamespacePath`; `importlib.metadata` adds `MetadataNotFound`, raised where a distribution has no metadata file, `metadata[key]` raises `KeyError` for a missing key, and `distribution()` reads the match's metadata to prefer one that has it; an `EntryPoint` validates its value once, at construction
 - **All Python 3**: A timestamp-based `.pyc`, the default, is trusted while the source's mtime and size match what it recorded, so an edit within the same second that keeps the size is not recompiled
 
 ## Related Modules
