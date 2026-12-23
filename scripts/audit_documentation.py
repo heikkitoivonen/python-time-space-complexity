@@ -448,6 +448,11 @@ DUNDER_MODULES = {
     "poplib",
     "posix",
     "posixpath",
+    "pprint",
+    "profile",
+    "profiling",
+    "profiling.sampling",
+    "profiling.tracing",
     "builtins",
 }
 # A class's own row prices its construction, and __annotate__ is annotation metadata.

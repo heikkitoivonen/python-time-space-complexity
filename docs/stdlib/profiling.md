@@ -42,6 +42,7 @@ explains.
 | `profiling.tracing.label(code)` | O(1) | O(1) | The `(filename, line, name)` key a report files a function under |
 | `profiling.tracing.Profile(timer=None, timeunit=0.0, subcalls=True, builtins=True)` | O(1) | O(1) | The default timer is a wall clock |
 | `Profile.enable(subcalls=True, builtins=True)`, `Profile.disable()` | O(s) | O(1) | Switch recording on and off; the table is kept |
+| Entering and leaving `with Profile() as profiler:`, `Profile.__enter__()`, `Profile.__exit__(*exc_info)` | O(s) | O(1) | Entering calls `enable()` and returns the profiler; leaving calls `disable()`, also when the block raises, and lets the exception propagate. Entering raises `ValueError`, before the block runs, while `sys.monitoring`'s profiler slot is taken, as it is by any enabled `Profile` |
 | `with Profile() as profiler:`, `Profile.runcall(func, /, *args, **kwargs)`, `Profile.runctx(cmd, globals, locals)`, `Profile.run(cmd)` | O(c) | O(f + e + d) | Each adds to the same table |
 | `Profile.clear()` | O(f + e + d) | O(1) | Discards everything recorded |
 | `Profile.getstats()`, `Profile.snapshot_stats()`, `Profile.create_stats()`, `Profile.dump_stats(file)` | O(f + e) | O(f + e) | One entry per function, each with its callers |

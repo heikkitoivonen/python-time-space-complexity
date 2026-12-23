@@ -19,6 +19,16 @@ Measurement scope:
   built-in's name. `python -m profiling.tracing -o` over a script calling
   `leaf()` ten times writes a report with exactly 10 calls of `leaf`, and
   `profiling.tracing.run()` prints a report naming it.
+* `Profile.__enter__()` and `__exit__()`: a subclass recording its calls sees
+  one `enable()` without arguments and one `disable()`, whether the block
+  returns or raises, so the pair costs what those do; the time and space of
+  that switch are measured in tests/test_cprofile_complexity.py. Entering
+  returns the profiler. After a block that returns and one that raises, the
+  profiler tool is unregistered and the calls of both blocks are in the table;
+  the exception propagates. Entering while another `Profile`, the same
+  `Profile`, or an unrelated `sys.monitoring` tool holds the profiler slot
+  raises `ValueError` without running the block, and leaves the holder
+  registered.
 * Hooks in the target: a script that records `sys.getprofile()`,
   `sys.gettrace()` and `sys.monitoring.get_tool()` for tool ids 0 to 5 sees
   the profiler tool registered under `python -m profiling.tracing`, and
@@ -225,6 +235,126 @@ class TestTracingIsCProfile:
         )
 
         assert re.search(r"^\s*3\s.*\(leaf\)$", completed.stdout, re.MULTILINE), completed.stdout
+
+
+class TestTracingAsAContextManager:
+    """`Profile.__enter__()`, `Profile.__exit__(*exc_info)` | O(s) | O(1):
+    one `enable()` and one `disable()`, whichever way the block ends, and a
+    `ValueError` where the profiler slot is taken. Each script runs in its
+    own process, so no profiler is ever enabled in the test runner."""
+
+    PRELUDE = """
+        import json, sys
+        from profiling import tracing
+
+        def leaf():
+            pass
+
+        def tool():
+            return sys.monitoring.get_tool(sys.monitoring.PROFILER_ID)
+
+        def leaf_calls(profiler):
+            profiler.snapshot_stats()
+            return sum(v[1] for k, v in profiler.stats.items() if k[2] == "leaf")
+        """
+
+    def probe(self, body: str) -> Any:
+        """Run `body` after the prelude and return the `result` it leaves."""
+        source = textwrap.dedent(self.PRELUDE) + textwrap.dedent(body)
+        completed = subprocess.run(
+            [sys.executable, "-c", source + "\nprint(json.dumps(result))\n"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr
+        return json.loads(completed.stdout)
+
+    def test_a_block_is_one_enable_and_one_disable(self) -> None:
+        result = self.probe(
+            """
+            calls = []
+
+            class Recording(tracing.Profile):
+                def enable(self, *args, **kwargs):
+                    calls.append(["enable", args, kwargs])
+                    super().enable(*args, **kwargs)
+
+                def disable(self):
+                    calls.append(["disable"])
+                    super().disable()
+
+            profiler = Recording()
+            with profiler as entered:
+                pass
+            result = [entered is profiler, calls[:]]
+            calls.clear()
+            try:
+                with profiler:
+                    raise KeyError("block")
+            except KeyError:
+                result.append(calls)
+            """
+        )
+
+        switches = [["enable", [], {}], ["disable"]]
+        assert result == [True, switches, switches]
+
+    def test_leaving_disables_and_keeps_the_table_even_on_an_exception(self) -> None:
+        result = self.probe(
+            """
+            profiler = tracing.Profile()
+            with profiler:
+                leaf()
+                inside = tool()
+            result = [inside, tool(), leaf_calls(profiler)]
+            try:
+                with profiler:
+                    leaf()
+                    raise KeyError("block")
+            except KeyError as error:
+                result.append(error.args[0])
+            leaf()
+            result += [tool(), leaf_calls(profiler)]
+            """
+        )
+
+        assert result == ["cProfile", None, 1, "block", None, 2]
+
+    def test_entering_raises_while_the_profiler_slot_is_taken(self) -> None:
+        result = self.probe(
+            """
+            def outcome(profiler):
+                ran = False
+                try:
+                    with profiler:
+                        ran = True
+                except ValueError:
+                    return ["ValueError", ran, tool()]
+                return ["entered", ran, tool()]
+
+            outer = tracing.Profile()
+            with outer:
+                another = outcome(tracing.Profile())
+                itself = outcome(outer)
+                leaf()
+            result = [another, itself, leaf_calls(outer)]
+            sys.monitoring.use_tool_id(sys.monitoring.PROFILER_ID, "unrelated")
+            result.append(outcome(outer))
+            sys.monitoring.free_tool_id(sys.monitoring.PROFILER_ID)
+            result.append(outcome(outer))
+            """
+        )
+
+        assert result == [
+            ["ValueError", False, "cProfile"],
+            ["ValueError", False, "cProfile"],
+            1,
+            ["ValueError", False, "unrelated"],
+            ["entered", True, None],
+        ]
 
 
 class TestOnlyTracingHooksTheTarget:
