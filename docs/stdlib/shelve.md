@@ -5,15 +5,16 @@ and unpickled on the way out, and the bytes live in a `dbm` database on disk. It
 so almost every operation is one call to that database plus one pickle or unpickle; the shelf
 keeps no values of its own unless `writeback=True` asks for a cache.
 
-`n` is the number of keys in the shelf, `v` is the pickled length of the value an operation
-stores or reads (the largest, where it handles several), `V` is the pickled length of all the
-values it reads or stores, and `w` is the pickled length of everything in the writeback cache.
-Pickling and unpickling are priced as linear in the pickle, and keys are short strings, so
-encoding one is O(1). The bounds assume a `dbm` database underneath, as `shelve.open()` gives,
-and are shelve's own work: each row names the backend calls it makes, and what one lookup, store
-or delete costs belongs to the backend (see [dbm](dbm.md)). With `writeback=True`, every value
-read or stored is also kept in the cache, which the Space column leaves to the `Shelf.cache` row,
-and reading a cached key again costs O(1).
+`n` is the number of keys in the shelf, `k` is the number of entries in another mapping it is
+compared with or updated from, `v` is the pickled length of the value an operation stores or reads
+(the largest, where it handles several), `V` is the pickled length of all the values it reads or
+stores, and `w` is the pickled length of everything in the writeback cache. Pickling a value,
+unpickling it and comparing it with another are priced as linear in the pickle, and keys are short
+strings, so encoding one is O(1). The bounds assume a `dbm` database underneath, as `shelve.open()`
+gives, and are shelve's own work: each row names the backend calls it makes, and what one lookup,
+store or delete costs belongs to the backend (see [dbm](dbm.md)). With `writeback=True`, every
+value read or stored is also kept in the cache, which the Space column leaves to the `Shelf.cache`
+row, and reading a cached key again costs O(1).
 
 ## Complexity Reference
 
@@ -32,21 +33,26 @@ and reading a cached key again costs O(1).
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `shelf[key]` | O(v) | O(v) | One backend lookup, then the value is unpickled again on every read, so a mutable value comes back as a new copy. With `writeback=True` a key already read or stored is a cache hit: O(1), the same object |
-| `shelf[key] = value` | O(v) | O(v) | Pickles the value and stores it at once, with or without `writeback` |
-| `del shelf[key]` | O(1) | O(1) | One backend delete |
-| `key in shelf` | O(1) | O(1) | One backend lookup; nothing is unpickled |
+| `shelf[key]`, `Shelf.__getitem__(key)` | O(v) | O(v) | One backend lookup, then the value is unpickled again on every read, so a mutable value comes back as a new copy. With `writeback=True` a key already read or stored is a cache hit: O(1), the same object |
+| `shelf[key] = value`, `Shelf.__setitem__(key, value)` | O(v) | O(v) | Pickles the value and stores it at once, with or without `writeback` |
+| `del shelf[key]`, `Shelf.__delitem__(key)` | O(1) | O(1) | One backend delete; nothing is unpickled |
+| `key in shelf`, `Shelf.__contains__(key)` | O(1) | O(1) | One backend lookup; nothing is unpickled |
 | `Shelf.get(key, default=None)` | O(v) | O(v) | A membership test, then a read if the key is present |
-| `len(shelf)` | O(1) | O(1) | One backend `len()`; `dbm.ndbm` counts its keys again after every write, O(n) |
-| Iterating a shelf, `list(shelf)`, iterating `shelf.keys()` | O(n) | O(n) | The backend's whole key list is built before the first key comes back. `shelf.keys()` itself is an O(1) view |
+| `len(shelf)`, `Shelf.__len__()` | O(1) | O(1) | One backend `len()`. `dbm.sqlite3` counts every key on each call; `dbm.gnu` and `dbm.ndbm` count once, then cache the result until the next store or delete |
+| Iterating a shelf (`Shelf.__iter__()`), `list(shelf)`, iterating `shelf.keys()` | O(n) | O(n) | The backend's whole key list is built before the first key comes back; nothing is unpickled. `shelf.keys()` itself is an O(1) view |
 | Iterating `shelf.items()` or `shelf.values()` | O(n + V) | O(n + v) | The key list, then one lookup and one unpickle per key |
+| `value in shelf.values()` | O(n + V) | O(n + v) | The same, stopping at the first match |
+| `shelf == other` | O(n + k + V) | O(n + k + V) | Inherited from `Mapping`: both sides are read into dicts before anything is compared, so every value of a shelf on either side is unpickled even when the sizes differ. Against anything but a mapping nothing is read |
 | `shelf.pop(key[, default])`, `shelf.setdefault(key, default=None)` | O(v) | O(v) | A read and a delete, or a read that falls back to a store |
 | `shelf.popitem()` | O(n + v) | O(n + v) | Builds the whole key list to find one key |
-| `shelf.update(other)` | O(V) | O(v) | One store per item of `other` |
+| `shelf.update(other)` | O(V) | O(v), O(k + v) from another shelf | One store per item of `other`; another shelf builds its whole key list first |
 | `Shelf.clear()` | O(n² + V) | O(n + v) | One `popitem()` per key, so each removal rebuilds the key list and unpickles the value it drops |
 | `DbfilenameShelf.clear()` | One backend `clear()` from Python 3.13, O(n² + V) before | O(1) from Python 3.13, O(n + v) before | The backend's `clear()` still removes keys one at a time. Before 3.13 this is `Shelf.clear()` |
 | `Shelf.sync()` | O(w) | O(v) | Re-pickles and stores every cached entry, read or written, then empties the cache and calls the backend's `sync()` if it has one. O(1) without `writeback` |
-| `Shelf.close()` | O(w) | O(v) | `sync()`, then the backend's `close()`; later operations raise `ValueError`. Also what leaving a `with` block does |
+| `Shelf.close()` | O(w) | O(v) | `sync()`, then the backend's `close()`; later dictionary operations that need the backend raise `ValueError` |
+| `with shelf:`, `Shelf.__enter__()` | O(1) | O(1) | Returns the shelf itself |
+| Leaving the `with` block, `Shelf.__exit__()` | Same as `close()` | Same as `close()` | Closes also when the block raised, so cached changes made before the exception are written back then too |
+| `Shelf.__del__()` | Same as `close()` | Same as `close()` | A shelf collected without `close()` is closed then, cached changes included, with no `ResourceWarning`; an error from that `close()` is not raised. A shelf in a reference cycle waits for the garbage collector |
 | `Shelf.reorganize()` | O(w), plus the backend's `reorganize()` | O(v) | Python 3.15+. `sync()`, then the backend's `reorganize()` where it has one - `dbm.gnu`, and from 3.15 `dbm.dumb` and `dbm.sqlite3` - which rebuilds the database to give back the space deleted entries held. A backend without one, such as `dbm.ndbm`, is only synced |
 | `Shelf.cache` | O(1) | O(w) | With `writeback=True`, every key read or stored stays in it until it is deleted or the shelf is synced, cleared or closed; empty otherwise |
 
@@ -251,7 +257,8 @@ with tempfile.TemporaryDirectory() as directory:
 ❌ **Avoid**:
 
 - `for key in shelf` or `popitem()` just to take one key - both build the whole key list
-- `len(shelf)` in a loop that also writes, on a backend that counts its keys
+- `len(shelf)` in a loop on `dbm.sqlite3`, which counts every key each time, or in a loop that also
+  writes on `dbm.gnu` or `dbm.ndbm`
 - Mutating `shelf[key]` in place without `writeback` - the change is made to a copy and lost
 
 ## Version Notes
