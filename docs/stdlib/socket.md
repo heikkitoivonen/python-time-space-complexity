@@ -19,9 +19,15 @@ NSS) are outside every bound; O(1) means constant work, not that the call return
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `socket.socket(family=AF_INET, type=SOCK_STREAM, proto=0, fileno=None)` | O(1) | O(1) | `socket.SocketType` is its C base class |
-| `socket.close()`, `socket.shutdown(how)`, `socket.detach()` | O(1) | O(1) | `detach()` hands back the descriptor without closing it |
+| `with sock:`, `socket.__enter__()` | O(1) | O(1) | Enters as the socket itself |
+| `socket.close()`, leaving a `with` block, `socket.__exit__(*args)` | O(1) | O(1) | Leaving the block closes the socket even when the block raises, and lets the exception propagate. Closing twice is safe. While any `makefile()` object is still open, so are the descriptor and the connection |
+| Dropping an unclosed socket, `socket.__del__()`, `SocketType.__del__()` | O(1) | O(1) | Closes the descriptor with a `ResourceWarning`; a closed or detached socket gives none |
+| `socket.shutdown(how)`, `socket.detach()` | O(1) | O(1) | `detach()` hands back the descriptor without closing it |
 | `socket.fileno()`, `socket.dup()`, `socket.get_inheritable()`, `socket.set_inheritable(inheritable)` | O(1) | O(1) | |
-| `socket.family`, `socket.type`, `socket.proto` | O(1) | O(1) | `family` and `type` come back as enum members |
+| `socket.family`, `socket.type`, `socket.proto`, `socket.__getattribute__(name)`, `SocketType.__getattribute__(name)` | O(1) | O(1) | `family` and `type` come back as enum members. `__getattribute__()` is plain attribute lookup; Python 3.11 lists it on the class, later versions inherit `object`'s |
+| `repr(sock)`, `socket.__repr__()` | O(1) | O(1) | Shows the descriptor, family, type and protocol. Until the socket is closed it also asks the system for both addresses, and leaves out one that is missing or empty |
+| `SocketType.__repr__()` | O(1) | O(1) | Shows the descriptor, family, type and protocol only |
+| `pickle.dumps(sock)`, `copy.copy(sock)`, `socket.__getstate__()` | O(1) | O(1) | Raise `TypeError`; `dup()` gives a second socket on the same connection |
 | `socket.bind(address)`, `socket.listen([backlog])` | O(1) | O(1) | |
 | `socket.accept()` | O(1) | O(1) | Returns a new socket and the peer address; blocks until a connection is pending |
 | `socket.connect(address)`, `socket.connect_ex(address)` | O(1) | O(1) | `connect_ex()` returns the error number of a failed connection instead of raising |
@@ -102,8 +108,8 @@ NSS) are outside every bound; O(1) means constant work, not that the call return
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `socket.AF_INET`, `socket.SOCK_STREAM`, `socket.SOL_SOCKET`, `socket.MSG_PEEK` and the other constants | O(1) | O(1) | Integer flags; which ones exist depends on the platform |
-| `socket.AddressFamily`, `socket.SocketKind`, `socket.MsgFlag`, `socket.AddressInfo` | O(1) | O(1) | The enums the constants belong to |
-| `socket.error` | O(1) | O(1) | An alias of `OSError` |
+| `socket.AddressFamily`, `socket.SocketKind`, `socket.MsgFlag`, `socket.AddressInfo` | O(1) | O(1) | The `IntEnum` and `IntFlag` classes the constants belong to. Members compare, hash and format as their numbers, so `str(socket.AF_INET)` is `'2'` where `socket.AF_INET.name` is `'AF_INET'`. [The `enum` page](enum.md) prices their other dunder methods |
+| `socket.error` | O(1) | O(1) | Another name for `OSError`, which the [exceptions](../builtins/exceptions.md) page prices |
 | `socket.timeout` | O(1) | O(1) | An alias of `TimeoutError` |
 | `socket.herror`, `socket.gaierror` | O(1) | O(1) | `OSError` subclasses for address lookups; `gaierror` comes from `getaddrinfo()` and `getnameinfo()` |
 

@@ -484,6 +484,7 @@ DUNDER_MODULES = {
     "smtpd",
     "smtplib",
     "sndhdr",
+    "socket",
     "spwd",
     "builtins",
 }

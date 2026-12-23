@@ -71,14 +71,36 @@ Measurement scope:
   datagram and `recvfrom()` the sender's address; `has_dualstack_ipv6()`
   returns a bool; the conversion, byte-order and `CMSG_*` functions and the
   exception aliases are asserted by value.
+* `with sock:` binds the socket itself; the block's end closes it, also when
+  the block raises, and the exception propagates. A second `close()`, a
+  `with` block around a closed socket and a `close()` inside the block all
+  pass. With two `makefile()` objects open, `close()` and leaving the block
+  keep the descriptor, bytes written through a file object still reach the
+  peer, and the peer reads the end of the stream only once both are closed.
+* Dropping the last reference to an open socket, a plain `socket.SocketType`
+  one included, gives one `ResourceWarning` naming it and ends the peer's
+  stream. A closed or a detached one gives none, and the detached
+  descriptor still carries data.
+* `repr()` is compared with the fields, `getsockname()` and `getpeername()` of
+  connected, bound and unconnected sockets. A subclass counts one call to each
+  method for an open socket and none for a closed one, including one whose
+  descriptor a `makefile()` object still holds. A subclass that supplies the
+  addresses shows a failed or empty one left out. `SocketType.__repr__()` of
+  a connected socket shows no address.
+* Pickling at every protocol, `copy.copy()`, `copy.deepcopy()` and
+  `__getstate__()` raise `TypeError`, and a `dup()` still reaches the peer
+  after the original is closed.
+* One member of each constant enum has the `str()`, `format()`, hash,
+  equality and ordering of its number. What the other enum methods cost is
+  settled in tests/test_enum_complexity.py.
 * Every fenced Python block runs in its own subprocess with a timeout, and a
   mutated assertion in one of them is asserted to fail.
 
 Not settled here:
 
 * That on Windows `getaddrinfo()` returns untyped records and only `family`
-  narrows them: its test is guarded to Windows, and CI, which runs on Linux,
-  skips it.
+  narrows them: its test is guarded to Windows, so only the Windows CI job
+  runs it.
 * Every waiting cost: network latency, blocking until a peer acts, and
   resolver backends (hosts file, DNS, NSS). That `create_connection()` gives
   each attempt the full timeout is read from Lib/socket.py, which sets it on
@@ -99,8 +121,14 @@ Not settled here:
 * `sendfile()`'s O(n) time is not timed; each path moves the file once.
 * `sethostname()` needs administrator rights and is not called.
 * `socket.ioctl()`, `socket.share()` and `socket.fromshare()` are Windows-only.
-  No run this project performs reaches them; the audit reports them as
-  unresolved on Linux for the same reason.
+  No test here calls them, on Windows either: their rows are read from
+  Modules/socketmodule.c. The audit, which runs on Linux, reports them as
+  unresolved.
+* The O(1) of `repr()` and of a dropped socket's warning takes an address as
+  constant-sized, as the `bind()` and `getsockname()` rows do. The length of an
+  `AF_UNIX` path is not varied.
+* An unbound socket's `laddr` in `repr()` depends on what the platform's
+  `getsockname()` answers for it, so the test compares the two.
 * `socket.SocketIO`, the raw object behind `makefile(buffering=0)`, is not in
   the official inventory and the page does not document it.
 * The page-fault probe runs only on Linux and checks demand paging, not
@@ -112,11 +140,15 @@ Not settled here:
 from __future__ import annotations
 
 import array
+import copy
+import enum
 import errno
+import gc
 import io
 import mmap
 import os
 import pathlib
+import pickle
 import re
 import selectors
 import socket
@@ -127,6 +159,7 @@ import textwrap
 import threading
 import time
 import tracemalloc
+import warnings
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -884,8 +917,8 @@ class TestDescriptorsAndAttributes:
         try:
             assert len({left.fileno(), raw, *(c.fileno() for c in copies)}) == 4
         finally:
-            for copy in copies:
-                copy.close()
+            for duplicate in copies:
+                duplicate.close()
             socket.close(raw)  # a socket handle on Windows, not an os-level descriptor
 
     def test_inheritable_flag_round_trips(self, pair: tuple[socket.socket, socket.socket]) -> None:
@@ -900,6 +933,14 @@ class TestDescriptorsAndAttributes:
             assert isinstance(sock.family, socket.AddressFamily)
             assert isinstance(sock.type, socket.SocketKind)
             assert sock.family == socket.AF_INET and isinstance(sock.proto, int)
+
+    def test_only_python_3_11_lists_getattribute(self) -> None:
+        listed = "__getattribute__" in vars(socket.SocketType)
+
+        assert listed is (sys.version_info < (3, 12))
+        assert "__getattribute__" not in vars(socket.socket)
+        with socket.socket() as sock:
+            assert sock.__getattribute__("proto") == sock.proto
 
     def test_socket_type_is_the_c_base_class(self) -> None:
         assert socket.SocketType is not socket.socket
@@ -948,6 +989,280 @@ class TestDescriptorsAndAttributes:
             assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR) != 0
             raw = sock.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 4)
             assert isinstance(raw, bytes) and len(raw) == 4
+
+
+def at_end_of_stream(peer: socket.socket) -> bool:
+    """Whether the other end of the connection is gone, given up to 5 s."""
+    peer.settimeout(5)
+    return peer.recv(1) == b""
+
+
+def still_connected(peer: socket.socket) -> bool:
+    """Whether the other end is open: nothing queued and no end of stream."""
+    peer.settimeout(0.05)
+    try:
+        peer.recv(1)
+    except TimeoutError:
+        return True
+    return False
+
+
+class TestClosing:
+    """`with sock:`, `close()` and `__exit__`: the peer's view tells a closed
+    connection from one that a `makefile()` object still holds."""
+
+    def test_entering_returns_the_socket(self) -> None:
+        with socket.socket() as sock:
+            assert sock.__enter__() is sock
+            with sock as entered:
+                assert entered is sock
+
+    def test_leaving_closes_it(self, pair: tuple[socket.socket, socket.socket]) -> None:
+        left, right = pair
+
+        with left:
+            assert left.fileno() != -1
+
+        assert left.fileno() == -1
+        assert at_end_of_stream(right)
+
+    def test_leaving_by_an_exception_closes_it_and_propagates(
+        self, pair: tuple[socket.socket, socket.socket]
+    ) -> None:
+        left, right = pair
+        error = LookupError("from the block")
+
+        with pytest.raises(LookupError) as caught:
+            with left:
+                raise error
+
+        assert caught.value is error
+        assert left.fileno() == -1
+        assert at_end_of_stream(right)
+
+    def test_closing_twice_is_safe(self) -> None:
+        sock = socket.socket()
+        with sock:
+            sock.close()
+        sock.close()
+        with sock:
+            pass
+
+        assert sock.fileno() == -1
+
+    @pytest.mark.parametrize("leave_block", [False, True], ids=["close", "with"])
+    def test_makefile_objects_hold_the_descriptor(
+        self, pair: tuple[socket.socket, socket.socket], leave_block: bool
+    ) -> None:
+        left, right = pair
+        descriptor = left.fileno()
+        reader = left.makefile("rb")
+        writer = left.makefile("wb")
+
+        if leave_block:
+            with left:
+                pass
+        else:
+            left.close()
+        left.close()  # the second close does not take the descriptor either
+
+        assert left.fileno() == descriptor
+        writer.write(b"x")  # one byte, which cannot arrive in parts
+        writer.flush()
+        right.settimeout(5)
+        assert right.recv(16) == b"x"
+
+        writer.close()
+        assert left.fileno() == descriptor
+        assert still_connected(right)
+
+        reader.close()
+        assert left.fileno() == -1
+        assert at_end_of_stream(right)
+
+
+class TestDroppingWithoutClosing:
+    """`socket.__del__()` closes an open descriptor and warns; it has nothing to
+    do for a closed or detached socket."""
+
+    @staticmethod
+    def warned_by(drop: Callable[[], None]) -> list[str]:
+        """The unclosed-socket warnings that drop() gives."""
+        gc.collect()  # so no earlier test's garbage warns inside the block
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            drop()
+            gc.collect()
+        return [
+            str(warning.message)
+            for warning in caught
+            if issubclass(warning.category, ResourceWarning)
+            and str(warning.message).startswith("unclosed <socket")
+        ]
+
+    @pytest.mark.parametrize("plain", [False, True], ids=["socket", "SocketType"])
+    def test_an_open_socket_warns_and_closes(
+        self, pair: tuple[socket.socket, socket.socket], plain: bool
+    ) -> None:
+        left, right = pair
+        family, kind, proto = int(left.family), int(left.type), left.proto
+        kept: list[Any] = [left.detach()]
+        cls = socket.SocketType if plain else socket.socket
+        kept[0] = cls(family, kind, proto, fileno=kept[0])
+        shown = repr(kept[0])
+        assert still_connected(right)
+
+        assert self.warned_by(kept.clear) == [f"unclosed {shown}"]
+        assert at_end_of_stream(right)
+
+    def test_a_closed_socket_is_silent(self) -> None:
+        kept = [socket.socket()]
+        kept[0].close()
+
+        assert self.warned_by(kept.clear) == []
+
+    def test_a_detached_socket_is_silent_and_its_descriptor_lives(
+        self, pair: tuple[socket.socket, socket.socket]
+    ) -> None:
+        left, right = pair
+        family, kind, proto = left.family, left.type, left.proto
+        kept = [left.dup()]
+        left.close()
+        descriptor = kept[0].detach()
+
+        assert self.warned_by(kept.clear) == []
+
+        with socket.socket(family, kind, proto, fileno=descriptor) as rebuilt:
+            rebuilt.sendall(b"x")
+            right.settimeout(5)
+            assert right.recv(16) == b"x"
+
+
+class ChosenAddresses(socket.socket):
+    """A socket whose addresses the test supplies; None stands for a failed query."""
+
+    __slots__ = ("local", "peer")
+    local: Any
+    peer: Any
+
+    def getsockname(self) -> Any:
+        if self.local is None:
+            raise OSError("no local address")
+        return self.local
+
+    def getpeername(self) -> Any:
+        if self.peer is None:
+            raise OSError("not connected")
+        return self.peer
+
+
+class CountingAddresses(socket.socket):
+    """A socket that records each address query made through it."""
+
+    __slots__ = ("queries",)
+    queries: list[str]
+
+    def getsockname(self) -> Any:
+        self.queries.append("getsockname")
+        return super().getsockname()
+
+    def getpeername(self) -> Any:
+        self.queries.append("getpeername")
+        return super().getpeername()
+
+
+class TestRepr:
+    """`repr(sock)`: the fields always, the addresses only while it is open."""
+
+    @staticmethod
+    def fields(sock: socket.socket) -> str:
+        return (
+            f"fd={sock.fileno()}, family={int(sock.family)}, "
+            f"type={int(sock.type)}, proto={sock.proto}"
+        )
+
+    def test_a_connected_socket_shows_both_addresses(self) -> None:
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            address = server.getsockname()
+            assert repr(server) == f"<socket.socket {self.fields(server)}, laddr={address}>"
+            with socket.create_connection(address, timeout=5) as client:
+                assert repr(client) == (
+                    f"<socket.socket {self.fields(client)}, "
+                    f"laddr={client.getsockname()}, raddr={address}>"
+                )
+                assert socket.SocketType.__repr__(client) == (
+                    f"<socket object, {self.fields(client)}>"
+                )
+            assert repr(client) == f"<socket.socket [closed] {self.fields(client)}>"
+            assert "fd=-1" in repr(client)
+
+    def test_an_unbound_socket_shows_what_the_system_answers(self) -> None:
+        with socket.socket() as sock:
+            try:
+                local = f", laddr={sock.getsockname()}"
+            except OSError:
+                local = ""
+            assert repr(sock) == f"<socket.socket {self.fields(sock)}{local}>"
+
+    @pytest.mark.parametrize("left_out", [None, ""], ids=["missing", "empty"])
+    def test_a_missing_or_empty_address_is_left_out(self, left_out: Any) -> None:
+        """An unnamed `AF_UNIX` peer has the empty address."""
+        with ChosenAddresses() as sock:
+            sock.local, sock.peer = left_out, "/peer"
+            assert repr(sock).endswith(f"{self.fields(sock)}, raddr=/peer>")
+            sock.local, sock.peer = "/local", left_out
+            assert repr(sock).endswith(f"{self.fields(sock)}, laddr=/local>")
+            sock.local = left_out
+            assert repr(sock).endswith(f"{self.fields(sock)}>")
+
+    def test_only_an_open_socket_asks_for_its_addresses(self) -> None:
+        sock = CountingAddresses()
+        sock.queries = []
+        with sock:
+            repr(sock)
+            assert sock.queries == ["getsockname", "getpeername"]
+            stream = sock.makefile("rb")
+        try:
+            assert sock.fileno() != -1
+            assert " [closed] " in repr(sock)
+        finally:
+            stream.close()
+        repr(sock)
+
+        assert sock.queries == ["getsockname", "getpeername"]
+
+
+class TestCopyingIsRefused:
+    """A socket cannot be pickled or copied; `dup()` is the way to a second one."""
+
+    @pytest.mark.parametrize("cls", [socket.socket, socket.SocketType])
+    def test_pickling_and_copying_raise(self, cls: Any) -> None:
+        sock = cls()
+        try:
+            for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+                with pytest.raises(TypeError):
+                    pickle.dumps(sock, protocol)
+            for copier in (copy.copy, copy.deepcopy):
+                with pytest.raises(TypeError, match="cannot pickle"):
+                    copier(sock)
+        finally:
+            sock.close()
+
+    def test_getstate_raises(self) -> None:
+        with socket.socket() as sock:
+            state: Any = sock
+            with pytest.raises(TypeError, match="cannot pickle 'socket' object"):
+                state.__getstate__()
+
+    def test_dup_shares_the_connection(self, pair: tuple[socket.socket, socket.socket]) -> None:
+        left, right = pair
+
+        with left.dup() as second:
+            left.close()
+            second.sendall(b"x")
+            right.settimeout(5)
+            assert right.recv(16) == b"x"
+        assert at_end_of_stream(right)
 
 
 class TestFileDescriptorPassing:
@@ -1039,6 +1354,22 @@ class TestConversionsAndConstants:
         assert isinstance(socket.MSG_PEEK, socket.MsgFlag)
         assert isinstance(socket.AI_NUMERICHOST, socket.AddressInfo)
         assert isinstance(socket.SOL_SOCKET, int)
+
+    @pytest.mark.parametrize("name", ["AF_INET", "SOCK_STREAM", "MSG_PEEK", "AI_NUMERICHOST"])
+    def test_enum_members_behave_as_their_numbers(self, name: str) -> None:
+        member = getattr(socket, name)
+        number = member.value
+
+        assert isinstance(member, (enum.IntEnum, enum.IntFlag))
+        assert type(number) is int and member.name == name
+        assert str(member) == format(member) == f"{member}" == str(number)
+        assert member == number and hash(member) == hash(number)
+        assert number - 1 < member < number + 1
+
+    def test_the_text_of_af_inet(self) -> None:
+        """The Notes example: the number from `str()`, the name from `.name`."""
+        assert str(socket.AF_INET) == "2"
+        assert socket.AF_INET.name == "AF_INET"
 
     def test_exception_aliases(self) -> None:
         assert socket.error is OSError
