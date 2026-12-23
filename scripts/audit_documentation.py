@@ -394,6 +394,12 @@ DUNDER_MODULES = {
     "logging",
     "logging.config",
     "logging.handlers",
+    "lzma",
+    "mailcap",
+    "marshal",
+    "math",
+    "math.integer",
+    "mimetypes",
     "builtins",
 }
 # A class's own row prices its construction, and __annotate__ is annotation metadata.

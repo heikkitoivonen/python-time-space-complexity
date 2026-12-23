@@ -51,13 +51,16 @@ the input at every preset; the preset and `PRESET_EXTREME` change that amount, n
 | `lzma.open(filename, mode='rb', *, format=None, check=-1, preset=None, filters=None, encoding=None, errors=None, newline=None)` | O(1) read, O(D) write | O(1) read, O(D) write | Reads nothing yet; a write mode builds the compressor. Text modes wrap the `LZMAFile` in `io.TextIOWrapper` |
 | `lzma.LZMAFile(filename=None, mode='r', *, format=None, check=-1, preset=None, filters=None)` | O(1) read, O(D) write | O(1) read, O(D) write | Binary only; closes `filename` on `close()` only if it opened it |
 | `LZMAFile.read(size=-1)`, `LZMAFile.read1(size=-1)`, `LZMAFile.readinto(b)` | O(r) | O(r) | Takes compressed input one read buffer at a time; `read()` with no size is O(n + m). The first read of each stream allocates its O(D). Concatenated streams are read in turn |
-| `LZMAFile.readline(size=-1)`, `LZMAFile.readlines(hint=-1)`, iterating an `LZMAFile` | O(r) | O(r) | |
+| `iter(f)`, `LZMAFile.__iter__()` | O(1) | O(1) | Returns the file itself; raises `ValueError` once it is closed |
+| `LZMAFile.readline(size=-1)`, `LZMAFile.readlines(hint=-1)`, `next(f)`, `LZMAFile.__next__()`, iterating an `LZMAFile` | O(r) | O(r) | `next()` returns one line, so r is that line's length. As with `read()`, the first read of each stream allocates its O(D) |
 | `LZMAFile.peek(size=-1)` | O(1) | O(1) | Returns what is buffered, decompressing one read buffer's worth only when nothing is; does not move the position |
 | `LZMAFile.seek(offset, whence=io.SEEK_SET)` | O(k) | O(1) | Emulated by decompressing: forward from the current position, or from the start of the file for a backward seek past the read buffer. The first `SEEK_END` decompresses to the end to learn the size, which is then kept |
 | `LZMAFile.tell()` | O(1) | O(1) | Uncompressed position |
 | `LZMAFile.write(data)`, `LZMAFile.writelines(lines)` | O(c + D) | O(c + D) | c counts every item of `lines`. As with `LZMACompressor.compress()`, input can be held unencoded, and output reaches the file only as it is encoded |
 | `LZMAFile.flush()` | O(1) | O(1) | Does not encode what is held or end the stream; only `close()` ends it |
-| `LZMAFile.close()` | O(D) | O(D) | In write mode encodes what is held and ends the stream |
+| `with f:`, `LZMAFile.__enter__()` | O(1) | O(1) | Returns the file itself; raises `ValueError` once it is closed |
+| `LZMAFile.close()`, `LZMAFile.__exit__(exc_type, exc_value, traceback)` | O(D) | O(D) | In write mode encodes what is held and ends the stream; if writing that out fails, the error is raised and the file is closed with its stream incomplete. Leaving a `with` block calls `close()` and does not suppress an exception |
+| `LZMAFile.__del__()` | O(D) | O(D) | A file collected while still open calls `close()`, so a written stream is still ended; an error from that `close()` is not raised. If a reference cycle holds the writer and the only reference to a file object passed to it, that file can be closed first, leaving the stream incomplete |
 | `LZMAFile.mode`, `LZMAFile.name`, `LZMAFile.closed`, `LZMAFile.fileno()`, `LZMAFile.readable()`, `LZMAFile.writable()`, `LZMAFile.seekable()` | O(1) | O(1) | `mode` is `'rb'` or `'wb'`; `name` is the underlying file's. `mode` and `name` are Python 3.13+ |
 
 ### Constants and exceptions
