@@ -453,9 +453,16 @@ DUNDER_MODULES = {
     "profiling",
     "profiling.sampling",
     "profiling.tracing",
+    "pstats",
     "pty",
     "pwd",
     "py_compile",
+    "pyclbr",
+    "pydoc",
+    "pydoc_data",
+    "pydoc_data.module_docs",
+    "pydoc_data.topics",
+    "pyexpat",
     "builtins",
 }
 # A class's own row prices its construction, and __annotate__ is annotation metadata.
