@@ -50,17 +50,29 @@ Measurement scope:
   version-gated collections, `Positions`, the 3.13 `Instruction` fields,
   `starts_line`'s type and `findlinestarts()` yielding `None` are asserted on
   the versions each row names.
+* `repr(bytecode)`: an object carrying a code object and a counting `__repr__`
+  is formatted once per call, with no `findlabels` call; over a code object of
+  20,000 lines the traced peak stays under 5 KB, and over a source string of
+  200,000 characters it exceeds 200,000 bytes.
+* `repr(instr)` calls a counting `argval.__repr__` once. `str(instr)` calls it
+  zero times from 3.13, where every instruction of a branching function ends
+  its line of the listing, and equals `repr(instr)` before.
+* `__getnewargs__()` and `copy.copy()` on an `Instruction` and a `Positions`,
+  and `copy.replace()` and `__replace__()` from 3.13, are settled by the
+  identity of every field; `copy.copy()` calls `__getnewargs__` once.
 * Every fenced Python block runs in its own subprocess, and a mutated
   assertion in one of them is asserted to fail.
 
 Not settled here:
 
-* Whether jump targets are collected at the `get_instructions()` call (3.13+)
-  or at the first `next()` (3.11 and 3.12). The page claims only that they are
+* Whether jump targets are collected at the `get_instructions()` or
+  `iter(bytecode)` call (3.13+) or at the first `next()` (3.11 and 3.12). The
+  page claims only that they are
   collected before the first instruction, which is what is asserted.
 
 * Treating the formatting of one constant or name as O(1) is a cost-model
-  assumption; a large constant costs its `repr()` wherever it is formatted.
+  assumption; a large constant costs its `repr()` wherever it is formatted, and
+  `str(instr)` copies the `argrepr` already made from it.
 * Compile cost for a source-string argument, and the O(m log m) sort of a
   class or module's attributes, which is read from Lib/dis.py's `dis()`; only
   the sorted order is observed.
@@ -80,6 +92,7 @@ Not settled here:
 from __future__ import annotations
 
 import builtins
+import copy
 import dis
 import io
 import pathlib
@@ -209,6 +222,18 @@ class TestEachPassCollectsJumpTargetsOnce:
         drain(bytecode)
         drain(bytecode)
         assert len(label_calls) == 2
+
+    def test_iter_returns_an_independent_pass(self, label_calls: list[bytes]) -> None:
+        bytecode = dis.Bytecode(OUTER)
+        first = iter(bytecode)
+        consumed = [next(first)]
+        assert label_calls == [OUTER.co_code]
+        second = iter(bytecode)
+        assert first is not second
+        consumed += first
+        assert len(consumed) > 1
+        assert list(second) == consumed
+        assert label_calls == [OUTER.co_code] * 2
 
     def test_dis_decodes_each_nested_code_object(self, label_calls: list[bytes]) -> None:
         listing(dis.dis, OUTER)
@@ -483,6 +508,128 @@ class TestInstructionFields:
         code = function_code("def f():\n    try:\n        g()\n    except E:\n        pass\n")
         lines = [line for _, line in dis.findlinestarts(code)]
         assert (None in lines) is (sys.version_info >= (3, 13))
+
+
+class CountingRepr:
+    """A stand-in for the objects dis formats, counting its `repr()` calls."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def __repr__(self) -> str:
+        self.calls += 1
+        return "<counted>"
+
+
+class TestBytecodeRepr:
+    """`repr(bytecode)` | O(r): the `repr()` of what it was given, called once,
+    with no decoding. A source string's grows with the string."""
+
+    def test_it_formats_the_object_given_and_decodes_nothing(
+        self, label_calls: list[bytes]
+    ) -> None:
+        class Holder(CountingRepr):
+            __code__ = OUTER
+
+        holder: Any = Holder()
+        bytecode = dis.Bytecode(holder)
+        assert bytecode.codeobj is OUTER
+        assert holder.calls == 0
+        assert repr(bytecode) == "Bytecode(<counted>)"
+        assert holder.calls == 1
+        assert label_calls == []
+
+    def test_a_long_function_costs_nothing_but_a_long_source_string_does(self) -> None:
+        compiled = dis.Bytecode(straight(20000))
+        source = "x = 1".ljust(200_000)
+        text = dis.Bytecode(source)
+        repr(compiled)
+        assert repr(text) == f"Bytecode({source!r})"
+
+        assert peak_bytes(lambda: repr(compiled)) < 5_000
+        assert peak_bytes(lambda: repr(text)) > 200_000
+
+
+class TestInstructionProtocols:
+    """The `repr`, `str`, copy and replace rows: a fixed set of fields. `repr()`
+    formats `argval` once, `str()` reuses `argrepr` from 3.13, and copies share
+    the fields."""
+
+    def test_repr_formats_each_field(self) -> None:
+        argval = CountingRepr()
+        instr = next(dis.get_instructions(OUTER))._replace(argval=argval)
+        fields = ", ".join(f"{name}={getattr(instr, name)!r}" for name in instr._fields)
+        argval.calls = 0
+        assert repr(instr) == f"Instruction({fields})"
+        assert argval.calls == 1
+
+        positions: Any = dis.Positions(1, 2, 3, 4)
+        assert repr(positions) == (
+            "Positions(lineno=1, end_lineno=2, col_offset=3, end_col_offset=4)"
+        )
+
+    def test_str_reuses_argrepr_from_3_13(self) -> None:
+        argval = CountingRepr()
+        instr = next(dis.get_instructions(OUTER))._replace(arg=0, argval=argval, argrepr="shown")
+        text = str(instr)
+        if sys.version_info >= (3, 13):
+            assert argval.calls == 0
+            assert text.split() == [instr.opname, "0", "(shown)"]
+        else:
+            assert argval.calls == 1
+            assert text == repr(instr)
+
+    @pytest.mark.skipif(sys.version_info < (3, 13), reason="Instruction.__str__ is Python 3.13+")
+    def test_str_is_the_listing_line_without_line_number_or_offset(self) -> None:
+        code = branches(3)
+        lines = [line for line in dis.Bytecode(code).dis().splitlines() if line.strip()]
+        instructions: list[Any] = list(dis.get_instructions(code))
+        assert len(lines) == len(instructions)
+        for line, instr in zip(lines, instructions, strict=True):
+            assert str(instr).endswith("\n")
+            text = str(instr).strip()
+            assert line.endswith(text)
+            # What precedes it on the listing line is at most the line number.
+            assert line.removesuffix(text).strip() in ("", str(instr.line_number))
+            assert str(instr).split()[0] in (instr.opname, f"L{instr.label}:")
+
+    @pytest.mark.parametrize("kind", [dis.Instruction, dis.Positions])
+    def test_copying_goes_through_getnewargs_and_shares_the_fields(
+        self, monkeypatch: pytest.MonkeyPatch, kind: Any
+    ) -> None:
+        value = kind(*(object() for _ in kind._fields))
+        args = value.__getnewargs__()
+        assert type(args) is tuple
+        assert len(args) == len(kind._fields)
+        assert all(a is b for a, b in zip(args, value, strict=True))
+
+        calls: list[Any] = []
+        original = kind.__getnewargs__
+
+        def counting(self: Any) -> Any:
+            calls.append(self)
+            return original(self)
+
+        monkeypatch.setattr(kind, "__getnewargs__", counting)
+        copied = copy.copy(value)
+        assert len(calls) == 1
+        assert copied is not value
+        assert type(copied) is kind
+        assert all(a is b for a, b in zip(copied, value, strict=True))
+
+    @pytest.mark.skipif(sys.version_info < (3, 13), reason="__replace__ is Python 3.13+")
+    @pytest.mark.parametrize("kind", [dis.Instruction, dis.Positions])
+    def test_replace_shares_every_other_field(self, kind: Any) -> None:
+        replace: Any = vars(copy)["replace"]
+        value = kind(*(object() for _ in kind._fields))
+        for index, field in enumerate(kind._fields):
+            changed = {field: object()}
+            expected = list(value)
+            expected[index] = changed[field]
+            for result in (replace(value, **changed), value.__replace__(**changed)):
+                assert type(result) is kind
+                assert result is not value
+                assert all(a is b for a, b in zip(result, expected, strict=True))
 
 
 class TestOpcodeCollections:

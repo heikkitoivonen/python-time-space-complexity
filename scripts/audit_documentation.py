@@ -300,6 +300,7 @@ DUNDER_MODULES = {
     "dbm.sqlite3",
     "decimal",
     "difflib",
+    "dis",
     "distutils",
     "distutils.cmd",
     "distutils.command.build_py",
