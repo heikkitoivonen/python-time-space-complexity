@@ -275,6 +275,12 @@ DUNDER_MODULES = {
     "copy",
     "copyreg",
     "csv",
+    "curses",
+    "curses.ascii",
+    "curses.has_key",
+    "curses.panel",
+    "curses.textpad",
+    "dataclasses",
     "builtins",
 }
 # A class's own row prices its construction, and __annotate__ is annotation metadata.

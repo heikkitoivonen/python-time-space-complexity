@@ -1,12 +1,14 @@
 """Tests for docs/stdlib/dataclasses.md.
 
 The page prices a dataclass in two sizes: n, the fields of one class with
-inherited fields included, and N, the values `asdict()` and `astuple()` visit.
-Space bounds are settled by traced allocation at two widths an order of
-magnitude apart, which separates O(1) from O(n) without a tolerance; the
-behavioural rows are settled by observation - identity, call counts and the
-exception raised. A stopwatch is used only for the decorator and for
-`asdict()`, where nothing else shows the growth.
+inherited fields included, and N, the values `asdict()` and `astuple()` visit;
+k, keyword arguments, and r, the length of a `Field` or `InitVar` repr, are
+defined in the rows that use them. Space bounds are settled by traced
+allocation at two widths an order of magnitude apart, which separates O(1)
+from O(n) without a tolerance; the behavioural rows are settled by
+observation - identity, call counts and the exception raised. A stopwatch is
+used only for the decorator, `__eq__`, keyword binding and `asdict()`, where
+nothing else shows the growth.
 
 Measurement scope:
 
@@ -57,6 +59,42 @@ Measurement scope:
   to exist from 3.14.
 * A default whose class sets `__hash__ = None` is rejected with `ValueError`,
   as is a `list` default.
+* Keyword binding, timed at 50 and 1,600 fields named `f0`, `f1`, ...
+  (built strings, so each keyword falls through the identity scan of the
+  parameter names to the equality scan), with every instance kept alive so
+  freeing is not timed: 32x the fields multiplies all-keyword construction
+  by x730 to x850 and `replace()` by x540 to x590, against x83 to x102 for
+  positional construction, on 3.11 to 3.15. The test asserts each keyword
+  growth over 3x the positional growth, where a linear binding predicts 1x
+  and the measured ratio is 5.6 to 9.3. With interned names, as a class statement
+  has, the same scan is a pointer comparison and the quadratic term emerges
+  later: 4x the fields from 800 to 3,200 cost x13 for keyword construction
+  and x10 for `replace()`, against x6 positionally.
+* With `frozen=True, slots=True`, the generated `__getstate__()` returns a
+  list of every field value at 10 and 1,000 fields, and counting wrappers
+  show `copy.copy()` and a pickle round trip each calling it and
+  `__setstate__()` once; `slots=True` or `frozen=True` alone generates
+  neither. `__replace__` is asserted in the class dictionary from 3.13 and
+  absent before, and `copy.replace()` is observed calling it once.
+* The frozen `__setattr__()` and `__delattr__()` are observed with a `str`
+  subclass whose `__eq__` counts calls, naming the last of 1,000 fields: on
+  3.11 a `slots=True` class compares it with every field name, because the
+  generated method checks the type against the class the decorator
+  replaced; from 3.12 the names are a frozenset and at most one comparison
+  is made, and without `slots=True` none is on any version. `__match_args__` is asserted to hold the positional fields,
+  leave out a field after `KW_ONLY`, be absent under `match_args=False` and
+  drive a positional class pattern.
+* `Field.__repr__()` is observed with counting `__repr__` methods on a
+  default, a metadata value and a default factory: one call each, and each
+  result appears in the output, as does `repr()` of the type. A 10,000
+  character string default lengthens the result by exactly the growth of
+  its repr. `Field.__set_name__()` is observed passing one call, with the
+  owner and the name, to a descriptor default, which ends up as the class
+  attribute; a plain default is left as the class attribute too. `Field[int]`
+  is a `types.GenericAlias` whose origin is `Field`.
+* `InitVar[int]` is asserted to be an `InitVar`, not a `types.GenericAlias`.
+  Its repr uses a class's `__name__` without calling the metaclass
+  `__repr__`, and calls `repr()` once on anything else.
 * Every fenced Python block runs in its own subprocess and working
   directory, and an import mutated in one of them is asserted to fail.
 
@@ -73,18 +111,32 @@ Not settled here:
 * Field `==`, `<`, `hash()` and `repr()` costs, `default_factory` and
   `__post_init__` are held at O(1) in every measurement; the per-field
   values are small ints.
+* The frozen `__setattr__()` and `__delattr__()` on an instance of a plain
+  subclass of a frozen class look the name up among the field names the
+  same way, a tuple scan on 3.11 and a frozenset from 3.12
+  (Lib/dataclasses.py, `_frozen_get_del_attr`, named `_frozen_set_del_attr`
+  from 3.13); the page does not price that path and it is not measured.
+* Keyword binding is measured on one class shape, int fields bound in
+  declaration order; `k` smaller than n is not varied, and the parameter
+  name scan is timed rather than counted.
+* `InitVar.__repr__()` and `InitVar.__class_getitem__()` are the same source
+  on 3.11 to 3.15. The audit gates them only from 3.13, where the official
+  inventory lists `InitVar`; on 3.11 and 3.12 the class is under
+  needs-classification.
 """
 
 from __future__ import annotations
 
 import copy
 import pathlib
+import pickle
 import re
 import subprocess
 import sys
 import textwrap
 import time
 import tracemalloc
+import types
 from collections.abc import Callable
 from dataclasses import (
     KW_ONLY,
@@ -528,8 +580,9 @@ class TestAsdictWalksEveryValueReached:
 
 
 class TestReplaceRebuildsThroughInit:
-    """`replace()` | O(n) | O(n): it calls `__init__`, so `__post_init__` runs
-    again and an `init=False` field cannot be passed."""
+    """`replace()` | O(n²) | O(n): it calls `__init__` with every init field by
+    keyword, so `__post_init__` runs again and an `init=False` field cannot be
+    passed."""
 
     @dataclass
     class Measurement:
@@ -661,6 +714,294 @@ class TestIntrospection:
         assert is_dataclass(self.Point)
         assert is_dataclass(self.Point(1.0))
         assert not is_dataclass(object())
+
+
+@dataclass(frozen=True, slots=True)
+class FrozenPair:
+    """Module level, so pickle can find the class by name."""
+
+    a: int
+    b: int
+
+
+class TestGeneratedProtocolMethods:
+    """`copy.copy(obj)`, generated `__getstate__()` and `__setstate__()` | O(n) |
+    O(n) with `frozen=True, slots=True`, which `pickle` uses too; `copy.replace()`,
+    generated `__replace__()` from 3.13; `case cls(x, y)`, generated
+    `__match_args__`."""
+
+    def test_a_frozen_slotted_class_gets_state_methods_holding_every_field(self) -> None:
+        for count in (10, 1_000):
+            built = wide(count, frozen=True, slots=True)
+            obj = built(*range(count))
+
+            state = obj.__getstate__()
+
+            assert "__getstate__" in built.__dict__ and "__setstate__" in built.__dict__
+            assert state == list(range(count))
+            assert copy.copy(obj) == obj
+
+    @pytest.mark.parametrize(
+        "options",
+        [{"slots": True}, {"frozen": True}],
+        ids=["slots-only", "frozen-only"],
+    )
+    def test_the_state_methods_need_both_frozen_and_slots(self, options: dict[str, bool]) -> None:
+        built = wide(2, **options)
+
+        assert "__getstate__" not in built.__dict__
+        assert "__setstate__" not in built.__dict__
+
+    def test_copy_and_pickle_go_through_the_generated_state_methods(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[str] = []
+        getstate, setstate = FrozenPair.__getstate__, FrozenPair.__setstate__  # type: ignore[attr-defined]
+
+        def counting_getstate(self: Any) -> Any:
+            calls.append("get")
+            return getstate(self)
+
+        def counting_setstate(self: Any, state: Any) -> None:
+            calls.append("set")
+            setstate(self, state)
+
+        monkeypatch.setattr(FrozenPair, "__getstate__", counting_getstate)
+        monkeypatch.setattr(FrozenPair, "__setstate__", counting_setstate)
+        obj = FrozenPair(0, 1)
+
+        assert copy.copy(obj) == obj
+        assert calls == ["get", "set"]
+        assert pickle.loads(pickle.dumps(obj)) == obj
+        assert calls == ["get", "set", "get", "set"]
+
+    def test_replace_is_generated_from_313_only(self) -> None:
+        @dataclass
+        class Point:
+            x: int
+            y: int
+
+        assert ("__replace__" in Point.__dict__) is (sys.version_info >= (3, 13))
+
+    @pytest.mark.skipif(sys.version_info < (3, 13), reason="copy.replace is new in 3.13")
+    def test_copy_replace_calls_the_generated_replace(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        @dataclass
+        class Point:
+            x: int
+            y: int
+
+        calls: list[dict[str, int]] = []
+        generated = Point.__dict__["__replace__"]
+
+        def counting(self: Point, /, **changes: int) -> Point:
+            calls.append(changes)
+            return generated(self, **changes)
+
+        monkeypatch.setattr(Point, "__replace__", counting)
+
+        assert copy.replace(Point(1, 2), y=5) == Point(1, 5)  # type: ignore[attr-defined]
+        assert calls == [{"y": 5}]
+
+    @pytest.mark.parametrize("slotted", [False, True], ids=["dict", "slots"])
+    def test_frozen_setattr_scans_the_field_names_only_on_311_with_slots(
+        self, slotted: bool
+    ) -> None:
+        class CountingName(str):
+            calls = 0
+
+            def __eq__(self, other: object) -> bool:
+                CountingName.calls += 1
+                return str.__eq__(self, other)
+
+            __hash__ = str.__hash__
+
+        width = 1_000
+        obj = wide(width, frozen=True, slots=slotted)(*range(width))
+        counts = []
+        for action in (
+            lambda name: setattr(obj, name, 0),
+            lambda name: delattr(obj, name),
+        ):
+            CountingName.calls = 0
+            with pytest.raises(FrozenInstanceError):
+                action(CountingName(f"f{width - 1}"))
+            counts.append(CountingName.calls)
+
+        if not slotted:
+            assert counts == [0, 0]
+        elif sys.version_info < (3, 12):
+            assert counts == [width, width]
+        else:
+            assert max(counts) <= 1, counts
+
+    @pytest.mark.timing
+    def test_keyword_binding_grows_faster_than_positional_construction(self) -> None:
+        def time_construction(width: int) -> dict[str, float]:
+            built = wide(width)
+            args = tuple(range(2_000, 2_000 + width))
+            keywords = {f"f{index}": value for index, value in enumerate(args)}
+            original = built(*args)
+            kept: list[Any] = []  # keeps instances alive so freeing them is not timed
+            return {
+                "positional": best_ns(lambda: kept.append(built(*args)), inner=3),
+                "keyword": best_ns(lambda: kept.append(built(**keywords)), inner=3),
+                "replace": best_ns(lambda: kept.append(replace(original)), inner=3),
+            }
+
+        narrow, broad = time_construction(50), time_construction(1_600)
+
+        growth = {name: broad[name] / narrow[name] for name in narrow}
+        for name in ("keyword", "replace"):
+            assert growth[name] > 3 * growth["positional"], (
+                f"32x the fields: {name} x{growth[name]:.1f}, positional "
+                f"x{growth['positional']:.1f}; a linear binding predicts the same growth"
+            )
+
+    def test_match_args_holds_the_positional_fields(self) -> None:
+        @dataclass
+        class Request:
+            url: str
+            retries: int
+            _: KW_ONLY
+            timeout: int = 30
+
+        @dataclass(match_args=False)
+        class Unmatched:
+            url: str
+
+        assert Request.__match_args__ == ("url", "retries")
+        assert "__match_args__" not in Unmatched.__dict__
+        match Request("http://x", 3):
+            case Request(url, retries):
+                assert (url, retries) == ("http://x", 3)
+            case _:
+                raise AssertionError("the class pattern did not match by position")
+
+
+class TestFieldProtocolMethods:
+    """`Field.__repr__()` | O(r) in the result, formatting the reprs of `type`,
+    `default`, `default_factory` and `metadata`; `Field.__set_name__()` forwards
+    to a descriptor default; `Field[T]` is a `types.GenericAlias`."""
+
+    def test_repr_formats_the_default_the_factory_and_the_metadata_once_each(self) -> None:
+        calls: list[str] = []
+
+        class Loud:
+            def __init__(self, label: str) -> None:
+                self.label = label
+
+            def __repr__(self) -> str:
+                calls.append(self.label)
+                return f"<{self.label}>"
+
+            def __call__(self) -> list[int]:
+                return []
+
+        @dataclass
+        class Holder:
+            plain: object = field(default=Loud("default"), metadata={"k": Loud("metadata")})
+            made: list = field(default_factory=Loud("factory"))  # type: ignore[assignment]
+
+        plain, made = fields(Holder)
+        calls.clear()
+
+        plain_text = repr(plain)
+        made_text = repr(made)
+
+        assert calls == ["default", "metadata", "factory"]
+        assert "<default>" in plain_text and "<metadata>" in plain_text
+        assert f"type={plain.type!r}" in plain_text
+        assert "<factory>" in made_text
+
+    def test_repr_grows_with_the_default_it_formats(self) -> None:
+        lengths = []
+        for size in (10, 10_000):
+
+            @dataclass
+            class Holder:
+                text: str = "x" * size
+
+            lengths.append(len(repr(fields(Holder)[0])))
+
+        assert lengths[1] - lengths[0] == 10_000 - 10, lengths
+
+    def test_set_name_reaches_a_descriptor_default_once(self) -> None:
+        calls: list[tuple[type, str]] = []
+
+        class Named:
+            def __set_name__(self, owner: type, name: str) -> None:
+                calls.append((owner, name))
+
+            def __get__(self, obj: object, owner: type | None = None) -> Named:
+                return self
+
+        descriptor = Named()
+
+        @dataclass
+        class Holder:
+            value: object = field(default=descriptor)
+
+        assert calls == [(Holder, "value")]
+        assert Holder.__dict__["value"] is descriptor
+
+    def test_set_name_leaves_a_plain_default_alone(self) -> None:
+        @dataclass
+        class Holder:
+            value: int = field(default=3)
+
+        assert Holder.__dict__["value"] == 3
+        assert Holder().value == 3
+
+    def test_subscription_is_a_generic_alias(self) -> None:
+        alias: Any = Field[int]
+
+        assert type(alias) is types.GenericAlias
+        assert alias.__origin__ is Field
+        assert alias.__args__ == (int,)
+
+
+class TestInitVarProtocolMethods:
+    """`InitVar[T]`, `InitVar.__class_getitem__()` | O(1): an `InitVar`, not a
+    `types.GenericAlias`; `InitVar.__repr__()` | O(r): a class's `__name__`,
+    otherwise `repr(T)`."""
+
+    def test_subscription_builds_an_initvar(self) -> None:
+        marker = InitVar[int]
+
+        assert type(marker) is InitVar
+        assert not isinstance(marker, types.GenericAlias)
+        assert marker.type is int  # type: ignore[attr-defined]
+
+    def test_repr_names_a_class_without_calling_its_repr(self) -> None:
+        calls: list[type] = []
+
+        class Meta(type):
+            def __repr__(cls) -> str:
+                calls.append(cls)
+                return "<meta>"
+
+        class Thing(metaclass=Meta):
+            pass
+
+        assert repr(InitVar[Thing]) == "dataclasses.InitVar[Thing]"
+        assert calls == []
+
+    def test_repr_formats_anything_else_with_repr(self) -> None:
+        calls: list[str] = []
+
+        class Alias:
+            def __repr__(self) -> str:
+                calls.append("repr")
+                return "Alias[int]"
+
+            def __str__(self) -> str:
+                raise AssertionError("InitVar.__repr__ should call repr(), not str()")
+
+        assert repr(InitVar[Alias()]) == "dataclasses.InitVar[Alias[int]]"  # type: ignore[misc]
+        assert calls == ["repr"]
+        assert repr(InitVar[list[int]]) == "dataclasses.InitVar[list[int]]"
 
 
 class TestInheritance:
