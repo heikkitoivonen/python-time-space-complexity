@@ -281,6 +281,12 @@ DUNDER_MODULES = {
     "curses.panel",
     "curses.textpad",
     "dataclasses",
+    "datetime",
+    "dbm",
+    "dbm.dumb",
+    "dbm.gnu",
+    "dbm.ndbm",
+    "dbm.sqlite3",
     "builtins",
 }
 # A class's own row prices its construction, and __annotate__ is annotation metadata.

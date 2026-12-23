@@ -2,9 +2,11 @@
 
 The page prices every operation on a `date`, `datetime`, `time` or
 `timedelta` at O(1), because each is a fixed-size record with a bounded
-range, and gives only the string conversions a size variable: `n` for the
-string being parsed and `f` for a format. The fixed-size framing is settled by
-object sizes and a range check, the tzinfo cost model by a counting `tzinfo`,
+range, and gives only the string conversions and the pickling of a value
+that has a `tzinfo` a size variable: `n` for the string being parsed, `f` for
+a format and `z` for a tzinfo's `repr()`. The
+fixed-size framing is settled by object sizes and a range check, the tzinfo
+cost model and the dunder rows by a counting `tzinfo`,
 the format cache by observing `_strptime`'s cache, and the growth of the
 string conversions by traced allocation and timing ratios over 100x size
 steps, and one 1,000x step for `strptime()`'s n term. Each growth ratio is
@@ -80,6 +82,45 @@ Measurement scope:
   expression for 5,000 and 100,000 `%%` directives costs under 60x more from
   3.12.8 and 3.13.1 and over 60x before; 3.12.7 measured about 170x and
   3.12.14 about 20x.
+* The dunder rows. A counting `tzinfo` observes that `<`, `<=`, `>`, `>=`,
+  `==`, `!=` and `-` between two datetimes sharing one zone object, and `<`
+  and `!=` between two such times, call nothing, and that `dt + timedelta`,
+  `timedelta + dt` and `dt - timedelta` call nothing either; with two zone
+  objects of equal offset, `<`, `==` and `-` on datetimes and `<` on times
+  call each zone's `utcoffset()`, and `<` calls each exactly once on both
+  types. A first
+  `hash()` of an aware datetime or time calls `utcoffset()` once and a second
+  calls nothing. A `date` and a `datetime` are unequal in both orders, and
+  `<`, `<=`, `>`, `>=` and `-` raise `TypeError` in both. The timedelta
+  dunders, reflected ones included, return what their operators do;
+  `5 / td`, `5 // td`, `5 % td` and `divmod(5, td)` raise `TypeError`; only
+  a zero duration is false. A date, an aware datetime, an aware time and a
+  negative timedelta round-trip through `copy.copy()`, through `pickle` at
+  every protocol, and through their own `__reduce__()`; `fold=1` on a
+  datetime and a time survives protocols 4 and 5 and `copy.copy()`, is lost
+  at 0 to 3 and through `__reduce__()`, and is kept by `__reduce_ex__(4)`.
+  `tzinfo.__reduce__()` on a subclass calls its `__getinitargs__()` then its
+  `__getstate__()`, and `pickle.loads()` and `copy.copy()` rebuild it by
+  calling the class with those arguments. A datetime and a time on zones
+  named by 10 and 10,000 characters pickle to more bytes than the name and
+  fewer than 200 besides, unpickle with the name, and `copy.copy()` shares
+  the zone. A subclass's own pickled state is not measured. A `timezone`'s `__getinitargs__()` is `(offset, name)` or
+  `(offset,)`, a named zone keeps its name through `pickle`, and `UTC` comes
+  back as itself from `pickle` and `copy.copy()`. Two zones of one offset
+  and different names are equal and hash as the offset does, and ordering
+  two zones raises `TypeError`. `str()` of a zone named by 10,000
+  characters is that name object, and a zero-offset zone named `GMT` is
+  `GMT`; `repr()` of zones named by 10 and 10,000 characters contains the
+  name with under 100 characters besides, and appears in the `repr()` of a
+  datetime and a time using the zone, with under 100 characters besides. A
+  tzinfo whose `utcoffset()` answers `None` still puts its 10,000-character
+  `repr()` into the datetime's and the time's. The
+  `repr()` and `str()` of `date`, `datetime`, `time` and `timedelta`
+  extremes stay under 80 and 40 characters. `copy.replace()` agrees with
+  `replace()` on 3.13+, `__replace__` is in the class dict of `date`,
+  `datetime` and `time` from 3.13 only, and `__getattribute__` is in the
+  class dict of `date`, `datetime`, `time`, `timedelta` and `tzinfo` before
+  3.13 only.
 * Every fenced Python block runs in its own subprocess, and a mutated
   assertion in one of them is asserted to fail with an `AssertionError` at
   that line.
@@ -103,7 +144,17 @@ Not settled here:
 * Integer arguments of unbounded size. The O(1) constructor rows assume
   machine-sized arguments; `timedelta(weeks=k, days=-7 * k)` with a
   100,000-bit `k` succeeds after big-integer arithmetic on `k`. The page
-  does not price arithmetic on arguments far outside the range.
+  does not price arithmetic on arguments far outside the range, and prices
+  an `int` operand of `timedelta` arithmetic at machine size: `td * k` with
+  a 100,000-digit `k` multiplies and divides big integers before raising
+  `OverflowError`, about 50x the cost for a 10,000-digit `k` on 3.15.2 on
+  aarch64.
+* Callers' cost in the dunder rows. A `tzinfo` subclass's `__repr__()`,
+  `__getinitargs__()` and `__getstate__()`, and a `float` subclass's
+  `as_integer_ratio()`, which `td * x` and `td / x` call, are the caller's
+  code; the rows price the call, not its body. How many `utcoffset()` calls
+  `==` makes between datetimes on two zone objects (it also asks for the
+  offset at the other `fold` when the instants match) is not a stated count.
 * Implementation facts read from Modules/_datetimemodule.c and
   Lib/_strptime.py rather than observed: that the types store fixed-width
   integer fields, that `fromisoformat()` is written in C, and that
@@ -114,8 +165,10 @@ Not settled here:
 from __future__ import annotations
 
 import _strptime
+import copy
 import os
 import pathlib
+import pickle
 import re
 import subprocess
 import sys
@@ -131,7 +184,7 @@ from typing import Any
 import pytest
 
 PAGE = pathlib.Path(__file__).parent.parent / "docs" / "stdlib" / "datetime.md"
-EXPECTED_BLOCKS = 7
+EXPECTED_BLOCKS = 8
 
 # Distinct formats and a string each matches, for filling the strptime cache.
 # Numeric directives only, so the samples parse under any locale.
@@ -227,6 +280,28 @@ class CountingFromutcZone(CountingZone):
     def fromutc(self, dt: datetime) -> datetime:
         self.calls.append("fromutc")
         return (dt + timedelta(hours=1)).replace(tzinfo=self)
+
+
+RECORDED_LOG: list[str] = []
+
+
+class RecordedZone(tzinfo):
+    """A tzinfo subclass that logs its construction and its pickling hooks.
+
+    At module scope so `pickle` can find the class by name.
+    """
+
+    def __init__(self, label: str = "") -> None:
+        RECORDED_LOG.append(f"init {label}")
+        self.label = label
+
+    def __getinitargs__(self) -> tuple[str]:
+        RECORDED_LOG.append("__getinitargs__")
+        return (self.label,)
+
+    def __getstate__(self) -> dict[str, str]:
+        RECORDED_LOG.append("__getstate__")
+        return {"label": self.label}
 
 
 def _count_compiles(monkeypatch: pytest.MonkeyPatch) -> list[str]:
@@ -820,6 +895,332 @@ class TestVersionNotes:
                 with warnings.catch_warnings():
                     warnings.simplefilter("error")
                     assert parse(text, fmt).day == 30
+
+
+class TestOneSharedTzinfoIsNeverAsked:
+    """`dt1 < dt2`, `dt1 == dt2`, `dt1 - dt2`, `time1 < time2` | O(1): operands
+    sharing one `tzinfo` object compare their fields without calling it;
+    otherwise each operand's `utcoffset()` is called. Separate zone objects
+    with the same offset are the shape that tells the two apart."""
+
+    def test_one_zone_object_is_not_called(self) -> None:
+        zone = CountingZone()
+        early = datetime(2024, 1, 15, 9, tzinfo=zone)
+        late = datetime(2024, 1, 15, 17, tzinfo=zone)
+
+        assert early < late and early <= late and late > early and late >= early
+        assert early != late and not early == late  # noqa: SIM201 - __eq__ is the subject
+        assert late - early == timedelta(hours=8)
+        assert time(9, tzinfo=zone) < time(17, tzinfo=zone)
+        assert time(9, tzinfo=zone) != time(17, tzinfo=zone)
+        assert zone.calls == []
+
+    def test_two_zone_objects_are_each_asked(self) -> None:
+        def compare_datetimes(a: tzinfo, b: tzinfo) -> object:
+            return datetime(2024, 1, 15, 9, tzinfo=a) < datetime(2024, 1, 15, 17, tzinfo=b)
+
+        def subtract_datetimes(a: tzinfo, b: tzinfo) -> object:
+            return datetime(2024, 1, 15, 17, tzinfo=a) - datetime(2024, 1, 15, 9, tzinfo=b)
+
+        def equal_datetimes(a: tzinfo, b: tzinfo) -> object:
+            return datetime(2024, 1, 15, 9, tzinfo=a) == datetime(2024, 1, 15, 9, tzinfo=b)
+
+        def compare_times(a: tzinfo, b: tzinfo) -> object:
+            return time(9, tzinfo=a) < time(17, tzinfo=b)
+
+        for operation in (compare_datetimes, subtract_datetimes, equal_datetimes, compare_times):
+            first, second = CountingZone(), CountingZone()
+            assert operation(first, second)
+            assert "utcoffset" in first.calls, operation.__name__
+            assert "utcoffset" in second.calls, operation.__name__
+
+    def test_an_ordering_compare_asks_each_side_once(self) -> None:
+        first, second = CountingZone(), CountingZone()
+
+        assert datetime(2024, 1, 15, 9, tzinfo=first) < datetime(2024, 1, 15, 17, tzinfo=second)
+        assert (first.calls, second.calls) == (["utcoffset"], ["utcoffset"])
+
+        first, second = CountingZone(), CountingZone()
+        assert time(9, tzinfo=first) < time(17, tzinfo=second)
+        assert (first.calls, second.calls) == (["utcoffset"], ["utcoffset"])
+
+    def test_addition_does_not_call_the_zone(self) -> None:
+        zone = CountingZone()
+        moment = datetime(2024, 1, 15, 9, tzinfo=zone)
+
+        later = moment + timedelta(hours=8)
+        assert timedelta(hours=8) + moment == later == moment.__add__(timedelta(hours=8))
+        assert moment - timedelta(hours=1) == datetime(2024, 1, 15, 8, tzinfo=zone)
+        assert later.tzinfo is zone
+        assert zone.calls == []
+
+
+class TestHashesAreKept:
+    """`hash(dt)`, `hash(time)` | O(1): an aware value calls `utcoffset()` on
+    its first hash, and a second hash calls nothing."""
+
+    def test_an_aware_value_asks_once(self) -> None:
+        for build in (
+            lambda zone: datetime(2024, 1, 15, 9, tzinfo=zone),
+            lambda zone: time(9, tzinfo=zone),
+        ):
+            zone = CountingZone()
+            value = build(zone)
+
+            first = hash(value)
+            assert zone.calls == ["utcoffset"]
+            assert hash(value) == first == value.__hash__()
+            assert zone.calls == ["utcoffset"], "the second hash asked again"
+
+    def test_equal_values_hash_equal(self) -> None:
+        plus_one = timezone(timedelta(hours=1))
+        same_instant = datetime(2024, 1, 15, 10, tzinfo=plus_one)
+
+        assert hash(datetime(2024, 1, 15, 9, tzinfo=UTC)) == hash(same_instant)
+        assert hash(date(2024, 1, 15)) == hash(date(2024, 1, 15))
+        assert hash(timedelta(hours=1)) == hash(timedelta(minutes=60))
+
+
+class TestDateAndDatetimeDoNotMix:
+    """`date1 == date2` row: a `date` never equals a `datetime`, ordering the
+    two raises `TypeError`; the subtraction row: so does subtracting one from
+    the other, in either order."""
+
+    def test_they_are_never_equal(self) -> None:
+        day, moment = date(2024, 1, 15), datetime(2024, 1, 15)
+
+        assert day != moment and moment != day
+        assert not (day == moment) and not (moment == day)  # noqa: SIM201 - __eq__ is the subject
+
+    @pytest.mark.parametrize("operator", ["<", "<=", ">", ">=", "-"])
+    def test_ordering_and_subtraction_raise(self, operator: str) -> None:
+        day, moment = date(2024, 1, 15), datetime(2024, 1, 15)
+        for left, right in ((day, moment), (moment, day)):
+            with pytest.raises(TypeError):
+                eval(f"left {operator} right", {"left": left, "right": right})  # noqa: S307
+
+
+class TestTimedeltaOperators:
+    """The timedelta arithmetic, comparison and truth rows, called through
+    their dunders, and the reflected division forms that refuse a number."""
+
+    def test_the_dunders_match_the_operators(self) -> None:
+        # Typed as Any: the stubs omit the reflected division dunders.
+        td: Any = timedelta(hours=3)
+        other: Any = timedelta(hours=2)
+
+        assert td.__add__(other) == other.__radd__(td) == td + other
+        assert td.__sub__(other) == other.__rsub__(td) == td - other
+        assert (td.__neg__(), td.__pos__(), (-td).__abs__()) == (-td, td, td)
+        assert td.__mul__(2) == td.__rmul__(2) == 2 * td == td * 2
+        assert td.__truediv__(other) == other.__rtruediv__(td) == 1.5
+        assert td.__floordiv__(other) == other.__rfloordiv__(td) == 1
+        assert td.__mod__(other) == other.__rmod__(td) == timedelta(hours=1)
+        assert td.__divmod__(other) == other.__rdivmod__(td) == (1, timedelta(hours=1))
+        assert td.__gt__(other) and td.__ge__(other) and other.__lt__(td) and other.__le__(td)
+        assert td.__ne__(other) and td.__eq__(timedelta(minutes=180))
+
+    @pytest.mark.parametrize("operator", ["/", "//", "%"])
+    def test_a_number_is_not_divided_by_a_duration(self, operator: str) -> None:
+        td: Any = timedelta(hours=1)
+        with pytest.raises(TypeError):
+            eval(f"5 {operator} td", {"td": td})  # noqa: S307
+
+    def test_the_reflected_forms_refuse_a_number(self) -> None:
+        td: Any = timedelta(hours=1)
+        with pytest.raises(TypeError):
+            divmod(5, td)
+        for name in ("__rtruediv__", "__rfloordiv__", "__rmod__", "__rdivmod__"):
+            assert getattr(td, name)(5) is NotImplemented, name
+
+    def test_only_a_zero_duration_is_false(self) -> None:
+        assert not timedelta(0) and not timedelta(0).__bool__()
+        assert timedelta(microseconds=1) and -timedelta(microseconds=1)
+        assert timedelta(days=-1, seconds=86_399, microseconds=999_999)
+        assert not timedelta(days=1, seconds=-86_400)
+
+
+class TestPickling:
+    """The pickle rows: each type round-trips at every protocol; `fold`
+    survives from protocol 4, and `__reduce__()` drops it; `tzinfo.__reduce__()`
+    calls a subclass's `__getinitargs__()` and `__getstate__()`, and unpickling
+    calls the class with those arguments."""
+
+    VALUES: tuple[object, ...] = (
+        date(2024, 1, 15),
+        datetime(2024, 1, 15, 12, 30, 45, 123_456, tzinfo=timezone(timedelta(hours=5), "PLUS5")),
+        time(12, 30, 45, 123_456, tzinfo=UTC),
+        timedelta(days=-3, seconds=7, microseconds=11),
+    )
+
+    def test_every_type_round_trips_at_every_protocol(self) -> None:
+        for value in self.VALUES:
+            assert copy.copy(value) == value
+            for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+                assert pickle.loads(pickle.dumps(value, protocol)) == value
+
+    def test_reduce_rebuilds_the_value(self) -> None:
+        values: tuple[Any, ...] = self.VALUES
+        for value in values:
+            rebuild, args = value.__reduce__()[:2]
+            assert rebuild(*args) == value
+
+    def test_fold_survives_from_protocol_4(self) -> None:
+        values: tuple[Any, ...] = (datetime(2024, 11, 3, 1, 30, fold=1), time(1, 30, fold=1))
+        for value in values:
+            folds = [pickle.loads(pickle.dumps(value, p)).fold for p in range(6)]
+            assert folds == [0, 0, 0, 0, 1, 1]
+            assert copy.copy(value).fold == 1
+
+            rebuild, args = value.__reduce__()
+            assert rebuild(*args).fold == 0, "__reduce__() kept fold"
+            rebuild, args = value.__reduce_ex__(4)[:2]
+            assert rebuild(*args).fold == 1
+
+    def test_the_tzinfo_is_pickled_with_the_value(self) -> None:
+        zone = timezone(timedelta(hours=5), "PLUS5")
+        restored = pickle.loads(pickle.dumps(datetime(2024, 1, 15, tzinfo=zone)))
+
+        assert restored.tzinfo == zone and restored.tzname() == "PLUS5"
+
+    def test_tzinfo_reduce_calls_the_subclass_hooks(self) -> None:
+        zone = RecordedZone("east")
+        RECORDED_LOG.clear()
+        reduced = zone.__reduce__()
+        assert RECORDED_LOG == ["__getinitargs__", "__getstate__"]
+        assert reduced == (RecordedZone, ("east",), {"label": "east"})
+
+        data = pickle.dumps(zone)
+        RECORDED_LOG.clear()
+        restored = pickle.loads(data)
+        assert RECORDED_LOG == ["init east"], "unpickling called the class with the arguments"
+        assert isinstance(restored, RecordedZone) and restored.label == "east"
+
+        RECORDED_LOG.clear()
+        twin = copy.copy(zone)
+        assert RECORDED_LOG == ["__getinitargs__", "__getstate__", "init east"]
+        assert twin.label == "east" and twin is not zone
+
+    def test_pickling_follows_the_zone_name(self) -> None:
+        """`pickle.dumps(dt)`, `pickle.dumps(time)` | O(z): the name is pickled
+        with the value; a copy shares the zone instead."""
+        for length in (10, 10_000):
+            zone = timezone(timedelta(hours=1), "z" * length)
+            for value in (datetime(2024, 1, 15, tzinfo=zone), time(12, tzinfo=zone)):
+                data = pickle.dumps(value)
+                assert length < len(data) < length + 200, f"{length} characters: {len(data)}"
+                assert pickle.loads(data).tzname() == zone.tzname(None)
+                assert copy.copy(value).tzinfo is zone
+
+    def test_a_timezone_pickles_its_offset_and_name(self) -> None:
+        offset = timedelta(hours=5)
+        named, unnamed = timezone(offset, "PLUS5"), timezone(offset)
+
+        assert named.__getinitargs__() == (offset, "PLUS5")  # pyright: ignore[reportAttributeAccessIssue]
+        assert unnamed.__getinitargs__() == (offset,)  # pyright: ignore[reportAttributeAccessIssue]
+        assert named.__reduce__() == (timezone, (offset, "PLUS5"), None)
+        assert pickle.loads(pickle.dumps(named)).tzname(None) == "PLUS5"
+        assert pickle.loads(pickle.dumps(UTC)) is UTC
+        assert copy.copy(UTC) is UTC
+
+
+class TestTimezoneComparison:
+    """`tz1 == tz2`, `hash(tz)` | O(1): the offset only, ignoring the name;
+    `tz1 < tz2` raises `TypeError`."""
+
+    def test_the_name_is_ignored(self) -> None:
+        offset = timedelta(hours=5)
+        east, west = timezone(offset, "EAST"), timezone(offset, "WEST")
+
+        assert east == west and not east != west  # noqa: SIM202 - __ne__ is the subject
+        assert hash(east) == hash(west) == hash(offset)
+        assert east != timezone(timedelta(hours=6), "EAST")
+
+    @pytest.mark.parametrize("operator", ["<", "<=", ">", ">="])
+    def test_zones_are_not_ordered(self, operator: str) -> None:
+        with pytest.raises(TypeError):
+            eval(f"a {operator} b", {"a": UTC, "b": timezone(timedelta(hours=1))})  # noqa: S307
+
+
+class TestStringForms:
+    """`str(tz)` is O(1), the stored name itself; `repr(tz)`, `repr(dt)` and
+    `repr(time)` are O(z), z the characters in the tzinfo's repr; the other
+    `str()` and `repr()` forms are bounded."""
+
+    def test_str_of_a_timezone_is_its_name_or_its_offset(self) -> None:
+        name = "z" * 10_000
+        zone = timezone(timedelta(hours=1), name)
+
+        assert str(zone) is name, "str() copied the name"
+        assert str(timezone(timedelta(hours=1))) == "UTC+01:00"
+        assert str(timezone(-timedelta(minutes=90))) == "UTC-01:30"
+        assert str(UTC) == str(timezone(timedelta(0))) == "UTC"
+        assert str(timezone(timedelta(0), "GMT")) == "GMT"
+
+    def test_repr_includes_the_tzinfo_repr(self) -> None:
+        for length in (10, 10_000):
+            name = "z" * length
+            zone = timezone(timedelta(hours=1), name)
+            zone_repr = repr(zone)
+            assert name in zone_repr and len(zone_repr) < length + 100
+            for value in (datetime(2024, 1, 15, tzinfo=zone), time(12, tzinfo=zone)):
+                assert zone_repr in repr(value)
+                assert len(repr(value)) < len(zone_repr) + 100
+
+    def test_a_tzinfo_without_an_offset_still_appears(self) -> None:
+        """A value whose tzinfo answers `None` is naive, and an attached
+        tzinfo still contributes its repr() to the value's."""
+        long_repr = "r" * 10_000
+
+        class NoOffset(tzinfo):
+            def utcoffset(self, dt: datetime | None) -> None:
+                return None
+
+            def __repr__(self) -> str:
+                return long_repr
+
+        for value in (datetime(2024, 1, 15, tzinfo=NoOffset()), time(12, tzinfo=NoOffset())):
+            assert value.utcoffset() is None
+            assert long_repr in repr(value)
+
+    def test_naive_and_duration_forms_are_bounded(self) -> None:
+        extremes = [
+            date.min,
+            date.max,
+            datetime.min,
+            datetime.max,
+            time.min,
+            time.max,
+            timedelta.min,
+            timedelta.max,
+        ]
+        for value in extremes:
+            assert len(repr(value)) < 80, repr(value)
+            assert len(str(value)) < 40, str(value)
+            assert value.__repr__() == repr(value) and value.__str__() == str(value)
+
+
+class TestDundersAcrossVersions:
+    """Version notes in the rows: `copy.replace()` and `__replace__()` from
+    3.13; `__getattribute__` listed on the class on 3.11 and 3.12 only."""
+
+    @pytest.mark.skipif(sys.version_info < (3, 13), reason="copy.replace() is 3.13+")
+    def test_copy_replace_matches_replace(self) -> None:
+        replace = copy.replace  # pyright: ignore[reportAttributeAccessIssue]
+        moment = datetime(2024, 1, 15, 12, tzinfo=UTC)
+
+        assert replace(moment.date(), year=2025) == date(2025, 1, 15)
+        assert replace(moment, hour=13) == moment.replace(hour=13)
+        assert replace(moment.timetz(), minute=5) == time(12, 5, tzinfo=UTC)
+
+    def test_replace_dunder_arrives_in_3_13(self) -> None:
+        for cls in (date, datetime, time):
+            assert ("__replace__" in vars(cls)) is (sys.version_info >= (3, 13))
+
+    def test_getattribute_is_listed_on_the_class_before_3_13(self) -> None:
+        for cls in (date, datetime, time, timedelta, tzinfo):
+            assert ("__getattribute__" in vars(cls)) is (sys.version_info < (3, 13))
+        assert datetime(2024, 1, 15).__getattribute__("year") == 2024
 
 
 def _blocks() -> list[tuple[int, str]]:
