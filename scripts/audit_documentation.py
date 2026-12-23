@@ -262,6 +262,7 @@ DUNDER_MODULES = {
     "collections.UserList",
     "collections.UserString",
     "collections.abc",
+    "collections.defaultdict",
     "colorsys",
     "compileall",
     "compression",

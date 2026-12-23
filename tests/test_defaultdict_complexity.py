@@ -13,7 +13,10 @@ Measurement scope:
   `__iter__`, `__eq__`, `__ior__`, `get`, `setdefault`, `pop`, `update`,
   `keys`, `values`, `items` and `fromkeys` are asserted to be the `dict`
   attributes themselves; `__missing__`, `copy`, `__copy__`, `__or__`,
-  `__ror__` and `__reduce__` are asserted to be the class's own.
+  `__ror__`, `__reduce__`, `__repr__`, `__class_getitem__` and
+  `__getattribute__` are asserted to be the class's own.
+* `defaultdict.__getattribute__` answers what `object.__getattribute__`
+  answers for the factory, a `dict` method and a class method.
 * A counting factory runs once for a missing `dd[key]` and not at all for a
   present one, and the key is stored; a counting `__missing__` is called by
   `dd[key]` and by nothing among `get()`, `in`, `setdefault()` and `pop()`,
@@ -32,13 +35,26 @@ Measurement scope:
   two-key `other`, and `small | other` with a two-key `small`, each peak
   between 5x and 40x higher at 200,000 int keys than at 20,000, which is the
   n or m term their rows carry; quadratic growth would give 100x.
-  `len(pickle.dumps(dd))` grows by between 5x and 20x over the same step.
+  `len(pickle.dumps(dd))` and `len(repr(dd))` each grow by between 5x and
+  20x over the same step.
+* `repr(dd)` and `str(dd)` are pinned as the factory's repr and the `dict`
+  repr, and a factory whose `__repr__` counts its calls is rendered once per
+  `repr()` on a 2,000-key mapping.
+* `__reduce__()` returns the class, `(factory,)` or `()`, two `None`s and an
+  iterator whose pairs hold the mapping's own values by identity. Its traced
+  peak on a 200,000-key mapping stays under 1 KiB, where a list of the pairs
+  alone would take over 1.6 MB.
+* `defaultdict[str, int]` is a `types.GenericAlias` with that origin and
+  those arguments.
 * Behaviour is asserted directly: a non-callable first argument raises
   `TypeError`, the remaining arguments reach `dict()`, `copy()` and
   `copy.copy()` keep the factory and share the values, `|` returns a
   `defaultdict` with the `defaultdict` operand's factory on either side, the
   left one's when both are, and raises `TypeError`
-  against a list of pairs, `|=` accepts one, `fromkeys()` returns a
+  against a list of pairs; a `dict` subclass on the right still gives a
+  `defaultdict`, while one on the left runs its own `|` and gives a `dict`;
+  on 3.15 a `frozendict` is accepted on the right and keeps its own `|` on
+  the left; `|=` accepts a list of pairs, `fromkeys()` returns a
   `defaultdict` with no factory, a pickle round trip keeps a `list` factory,
   pickling a lambda factory fails, `==` ignores the factory, and a view sees
   a key added after it was made.
@@ -71,6 +87,10 @@ Not settled here:
   prices.
 * Which operand's value `|` keeps for a key both sides hold is the inherited
   `dict` update's; the `|` tests use disjoint keys.
+* That `pickle` drains the iterator `__reduce__()` returns is the pickle
+  protocol's use of its fifth element; the tests see the iterator and a round
+  trip, not the draining. Left operands other than a plain `dict`, a `dict`
+  subclass and a `frozendict` run their own `|` first, and none is tried.
 
 Coverage: the official API inventory names `defaultdict` and
 `default_factory`. The audit reports `copy` as needing classification; it
@@ -79,6 +99,7 @@ has a row.
 
 from __future__ import annotations
 
+import builtins
 import copy
 import pathlib
 import pickle
@@ -88,6 +109,7 @@ import sys
 import textwrap
 import time
 import tracemalloc
+import types
 from collections import defaultdict
 from collections.abc import Callable
 from typing import Any
@@ -181,7 +203,17 @@ class TestInheritedFromDict:
         "values",
         "items",
     )
-    OWN = ("__missing__", "copy", "__copy__", "__or__", "__ror__", "__reduce__")
+    OWN = (
+        "__missing__",
+        "copy",
+        "__copy__",
+        "__or__",
+        "__ror__",
+        "__reduce__",
+        "__repr__",
+        "__class_getitem__",
+        "__getattribute__",
+    )
 
     @pytest.mark.parametrize("name", INHERITED)
     def test_the_lookup_and_update_methods_are_dicts(self, name: str) -> None:
@@ -195,6 +227,12 @@ class TestInheritedFromDict:
     def test_the_class_defines_its_own_missing_copy_or_and_reduce(self, name: str) -> None:
         assert name in vars(defaultdict)
         assert getattr(defaultdict, name) is not getattr(dict, name, None)
+
+    @pytest.mark.parametrize("name", ["default_factory", "get", "fromkeys"])
+    def test_getattribute_is_plain_attribute_lookup(self, name: str) -> None:
+        mapping = defaultdict(list, a=[1])
+
+        assert defaultdict.__getattribute__(mapping, name) == object.__getattribute__(mapping, name)
 
     def test_equality_ignores_the_factory(self) -> None:
         assert defaultdict(list, a=1) == defaultdict(int, a=1) == {"a": 1}
@@ -412,6 +450,31 @@ class TestBuildingCopyingAndMerging:
         assert merged.default_factory is list
         assert merged == {"a": [1], "b": 2}
 
+    def test_a_dict_subclass_on_the_left_runs_its_own_or(self) -> None:
+        class Plain(dict):  # type: ignore[type-arg]
+            pass
+
+        mapping = defaultdict(list, a=[1])
+
+        right = mapping | Plain(b=[2])
+        left = Plain(b=[2]) | mapping
+
+        assert type(right) is defaultdict and right.default_factory is list
+        assert type(left) is dict
+        assert left == {"b": [2], "a": [1]}
+
+    @pytest.mark.skipif(sys.version_info < (3, 15), reason="version: frozendict is new in 3.15")
+    def test_a_frozendict_is_accepted_on_either_side(self) -> None:
+        frozen = vars(builtins)["frozendict"]
+        mapping = defaultdict(list, a=[1])
+
+        right = mapping | frozen(b=[2])
+        left = frozen(b=[2]) | mapping
+
+        assert type(right) is defaultdict and right.default_factory is list
+        assert right == {"a": [1], "b": [2]}
+        assert type(left) is frozen
+
     def test_or_needs_a_dict(self) -> None:
         with pytest.raises(TypeError):
             defaultdict(list) | [("a", 1)]  # type: ignore[operator]
@@ -433,6 +496,60 @@ class TestBuildingCopyingAndMerging:
         assert keys == {"x": 0, "y": 0}
 
 
+class CountingRepr:
+    """A default factory whose repr counts how often it is rendered."""
+
+    def __init__(self) -> None:
+        self.renders = 0
+
+    def __call__(self) -> int:
+        return 0
+
+    def __repr__(self) -> str:
+        self.renders += 1
+        return "CountingRepr()"
+
+
+class TestRepr:
+    """`repr(dd)`, `str(dd)`, `defaultdict.__repr__()` | O(n): the factory's
+    repr, then the `dict` repr of the items."""
+
+    def test_the_factory_then_the_items(self) -> None:
+        mapping = defaultdict(list, a=[1])
+
+        assert repr(mapping) == "defaultdict(<class 'list'>, {'a': [1]})"
+        assert str(mapping) == repr(mapping)
+        assert repr(defaultdict()) == "defaultdict(None, {})"
+
+    def test_the_factory_is_rendered_once(self) -> None:
+        factory = CountingRepr()
+        mapping = defaultdict(factory, dict.fromkeys(range(2_000), 0))
+
+        text = repr(mapping)
+
+        assert factory.renders == 1
+        assert text.startswith("defaultdict(CountingRepr(), {0: 0, 1: 0, ")
+
+    def test_the_repr_grows_with_n(self) -> None:
+        lengths = [
+            len(repr(defaultdict(int, dict.fromkeys(range(size), 0)))) for size in (20_000, 200_000)
+        ]
+        ratio = lengths[1] / lengths[0]
+
+        assert 5 < ratio < 20, f"10x the keys gave x{ratio:.2f}: {lengths}"
+
+
+class TestClassGetitem:
+    """`defaultdict[str, int]`, `defaultdict.__class_getitem__(item)` | O(1)."""
+
+    def test_subscripting_the_class_gives_a_generic_alias(self) -> None:
+        alias: Any = defaultdict[str, int]
+
+        assert type(alias) is types.GenericAlias
+        assert alias.__origin__ is defaultdict
+        assert alias.__args__ == (str, int)
+
+
 class TestPickling:
     """`pickle.dumps(dd)` | O(n): keys and values, and a factory that must be
     picklable itself."""
@@ -448,6 +565,25 @@ class TestPickling:
     def test_a_lambda_factory_cannot_be_pickled(self) -> None:
         with pytest.raises((pickle.PicklingError, AttributeError)):
             pickle.dumps(defaultdict(lambda: 0))
+
+    def test_reduce_returns_the_factory_and_an_iterator_over_the_items(self) -> None:
+        mapping = defaultdict(list, a=[1], b=[2])
+
+        cls, args, state, listitems, dictitems = mapping.__reduce__()
+
+        assert (cls, args, state, listitems) == (defaultdict, (list,), None, None)
+        assert iter(dictitems) is dictitems, "an iterator, not a container"
+        pairs = list(dictitems)
+        assert [key for key, _ in pairs] == ["a", "b"]
+        assert all(value is mapping[key] for key, value in pairs), "the items, not copies"
+        assert defaultdict(None, a=1).__reduce__()[1] == ()
+
+    def test_reduce_does_not_copy_the_items(self) -> None:
+        mapping = defaultdict(int, dict.fromkeys(range(200_000), 0))
+
+        peak = peak_bytes(mapping.__reduce__)
+
+        assert peak < 1024, f"__reduce__() on 200,000 keys peaked at {peak} bytes"
 
     def test_the_pickle_grows_with_n(self) -> None:
         lengths = [
