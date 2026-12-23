@@ -26,6 +26,17 @@ Measurement scope:
   observed to take one `read_token()` per token plus one for the end, which is
   why the `get_token()`, `read_token()` and iteration rows share its per-token
   bound.
+* `iter()` is observed to return the lexer and leave its stream at offset 0,
+  and a second loop to yield only what the first left. Each `next()` is
+  observed to make one `get_token()` call, on a lexer with no source to pop,
+  and to read the 1,000 spaces before a token, its 50 characters and the
+  delimiter after it, out of 1,000,000 characters. Pushed tokens and a pushed
+  source are observed to come out of a loop, and `''` in the input not to end
+  one in POSIX or non-POSIX mode.
+* A source pushed after a token that ended at the end of the input is
+  observed to be closed without yielding a token, in both modes; of two
+  pushed there, only the last is lost, and one pushed after a token that
+  ended at whitespace is read.
 * `shlex()` and `push_source()` over a 1,000,000-character stream peak under
   5 KB and leave the stream at offset 0; over the same text as a `str`, both
   peak above 1,000,000 bytes. The first `get_token()` on that stream leaves it
@@ -254,6 +265,72 @@ class TestTheLexerHoldsOneToken:
         assert shlex.shlex("a").eof == ""
 
 
+class TestIteration:
+    """`iter(lexer)` | O(1) and `next(lexer)` | O(c + k²) per token: the lexer is
+    its own iterator, and a step is one `get_token()` that stops at `eof`."""
+
+    def test_iter_returns_the_lexer_and_reads_nothing(self) -> None:
+        stream = io.StringIO("a b c")
+        lexer = shlex.shlex(stream)
+
+        assert iter(lexer) is lexer
+        assert stream.tell() == 0
+
+    def test_a_second_loop_resumes_where_the_first_stopped(self) -> None:
+        lexer = shlex.shlex("a b c")
+        for token in lexer:
+            assert token == "a"
+            break
+
+        assert list(lexer) == ["b", "c"]
+        assert list(lexer) == []
+
+    @pytest.mark.parametrize("posix", [False, True])
+    def test_each_step_is_one_get_token_until_eof(self, posix: bool) -> None:
+        returned: list[str | None] = []
+
+        class Recording(shlex.shlex):
+            def get_token(self) -> Any:
+                token = super().get_token()
+                returned.append(token)
+                return token
+
+        lexer = Recording("a b", posix=posix)
+
+        assert next(lexer) == "a"
+        assert returned == ["a"]
+        assert next(lexer) == "b"
+        assert returned == ["a", "b"]
+        with pytest.raises(StopIteration):
+            next(lexer)
+        assert returned == ["a", "b", None if posix else ""]
+
+    def test_a_step_reads_the_skipped_characters_and_one_token(self) -> None:
+        stream = io.StringIO(" " * 1_000 + "x" * 50 + " " + "y" * 998_949)
+        lexer = shlex.shlex(stream)
+
+        assert next(lexer) == "x" * 50
+        assert stream.tell() == 1_000 + 50 + 1
+
+    @pytest.mark.parametrize("whitespace_split", [False, True])
+    @pytest.mark.parametrize(("posix", "empty"), [(False, "''"), (True, "")])
+    def test_a_quoted_empty_string_does_not_end_the_loop(
+        self, posix: bool, empty: str, whitespace_split: bool
+    ) -> None:
+        lexer = shlex.shlex("a '' b", posix=posix)
+        lexer.whitespace_split = whitespace_split
+
+        assert list(lexer) == ["a", empty, "b"]
+
+    def test_pushed_tokens_and_sources_come_through(self) -> None:
+        lexer = shlex.shlex("outer1 outer2")
+        assert next(lexer) == "outer1"
+        lexer.push_source("inner1 inner2")
+        lexer.push_token("pushed")
+
+        assert list(lexer) == ["pushed", "inner1", "inner2", "outer2"]
+
+
 class TestPushbackAndSources:
     """The pushback and source-stack rows: what `push_token`, `read_token`,
     `push_source`, `pop_source`, `sourcehook` and `error_leader` do, and that
@@ -288,6 +365,29 @@ class TestPushbackAndSources:
         assert stream.tell() == 0
         assert stream_peak < 5_000, f"push_source() of a stream allocated {stream_peak} bytes"
         assert str_peak > len(text), f"push_source() of a str allocated {str_peak} bytes"
+
+    @pytest.mark.parametrize("posix", [False, True])
+    @pytest.mark.parametrize(("text", "expected"), [("outer ", ["inner"]), ("outer", [])])
+    def test_a_source_pushed_at_the_end_of_the_input_is_lost(
+        self, text: str, expected: list[str], posix: bool
+    ) -> None:
+        lexer = shlex.shlex(text, posix=posix)
+        assert lexer.get_token() == "outer"
+        inner = io.StringIO("inner")
+
+        lexer.push_source(inner)
+
+        assert list(lexer) == expected
+        assert inner.closed
+
+    def test_only_the_last_source_pushed_at_the_end_is_lost(self) -> None:
+        lexer = shlex.shlex("outer")
+        assert lexer.get_token() == "outer"
+
+        lexer.push_source("first")
+        lexer.push_source("second")
+
+        assert list(lexer) == ["first"]
 
     def test_pop_source_closes_the_stream_and_restores_state(self) -> None:
         lexer = shlex.shlex("a\nb\nc", infile="outer.txt")

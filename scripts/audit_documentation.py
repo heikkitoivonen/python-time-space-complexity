@@ -475,7 +475,10 @@ DUNDER_MODULES = {
     "sched",
     "secrets",
     "select",
+    "shlex",
+    "shutil",
     "signal",
+    "site",
     "builtins",
 }
 # A class's own row prices its construction, and __annotate__ is annotation metadata.
