@@ -22,6 +22,25 @@ Measurement scope:
   mode `'r'`, and in mode `'a'` with nothing changed, it writes nothing;
   assigning `comment` alone makes it write the directory in mode `'a'`, and
   not in mode `'r'`.
+* `ZipFile.__enter__()` returns the archive and moves no byte. Leaving a
+  `with` block and dropping the last reference each write what `close()`
+  does: more than 50x the bytes for 100x the existing members (100 to
+  10,000) after one is added, and nothing from an unchanged archive, for
+  `ZipFile` and `PyZipFile`. Writing the directory of 100 or 10,000 members
+  through `__exit__()` or `__del__()` to a sink that keeps nothing peaks
+  under 20,000 bytes. A file opened by name is closed and one passed in is
+  not, with no `ResourceWarning`. A block that raises leaves a readable
+  archive of the members written, and its exception propagates; an open
+  `open(name, 'w')` stream, and a file object that fails, each make
+  `close()` raise an error that replaces it. The same file failure under
+  `__del__()` reaches only `sys.unraisablehook`, and leaves no readable
+  archive. A cycle holding a writer and the only reference to its file
+  leaves no archive either; without the cycle, or with the file opened by
+  name, the archive is whole.
+* `repr()` of an archive calls its file object's `__repr__()` once, and
+  contains the 1,000,000-character result; opened by name it is
+  under 200 characters longer than the path, and closed it names no file. `repr()` of a `ZipInfo`, a
+  `ZipExtFile` and a `Path` are asserted against the fields the page names.
 * `infolist()` is the same list object on every call and after
   `namelist()`, which is a new list each time. `getinfo()` is timed at 100
   and 100,000 members and asserted to stay within 3x; `namelist()` over the
@@ -67,6 +86,13 @@ Measurement scope:
   follow a trailing slash, and `joinpath()` to add one only for a directory in
   the archive. A read-mode `ZipFile` given to `Path` is asserted to return
   the same `namelist()` object afterwards, with implied directories in it.
+  `path / other` is `joinpath()` under another name. On 10,000 members its
+  first call peaks above 500,000 bytes, a later one under 10,000 on a
+  read-mode archive and above 500,000 again on a writable one. `str()`,
+  `repr()`, `==` and `hash()` build no index on a writable archive. Equality
+  and hashing by archive and name are asserted from 3.12, and by identity on
+  3.11; `str()` of a path with no archive filename from 3.14.10 and 3.15.2,
+  and its `TypeError` before.
   Version-gated attributes are asserted on the versions that have them;
   `is_symlink()` on an entry with symlink mode bits is `False` on 3.12 and
   `True` from 3.13.
@@ -96,22 +122,36 @@ Not settled here:
 * `ZipExtFile.read1()` and `peek()` take `read()`'s bound from
   Lib/zipfile/__init__.py: `peek()` calls `read()`, and `read1()` the same
   decompression step `read()` loops over. They are not measured separately.
+* `ZipFile.__del__()` is priced as the `close()` it calls. When an
+  unreferenced archive is collected is the interpreter's to decide; the tests
+  drop the last reference and call `gc.collect()`. Freeing the archive is not
+  priced. The cycle test pins the order CPython 3.11 to 3.15 finalizes a file
+  created before its archive in; no version promises it, which is why the
+  page says the file can be closed first.
+* What the file object's own `flush()`, `close()` and `__repr__()` cost is
+  its business; the page prices what `zipfile` does with the string.
+* A `Path` built from a filename pickles from 3.12, and loading it reopens
+  the archive, through state methods of an undocumented base class; the page
+  does not price it.
+* `Path` equality across subclasses, which compare unequal, and entry names
+  starting with `/`, which `str()` gives without the archive's filename, are
+  not varied.
 * Encrypted members, ZIP64 archives, `ZIP_BZIP2`, `ZIP_LZMA` and
   `ZIP_ZSTANDARD` data, non-seekable output streams and long member names are
-  not varied. Names and directory depth are held short, as the page's cost
+  not varied. Names, the archive's included, and directory depth are held short, as the page's cost
   model assumes.
 * `zipfile.CompleteDirs`, `zipfile.LZMACompressor`,
   `zipfile.LZMADecompressor`, `zipfile.compressor_names` and `zipfile.main`
   are internals or the command line, outside the documented API, and are not
   priced; nor are the undocumented attributes `ZipFile.fp`,
-  `ZipInfo.FileHeader`, `ZipInfo.orig_filename`, `ZipInfo.compress_level` and
-  `ZipExtFile.raw`. The page audit lists `ZipInfo._for_archive` as documented
+  `ZipInfo.FileHeader`, `ZipInfo.orig_filename` and `ZipExtFile.raw`. The page audit lists `ZipInfo._for_archive` as documented
   but unresolved; the method exists on 3.14, and its row is tested above.
 """
 
 from __future__ import annotations
 
 import builtins
+import gc
 import io
 import os
 import pathlib
@@ -305,6 +345,276 @@ class TestClosingWritesTheDirectory:
 
         assert target.bytes_written > 100 * 46
         assert zipfile.ZipFile(target).comment == b"note"
+
+
+class FailingBytesIO(io.BytesIO):
+    """A BytesIO whose writes raise once `broken` is set."""
+
+    broken = False
+
+    def write(self, data: Any) -> int:
+        if self.broken:
+            raise OSError("disk full")
+        return super().write(data)
+
+
+class DiscardingSink:
+    """A write-only file object that keeps nothing it is given."""
+
+    written = 0
+
+    def write(self, data: bytes) -> int:
+        self.written += len(data)
+        return len(data)
+
+    def flush(self) -> None:
+        pass
+
+
+@pytest.fixture
+def reported(monkeypatch: pytest.MonkeyPatch) -> list[BaseException | None]:
+    """What finalizers could not raise, recorded from `sys.unraisablehook`."""
+    errors: list[BaseException | None] = []
+    gc.collect()  # earlier tests' finalizers run before the hook is replaced
+    monkeypatch.setattr(sys, "unraisablehook", lambda u: errors.append(u.exc_value))
+    return errors
+
+
+class TestContextManagerAndFinalizer:
+    """`ZipFile.__enter__()` returns the archive; `__exit__()` and `__del__()`
+    are `close()` | O(n) after a change, O(1) otherwise | O(1), and only the
+    finalizer keeps an error from the caller."""
+
+    @pytest.mark.parametrize("kind", [zipfile.ZipFile, zipfile.PyZipFile])
+    def test_entering_returns_the_archive_and_does_no_io(self, kind: type[zipfile.ZipFile]) -> None:
+        target = CountingBytesIO(archive_bytes(10))
+        archive = kind(target, "a")
+        archive.writestr("new.txt", b"new")
+        before = (target.bytes_read, target.bytes_written)
+
+        assert archive.__enter__() is archive
+        assert (target.bytes_read, target.bytes_written) == before
+
+    @staticmethod
+    def _finish(archives: list[zipfile.ZipFile], ending: str) -> None:
+        """Leave a `with` block on the one archive in the list, which stays
+        alive there, or drop the list's reference to it, which is the last."""
+        if ending == "with":
+            with archives[0]:
+                pass
+        else:
+            archives.clear()
+            gc.collect()
+
+    @pytest.mark.parametrize("ending", ["with", "del"])
+    @pytest.mark.parametrize("kind", [zipfile.ZipFile, zipfile.PyZipFile])
+    def test_the_directory_is_written_only_after_a_change(
+        self, kind: type[zipfile.ZipFile], ending: str
+    ) -> None:
+        def written(existing: int, change: bool) -> int:
+            target = CountingBytesIO(archive_bytes(existing))
+            archives: list[zipfile.ZipFile] = [kind(target, "a")]
+            if change:
+                archives[0].writestr("new.txt", b"new")
+            target.bytes_written = 0
+            self._finish(archives, ending)
+            total = target.bytes_written
+            assert len(archives) == (1 if ending == "with" else 0)
+            assert len(zipfile.ZipFile(target).infolist()) == existing + change
+            return total
+
+        few, many = written(100, True), written(10_000, True)
+
+        assert many > few * 50, f"100x the members: {ending} wrote {few} then {many} bytes"
+        assert written(100, False) == written(10_000, False) == 0
+
+    @pytest.mark.parametrize("ending", ["with", "del"])
+    def test_writing_the_directory_holds_one_entry(self, ending: str) -> None:
+        def leave(archive: zipfile.ZipFile) -> None:
+            archive.__exit__(None, None, None)
+
+        def peak(members: int) -> int:
+            sink: Any = DiscardingSink()
+            archive = zipfile.ZipFile(sink, "w")
+            for index in range(members):
+                archive.writestr(f"f{index}", b"")
+            before = sink.written
+            result = peak_bytes(archive.__del__ if ending == "del" else lambda: leave(archive))
+            assert sink.written - before > members * 46, "the directory was written"
+            return result
+
+        gc.collect()
+        enabled = gc.isenabled()
+        gc.disable()
+        try:
+            peak(10)  # warm the code paths first
+            few, many = peak(100), peak(10_000)
+        finally:
+            if enabled:
+                gc.enable()
+
+        assert max(few, many) < 20_000, f"100x the members peaked at {few} then {many}"
+
+    @pytest.mark.parametrize("ending", ["with", "del"])
+    @pytest.mark.parametrize("mode", ["r", "w"])
+    def test_only_a_file_opened_by_name_is_closed(
+        self, ending: str, mode: Literal["r", "w"], tmp_path: pathlib.Path
+    ) -> None:
+        path = tmp_path / "a.zip"
+        path.write_bytes(archive_bytes(3))
+        passed = io.BytesIO(archive_bytes(3))
+        gc.collect()  # earlier tests' unclosed files stay out of the record
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            for source in (path, passed):
+                archives = [zipfile.ZipFile(source, mode)]
+                held: Any = archives[0].fp
+                assert not held.closed
+                self._finish(archives, ending)
+                assert held.closed is (source is path)
+
+        assert [w for w in caught if w.category is ResourceWarning] == []
+
+    def test_a_block_that_raises_keeps_the_members_written(self) -> None:
+        buffer = io.BytesIO()
+        error = KeyError("raised in the block")
+
+        with pytest.raises(KeyError) as caught, zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr("first.txt", b"first")
+            raise error
+
+        assert caught.value is error
+        assert zipfile.ZipFile(buffer).read("first.txt") == b"first"
+
+    def test_an_error_from_close_replaces_the_one_from_the_block(self) -> None:
+        error = KeyError("raised in the block")
+        buffer = io.BytesIO()
+        archive = zipfile.ZipFile(buffer, "w")
+        stream = archive.open("member", "w")
+
+        with pytest.raises(ValueError, match="open writing handle") as unclosed, archive:
+            raise error
+        assert unclosed.value.__context__ is error
+        stream.close()
+        archive.close()
+        assert zipfile.ZipFile(buffer).namelist() == ["member"]
+
+        failing = FailingBytesIO()
+        with pytest.raises(OSError, match="disk full") as failed:
+            with zipfile.ZipFile(failing, "w") as archive:
+                archive.writestr("member", b"data")
+                failing.broken = True
+                raise error
+        assert failed.value.__context__ is error
+
+    def test_the_finalizer_does_not_raise(self, reported: list[BaseException | None]) -> None:
+        failing = FailingBytesIO()
+        archives = [zipfile.ZipFile(failing, "w")]
+        archives[0].writestr("member", b"data")
+        failing.broken = True
+        self._finish(archives, "del")
+
+        assert [str(error) for error in reported] == ["disk full"]
+        with pytest.raises(zipfile.BadZipFile):
+            zipfile.ZipFile(failing)
+
+    @pytest.mark.parametrize(("passed", "in_a_cycle"), [(True, True), (True, False), (False, True)])
+    def test_a_cycle_holding_the_file_too_can_lose_the_directory(
+        self,
+        passed: bool,
+        in_a_cycle: bool,
+        tmp_path: pathlib.Path,
+        reported: list[BaseException | None],
+    ) -> None:
+        path = tmp_path / "a.zip"
+
+        def write_and_drop() -> None:
+            archive = zipfile.ZipFile(open(path, "wb") if passed else path, "w")  # noqa: SIM115
+            archive.writestr("member", b"data")
+            if in_a_cycle:
+                cycle: list[object] = [archive]
+                cycle.append(cycle)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ResourceWarning)
+            enabled = gc.isenabled()
+            gc.disable()  # an early collection would change the order files are finalized in
+            try:
+                write_and_drop()
+                gc.collect()
+            finally:
+                if enabled:
+                    gc.enable()
+
+        if passed and in_a_cycle:
+            assert [type(error) for error in reported] == [ValueError]
+            assert str(reported[0]) == "seek of closed file"
+            assert not zipfile.is_zipfile(path)
+        else:
+            assert reported == []
+            with zipfile.ZipFile(path) as archive:
+                assert archive.namelist() == ["member"]
+                assert archive.read("member") == b"data"
+
+
+class TestReprs:
+    """`ZipFile.__repr__()` | O(u): it holds the passed file object's `repr()`.
+    `ZipInfo.__repr__()` and `ZipExtFile.__repr__()` | O(1)."""
+
+    def test_an_archive_includes_the_repr_of_a_passed_file(self, tmp_path: pathlib.Path) -> None:
+        class Verbose(io.BytesIO):
+            calls = 0
+
+            def __repr__(self) -> str:
+                self.calls += 1
+                return "r" * 1_000_000
+
+        source = Verbose(archive_bytes(2))
+        archive = zipfile.ZipFile(source)
+
+        assert "r" * 1_000_000 in repr(archive)
+        assert source.calls == 1
+        archive.close()
+        assert repr(archive) == "<zipfile.ZipFile [closed]>"
+        assert source.calls == 1
+
+        path = tmp_path / "a.zip"
+        path.write_bytes(archive_bytes(2))
+        with zipfile.ZipFile(path) as named:
+            assert f"filename={str(path)!r} mode='r'" in repr(named)
+            assert len(repr(named)) < 200 + len(str(path))
+
+    def test_a_zipinfo_shows_what_applies(self) -> None:
+        archive = zipfile.ZipFile(io.BytesIO(), "w")
+        archive.writestr("plain", b"x" * 99)
+        archive.writestr("packed", b"x" * 99, zipfile.ZIP_DEFLATED)
+        archive.mkdir("folder")
+        plain, packed, folder = map(repr, archive.infolist())
+
+        assert plain == "<ZipInfo filename='plain' filemode='?rw-------' file_size=99>"
+        assert "compress_type=deflate" in packed and "compress_size=" in packed
+        assert "filename='folder/' filemode='drwxrwxrwx'" in folder
+        assert "size" not in folder
+
+    def test_a_stream_shows_its_member(self) -> None:
+        with zipfile.ZipFile(io.BytesIO(archive_bytes(1))).open("d0/f0.txt") as stream:
+            assert "name='d0/f0.txt'" in repr(stream)
+
+        assert repr(stream) == "<zipfile.ZipExtFile [closed]>"
+
+    def test_io_supplies_a_streams_iteration_and_with(self) -> None:
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr("lines", b"one\ntwo\n")
+        stream = zipfile.ZipFile(buffer).open("lines")
+
+        for name in ("__iter__", "__next__", "__enter__", "__exit__"):
+            assert getattr(zipfile.ZipExtFile, name) is getattr(io.IOBase, name)
+        with stream as entered:
+            assert entered is stream and iter(stream) is stream
+            assert list(stream) == [b"one\n", b"two\n"]
+        assert stream.closed
 
 
 class TestListingAndLookup:
@@ -728,6 +1038,60 @@ class TestPathIndexesOnce:
             assert (root / f"d{index}").exists()
 
         assert len(builds) >= 20, f"{len(builds)} index builds over 10 joins and 10 checks"
+
+    def test_joining_with_a_slash_builds_the_index_as_joinpath_does(self) -> None:
+        def peak_of_a_join(root: Any) -> int:
+            return peak_bytes(lambda: root / "d3")
+
+        assert zipfile.Path.__truediv__ is zipfile.Path.joinpath
+        data = io.BytesIO(archive_bytes(10_000))
+        read = zipfile.Path(zipfile.ZipFile(data))
+        first, later = peak_of_a_join(read), peak_of_a_join(read)
+        writable = zipfile.Path(zipfile.ZipFile(data, "a"))
+        writable_peaks = [peak_of_a_join(writable) for _ in range(2)]
+
+        assert first > 500_000 and later < 10_000, f"read mode peaked {first} then {later}"
+        assert min(writable_peaks) > 500_000, f"mode 'a' peaked {writable_peaks}"
+
+    def test_text_equality_and_hash_do_not_consult_the_index(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    ) -> None:
+        path = tmp_path / "a.zip"
+        path.write_bytes(archive_bytes(20))
+        with zipfile.ZipFile(path, "a") as archive:
+            member = zipfile.Path(archive, "d2/f12.txt")
+            builds = self._count_index_builds(monkeypatch)
+
+            assert str(member) == f"{path}/d2/f12.txt"
+            assert repr(member) == f"Path({str(path)!r}, 'd2/f12.txt')"
+            assert member == member  # noqa: PLR0124
+            hash(member)
+            assert builds == []
+
+    def test_equality_is_by_archive_and_name_from_3_12(self, tmp_path: pathlib.Path) -> None:
+        path = tmp_path / "a.zip"
+        path.write_bytes(archive_bytes(20))
+        by_value = sys.version_info >= (3, 12)
+        root = zipfile.Path(path)
+        one, two, other = root / "d1", root / "d1", root / "d2"
+
+        assert one is not two
+        assert (one == two) is by_value
+        assert hash(one) == (hash((one.root, one.at)) if by_value else object.__hash__(one))
+        assert len({one, two}) == (1 if by_value else 2)
+        assert one != other
+        assert zipfile.Path(path) != zipfile.Path(path)
+
+    def test_an_archive_without_a_filename_has_a_repr_and_a_late_str(self) -> None:
+        archive = zipfile.ZipFile(io.BytesIO(archive_bytes(20)))
+        member = zipfile.Path(archive, "d2/f12.txt")
+
+        assert repr(member) == "Path(None, 'd2/f12.txt')"
+        if (3, 14, 10) <= sys.version_info < (3, 15) or sys.version_info >= (3, 15, 2):
+            assert str(member) == ":zipfile:/d2/f12.txt"
+        else:
+            with pytest.raises(TypeError):
+                str(member)
 
     def test_iterdir_reuses_the_read_mode_name_list(self, monkeypatch: pytest.MonkeyPatch) -> None:
         builds = self._count_index_builds(monkeypatch)

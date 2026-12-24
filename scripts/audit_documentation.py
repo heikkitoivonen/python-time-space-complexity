@@ -600,6 +600,8 @@ DUNDER_MODULES = {
     "xmlrpc",
     "xmlrpc.client",
     "xmlrpc.server",
+    "zipapp",
+    "zipfile",
     "zipimport",
     "zlib",
     "builtins",

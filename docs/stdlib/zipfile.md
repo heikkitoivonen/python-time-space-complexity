@@ -7,9 +7,9 @@ whole.
 
 `n` is the members in the archive, `m` is the uncompressed bytes of the one member an operation
 reads or writes, `t` is the total uncompressed bytes of all the members an operation touches, and
-`k` is the bytes one call on a member stream reads or writes. Member names are treated as short,
-so a name's length and its directory depth are O(1), and a member's compressed size is treated
-as O(m).
+`k` is the bytes one call on a member stream reads or writes. Member names and the archive's
+filename are treated as short, so a name's length and its directory depth are O(1), and a member's
+compressed size is treated as O(m).
 
 ## Complexity Reference
 
@@ -20,7 +20,10 @@ as O(m).
 | `zipfile.ZipFile(file, mode='r', compression=ZIP_STORED, allowZip64=True, compresslevel=None, *, strict_timestamps=True, metadata_encoding=None)` | O(n) | O(n) | Mode `'r'` reads the central directory into one `ZipInfo` per member; no member is loaded |
 | `ZipFile(file, 'w')`, `ZipFile(file, 'x')` | O(1) | O(1) | Nothing is read; `'w'` truncates an existing file |
 | `ZipFile(file, 'a')` | O(n) | O(n) | Reads the central directory, then writes new members over it |
-| `ZipFile.close()` | O(n) | O(1) | After any change in `'w'`, `'x'` or `'a'`, writes the central directory for every member, old ones included; otherwise only closes the file |
+| `with archive:`, `ZipFile.__enter__()` | O(1) | O(1) | Returns the archive itself |
+| `ZipFile.close()`, `ZipFile.__exit__(type, value, traceback)` | O(n) after a change, O(1) otherwise | O(1) | After any change in `'w'`, `'x'` or `'a'`, writes the central directory for every member, old ones included; closes the file only if it was opened from a filename. Leaving a `with` block calls `close()` even when the block raised, so members already written are kept. It does not suppress the exception, but an error from that `close()` replaces it: `close()` raises `ValueError` while an `open(name, 'w')` stream is still open |
+| `ZipFile.__del__()` | O(n) after a change, O(1) otherwise | O(1) | An archive collected while still open calls `close()`, with no `ResourceWarning`; an error from that `close()` is not raised, so the central directory can be left missing and the archive unreadable. If a reference cycle holds the archive and the only reference to a file object passed to it, that file can be closed first, with the same result |
+| `repr(archive)`, `ZipFile.__repr__()` | O(u) | O(u) | u is the length of the `repr()` of the file object passed to `ZipFile`; O(1) for an archive opened from a filename, or closed |
 | `ZipFile.namelist()` | O(n) | O(n) | A new list on every call |
 | `ZipFile.infolist()` | O(1) | O(1) | The archive's own list of `ZipInfo` objects, not a copy |
 | `ZipFile.getinfo(name)` | O(1) | O(1) | Dict lookup; raises `KeyError` for a missing name |
@@ -39,7 +42,8 @@ as O(m).
 
 ### ZipExtFile
 
-`ZipFile.open(name)` returns a `ZipExtFile`, a buffered binary stream over one member.
+`ZipFile.open(name)` returns a `ZipExtFile`, a buffered binary stream over one member. Iterating it
+by line and using it in a `with` block are priced with [`IOBase`](io.md), which supplies both.
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
@@ -47,6 +51,7 @@ as O(m).
 | `ZipExtFile.readline(limit=-1)`, `ZipExtFile.peek(n=1)` | O(k) | O(k) | `k` = bytes of the line, or the `n` asked for |
 | `ZipExtFile.seek(offset, whence=0)` | O(1) stored, O(d) compressed | O(1) | Python 3.12+ for O(1) on a stored, unencrypted member. Otherwise `d` is the distance moved forward; a backward seek past the read buffer restarts from the member's start, so `d` is the target position |
 | `ZipExtFile.tell()`, `ZipExtFile.seekable()`, `ZipExtFile.readable()`, `ZipExtFile.close()` | O(1) | O(1) | |
+| `repr(stream)`, `ZipExtFile.__repr__()` | O(1) | O(1) | Shows the member's name, or `[closed]` |
 | `write(b)` on `ZipFile.open(name, 'w')` | O(k) | O(k) | `k = len(b)`; the member is added to the directory when the stream closes |
 
 ### ZipInfo
@@ -56,6 +61,7 @@ as O(m).
 | `zipfile.ZipInfo(filename='NoName', date_time=(1980, 1, 1, 0, 0, 0))` | O(1) | O(1) | |
 | `ZipInfo.from_file(filename, arcname=None, *, strict_timestamps=True)` | O(1) | O(1) | One `stat()`; the file is not read |
 | `ZipInfo.is_dir()` | O(1) | O(1) | The name ends in `/` |
+| `repr(info)`, `ZipInfo.__repr__()` | O(1) | O(1) | Shows the name, and the compression, mode and sizes where they apply |
 | `ZipInfo._for_archive(archive)` | O(1) | O(1) | Python 3.14+; fills in the archive's compression settings |
 | `ZipInfo.compress_level` | O(1) | O(1) | Python 3.13+; the level a member is written with |
 | `ZipInfo.filename`, `ZipInfo.date_time`, `ZipInfo.compress_type`, `ZipInfo.comment`, `ZipInfo.extra`, `ZipInfo.create_system`, `ZipInfo.create_version`, `ZipInfo.extract_version`, `ZipInfo.reserved`, `ZipInfo.flag_bits`, `ZipInfo.volume`, `ZipInfo.internal_attr`, `ZipInfo.external_attr`, `ZipInfo.header_offset`, `ZipInfo.CRC`, `ZipInfo.compress_size`, `ZipInfo.file_size` | O(1) | O(1) | Parsed from the central directory when the archive is opened |
@@ -65,7 +71,7 @@ as O(m).
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `zipfile.Path(root, at='')` | O(1) | O(1) | Given a filename, opens it first, O(n); given a read-mode `ZipFile`, switches that object to a subclass that caches its name index |
-| `Path.exists()`, `Path.is_file()`, `Path.joinpath(*other)`, `Path / other` | O(n) first, then O(1) | O(n) | The first call builds an index of names and implied directories; on a writable `ZipFile` the index is rebuilt on every call |
+| `Path.exists()`, `Path.is_file()`, `Path.joinpath(*other)`, `path / other`, `Path.__truediv__(other)` | O(n) first, then O(1) | O(n) first, then O(1) | The first call builds an index of names and implied directories; on a writable `ZipFile` the index is rebuilt on every call |
 | `Path.is_dir()` | O(1) | O(1) | Decided by a trailing `/`, which `joinpath()` adds only for a directory in the archive |
 | `Path.iterdir()` | O(n) | O(n) first, then O(1) | Lazily filters every name in the archive, however few are in the directory; the name list is built as for `exists()` |
 | `Path.glob(pattern)`, `Path.rglob(pattern)` | O(n) | O(n) first, then O(1) | Python 3.12+; lazily matches every name in the archive against one regex |
@@ -73,13 +79,16 @@ as O(m).
 | `Path.read_text(*args, **kwargs)`, `Path.read_bytes()` | O(m) | O(m) | The whole member |
 | `Path.name`, `Path.filename`, `Path.parent` | O(1) | O(1) | String operations on the path |
 | `Path.suffix`, `Path.suffixes`, `Path.stem` | O(1) | O(1) | Python 3.11+ |
+| `str(path)`, `Path.__str__()` | O(1) | O(1) | The archive's filename joined with the entry's name. For an archive with no filename, such as one in a `BytesIO`, `:zipfile:` stands in for it from Python 3.14.10 and 3.15.2, and earlier versions raise `TypeError` |
+| `repr(path)`, `Path.__repr__()` | O(1) | O(1) | Shows the archive's filename, or `None`, and the entry's name |
+| `path == other`, `Path.__eq__()`, `hash(path)`, `Path.__hash__()` | O(1) | O(1) | Python 3.12+; equal when both hold the same `ZipFile` object and the same entry name, so paths from separate `Path(filename)` calls are never equal. Before 3.12, a path equals only itself |
 | `Path.match(path_pattern)`, `Path.relative_to(other, *extra)`, `Path.is_symlink()` | O(1) | O(1) | Python 3.12+; `is_symlink()` is `False` for every entry on 3.12 and reads the entry's mode bits from 3.13 |
 
 ### PyZipFile
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `zipfile.PyZipFile(file, mode='r', compression=ZIP_STORED, allowZip64=True, optimize=-1)` | O(n) | O(n) | As `ZipFile` |
+| `zipfile.PyZipFile(file, mode='r', compression=ZIP_STORED, allowZip64=True, optimize=-1)` | O(n) | O(n) | As `ZipFile`, whose methods it inherits |
 | `PyZipFile.writepy(pathname, basename='', filterfunc=None)` | O(e log e + s) | O(e + s) | `e` = directory entries listed and sorted, `s` = bytes of the modules added; a package directory is added recursively. Compiling a module with no up-to-date `.pyc` is extra |
 
 ### Functions, constants and exceptions
@@ -424,7 +433,8 @@ with tempfile.TemporaryDirectory() as folder:
   `Path.stem`, `Path.suffix` and `Path.suffixes`
 - **Python 3.12+**: Seeking a stored, unencrypted member is O(1); before, it read through the
   bytes skipped, and a backward seek re-read from the start. Added `Path.glob()`, `Path.rglob()`,
-  `Path.match()`, `Path.is_symlink()` and `Path.relative_to()`
+  `Path.match()`, `Path.is_symlink()` and `Path.relative_to()`. `Path` objects compare and hash by
+  archive and entry name; before, each equalled only itself
 - **Python 3.13+**: `Path.is_symlink()` reports symlink entries; on 3.12 it is always `False`
 - **Python 3.14+**: Added `ZIP_ZSTANDARD`, which needs the `compression.zstd` module.
   `is_zipfile()` restores the position of a file object it is given
