@@ -118,14 +118,40 @@ Measurement scope:
   tests is bounded through the constructor, because the default blocks forever
   and a `timeout` keyword passed to `wait_until_any_call_with` would join the
   signature being waited for instead - which a test of its own pins.
+* A case's `==` and `hash()` are over its exact type and method name. The two
+  instances compared carry an attribute that cannot be hashed and counts its own
+  comparisons, so a case that looked at its attributes would raise or be
+  counted. A `FunctionTestCase` is told apart from four others that each differ
+  in one of the three functions or the description, and a description counting
+  its own `__eq__` and `__hash__` is asked once by each operation.
+* `TestSuite.__eq__` copies before it compares: a suite counting the entries it
+  yields hands over all 3 and all 500 when the lengths differ, with no case
+  compared, and a first pair that differs stops the scan after one comparison.
+  `TestSuite.__repr__` is recorded at each of 11, 31 and 91 nested suites, whose
+  text lengths rise by one constant per level, so the characters copied over a
+  chain are quadratic in its depth where the result's own length is linear.
+* `IsolatedAsyncioTestCase.__del__` is observed through the runner's own task
+  cancellation, which happens once per loop it shuts down. It has happened
+  before the finalizer after `run()`, and happens in the finalizer after a
+  `debug()` whose test raised.
+* The ancestors walked by a mock's `repr()` and by assigning an unnamed mock are
+  counted through a property over the parent link: d + 1 reads at depths 1, 10
+  and 100, and none for a plain value or a named mock. The `spec_set` scan is
+  counted by 300 names that report their own comparisons, against zero for a
+  plain name under `spec` and 300 for a magic method.
+* A mock call keeps one argument tuple and one keyword dictionary however many
+  ancestors record it, asserted by identity over six mocks. That its time
+  follows the argument count is a clock ratio, 1,000 against 64,000 arguments,
+  positional and keyword.
 * Version boundaries are asserted in both directions where a name appeared
   inside the supported range - `addDuration` and `collectedDurations` at 3.12,
   `ThreadingMock` and `loop_factory` at 3.13, and the `assertHasAttr`,
   `assertIsSubclass` and `assertStartsWith` families at 3.14 - so the release
   that moves one fails here.
 * Dimensions these tests do *not* vary: the element type in every timing test,
-  which is a small int or a one-element list throughout; the number of keyword
-  arguments in any mock call, which is zero or one; the traceback depth behind a
+  which is a small int or a one-element list throughout; the size of any one
+  argument in a mock call, which is kept by reference; the shape of a nested
+  suite under `repr()`, which is a chain or flat; the traceback depth behind a
   recorded failure; the number of handlers already on a logger under
   `assertLogs`; and the width of a mock tree in the depth tests, which is always
   a single chain.
@@ -1867,6 +1893,601 @@ class TestMockOpenServesOneHandleLazily:
             mock.assert_awaited_once_with(1)
 
         asyncio.run(drive())
+
+
+class TestCaseIdentityIsTypeAndName:
+    """==, hash(), str() and repr() read a case's names, and calling a case runs it."""
+
+    @staticmethod
+    def _classes() -> tuple[type[unittest.TestCase], type[unittest.TestCase]]:
+        class Base(unittest.TestCase):
+            def __init__(self, name: str) -> None:
+                super().__init__(name)
+                self.payload = UnhashableCounted(0)
+
+            def test_a(self) -> None:
+                pass
+
+            def test_b(self) -> None:
+                pass
+
+        class Derived(Base):
+            pass
+
+        return Base, Derived
+
+    def test_equality_and_hash_ignore_the_instances_attributes(self) -> None:
+        base, derived = self._classes()
+        first, second = base("test_a"), base("test_a")
+        UnhashableCounted.comparisons = 0
+
+        # The payload cannot be hashed and counts its own comparisons, so a
+        # case that looked at its attributes would raise or be counted here.
+        assert first == second
+        assert hash(first) == hash(second) == hash((base, "test_a"))
+        assert hash(derived("test_b")) == hash((derived, "test_b"))
+        assert UnhashableCounted.comparisons == 0
+        assert first != base("test_b")
+        assert first != derived("test_a")
+        assert len({first, second, derived("test_a")}) == 2
+
+    def test_str_and_repr_hold_the_names(self) -> None:
+        base, _ = self._classes()
+        case = base("test_a")
+        qualified = f"{base.__module__}.{base.__qualname__}"
+
+        assert str(case) == f"test_a ({qualified}.test_a)"
+        assert repr(case) == f"<{qualified} testMethod=test_a>"
+
+    def test_calling_a_case_or_a_suite_runs_it(self) -> None:
+        base, _ = self._classes()
+        result = unittest.TestResult()
+
+        base("test_a")(result)
+        assert result.testsRun == 1
+
+        suite = unittest.TestSuite([base("test_a"), base("test_b")])
+        assert suite(result) is result
+        assert result.testsRun == 3
+        assert list(suite) == [None, None]
+
+    def test_each_subclass_gets_its_own_class_cleanups(self) -> None:
+        reached: list[str] = []
+
+        class Parent(unittest.TestCase):
+            def test_a(self) -> None:
+                pass
+
+        class First(Parent):
+            pass
+
+        class Second(Parent):
+            pass
+
+        First.addClassCleanup(reached.append, "first")
+        for cls in (Parent, Second):
+            unittest.TestSuite([cls("test_a")]).run(unittest.TestResult())
+        assert reached == []
+
+        unittest.TestSuite([First("test_a")]).run(unittest.TestResult())
+        assert reached == ["first"]
+
+
+class TestFunctionTestCaseGoesByWhatItWraps:
+    """Equality and hashing cover the functions and the description."""
+
+    def test_every_part_separates_two_cases(self) -> None:
+        def body() -> None: ...
+        def before() -> None: ...
+        def after() -> None: ...
+
+        case = unittest.FunctionTestCase(body, before, after, "text")
+
+        assert case == unittest.FunctionTestCase(body, before, after, "text")
+        for different in (
+            unittest.FunctionTestCase(before, before, after, "text"),
+            unittest.FunctionTestCase(body, body, after, "text"),
+            unittest.FunctionTestCase(body, before, body, "text"),
+            unittest.FunctionTestCase(body, before, after, "changed"),
+        ):
+            assert case != different
+        parts = (unittest.FunctionTestCase, before, after, body, "text")
+        assert hash(case) == hash(parts)
+
+    def test_the_description_is_compared_and_hashed_by_its_own_methods(self) -> None:
+        reached: list[str] = []
+
+        class Description(str):  # noqa: FURB189 - the counter is the subject
+            def __eq__(self, other: object) -> bool:
+                reached.append("eq")
+                return str.__eq__(self, other)
+
+            def __hash__(self) -> int:
+                reached.append("hash")
+                return str.__hash__(self)
+
+        def body() -> None: ...
+
+        first = unittest.FunctionTestCase(body, description=Description("text"))
+        second = unittest.FunctionTestCase(body, description=Description("text"))
+
+        assert first == second
+        assert reached == ["eq"]
+        hash(first)
+        assert reached == ["eq", "hash"]
+
+    @pytest.mark.parametrize("size", [10, 10_000])
+    def test_repr_embeds_the_callable_and_str_only_its_name(self, size: int) -> None:
+        class Wrapped:
+            __name__ = "wrapped"
+
+            def __call__(self) -> None: ...
+
+            def __str__(self) -> str:
+                return "x" * size
+
+        case = unittest.FunctionTestCase(Wrapped())
+        qualified = "unittest.case.FunctionTestCase"
+
+        assert str(case) == f"{qualified} (wrapped)"
+        assert case.id() == "wrapped"
+        assert repr(case) == f"<{qualified} tec={'x' * size}>"
+
+
+class TestSuiteComparisonAndRepr:
+    """== copies both entry lists; repr() copies nested text once per level."""
+
+    def test_equality_reads_both_suites_whole_and_stops_at_a_difference(self) -> None:
+        yielded: list[int] = []
+        compared: list[str] = []
+
+        class Case(unittest.TestCase):
+            def test_a(self) -> None: ...
+            def test_b(self) -> None: ...
+
+            def __eq__(self, other: object) -> bool:
+                compared.append(self._testMethodName)
+                return super().__eq__(other)
+
+            __hash__ = unittest.TestCase.__hash__
+
+        class Suite(unittest.TestSuite):
+            def __iter__(self) -> Any:
+                for entry in super().__iter__():
+                    yielded.append(id(self))
+                    yield entry
+
+        def suite(*names: str) -> Suite:
+            return Suite([Case(name) for name in names])
+
+        # Different lengths: every entry is still read, and no pair is compared.
+        short, long = suite(*["test_a"] * 3), suite(*["test_a"] * 500)
+        assert short != long
+        assert yielded.count(id(short)) == 3
+        assert yielded.count(id(long)) == 500
+        assert compared == []
+
+        assert suite(*["test_a"] * 500) == suite(*["test_a"] * 500)
+        assert len(compared) == 500
+
+        compared.clear()
+        assert suite("test_b", *["test_a"] * 499) != suite(*["test_a"] * 500)
+        assert len(compared) == 1
+
+    def test_nested_suites_are_compared_through(self) -> None:
+        class Case(unittest.TestCase):
+            def test_a(self) -> None: ...
+            def test_b(self) -> None: ...
+
+        def nested(name: str) -> unittest.TestSuite:
+            return unittest.TestSuite([unittest.TestSuite([Case(name)])])
+
+        assert nested("test_a") == nested("test_a")
+        assert nested("test_a") != nested("test_b")
+
+    def test_a_suite_is_unhashable(self) -> None:
+        with pytest.raises(TypeError, match="unhashable"):
+            hash(unittest.TestSuite())
+
+    @pytest.mark.parametrize("depth", [10, 30, 90])
+    def test_repr_copies_the_innermost_text_at_every_level(self, depth: int) -> None:
+        lengths: list[int] = []
+
+        class Suite(unittest.TestSuite):
+            def __repr__(self) -> str:
+                text = super().__repr__()
+                lengths.append(len(text))
+                return text
+
+        suite = Suite()
+        for _ in range(depth):
+            suite = Suite([suite])
+        repr(suite)
+
+        # Each level adds one fixed frame around the text it encloses, so the
+        # characters produced over all levels are a triangular sum in the depth.
+        frame = lengths[1] - lengths[0]
+        assert frame > 0
+        assert lengths == [lengths[0] + frame * level for level in range(depth + 1)]
+
+    @pytest.mark.parametrize("size", [10, 1_000])
+    def test_repr_renders_every_entry(self, size: int) -> None:
+        class Case(unittest.TestCase):
+            def test_a(self) -> None: ...
+
+        text = repr(unittest.TestSuite([Case("test_a") for _ in range(size)]))
+
+        assert text.count("testMethod=test_a") == size
+
+    def test_a_results_repr_holds_counts_and_no_stored_text(self) -> None:
+        result = unittest.TestResult()
+        result.testsRun = 5
+        result.errors.append((unittest.TestCase(), "e" * 10_000))
+        result.failures.append((unittest.TestCase(), "f" * 10_000))
+
+        assert repr(result) == "<unittest.result.TestResult run=5 errors=1 failures=1>"
+
+
+class TestIsolatedAsyncioFinalizer:
+    """__del__ shuts a loop down only when debug() left one open."""
+
+    @staticmethod
+    def _shutdowns(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+        import asyncio.runners
+
+        shutdowns: list[Any] = []
+        original = internal(asyncio.runners, "_cancel_all_tasks")
+
+        def cancel(loop: Any) -> None:
+            shutdowns.append(loop)
+            original(loop)
+
+        # Runner.close() calls this once per loop it really shuts down.
+        monkeypatch.setattr(asyncio.runners, "_cancel_all_tasks", cancel)
+        return shutdowns
+
+    def test_run_leaves_the_finalizer_nothing_to_do(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        shutdowns = self._shutdowns(monkeypatch)
+        loops: list[Any] = []
+
+        class Case(unittest.IsolatedAsyncioTestCase):
+            async def test_a(self) -> None:
+                import asyncio
+
+                loops.append(asyncio.get_running_loop())
+
+        case = Case("test_a")
+        case.run(unittest.TestResult())
+        assert shutdowns == loops
+        assert len(shutdowns) == 1
+
+        case.__del__()
+        assert len(shutdowns) == 1
+
+    def test_debug_leaves_a_failing_tests_loop_to_the_finalizer(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        shutdowns = self._shutdowns(monkeypatch)
+        loops: list[Any] = []
+
+        class Case(unittest.IsolatedAsyncioTestCase):
+            async def test_a(self) -> None:
+                import asyncio
+
+                loops.append(asyncio.get_running_loop())
+                raise ValueError("left open")
+
+        case = Case("test_a")
+        with pytest.raises(ValueError, match="left open"):
+            case.debug()
+        assert shutdowns == []
+        assert not loops[0].is_closed()
+
+        case.__del__()
+        assert shutdowns == loops
+        assert loops[0].is_closed()
+
+
+class TestMockAttributeProtocol:
+    """Setting, deleting, listing and rendering a mock's attributes."""
+
+    @staticmethod
+    def _chain(depth: int) -> tuple[Any, list[Any]]:
+        """A chain whose class counts reads of the link to the parent."""
+        reads: list[Any] = []
+
+        class Counted(unittest.mock.Mock):
+            @property
+            def _mock_new_parent(self) -> Any:
+                reads.append(self)
+                return self.__dict__["_mock_new_parent"]
+
+        leaf: Any = Counted()
+        for _ in range(depth):
+            leaf = leaf.link
+        reads.clear()
+        return leaf, reads
+
+    @pytest.mark.parametrize("depth", [1, 10, 100])
+    def test_repr_walks_every_ancestor_once(self, depth: int) -> None:
+        leaf, reads = self._chain(depth)
+
+        text = repr(leaf)
+
+        assert len(reads) == depth + 1
+        assert f"name='mock{'.link' * depth}'" in text
+
+    @pytest.mark.parametrize("depth", [1, 10, 100])
+    def test_only_an_unnamed_mock_walks_the_ancestors_when_assigned(self, depth: int) -> None:
+        leaf, reads = self._chain(depth)
+
+        leaf.plain = 1
+        leaf.named = unittest.mock.Mock(name="named")
+        assert reads == []
+
+        leaf.adopted = unittest.mock.Mock()
+        assert len(reads) == depth + 1
+
+        leaf.adopted(3)
+        assert leaf.mock_calls == [unittest.mock.call.adopted(3)]
+
+    def test_a_mock_is_not_adopted_by_its_own_descendant(self) -> None:
+        root = unittest.mock.Mock()
+        leaf = root.link.link
+        leaf.back = root
+
+        root(1)
+
+        assert leaf.back is root
+        assert leaf.mock_calls == []
+
+    def test_spec_set_scans_the_names_and_spec_only_for_a_magic_method(self) -> None:
+        class Name(str):  # noqa: FURB189 - the counter is the subject
+            comparisons = 0
+
+            def __eq__(self, other: object) -> bool:
+                Name.comparisons += 1
+                return str.__eq__(self, other)
+
+            __hash__ = str.__hash__
+
+        names = [Name(f"n{index}") for index in range(300)]
+        strict = unittest.mock.Mock(spec_set=names)
+        loose = unittest.mock.Mock(spec=names)
+
+        Name.comparisons = 0
+        loose.n299 = 1
+        assert Name.comparisons == 0
+
+        strict.n299 = 1
+        assert Name.comparisons == 300
+
+        with pytest.raises(AttributeError):
+            strict.absent = 1
+
+        magic = unittest.mock.Mock(spec=[*names, "__len__"])
+        Name.comparisons = 0
+        magic.__len__ = lambda self: 5
+        assert Name.comparisons == 300
+
+    def test_a_magic_method_reaches_one_mock_only(self) -> None:
+        first, second = unittest.mock.Mock(), unittest.mock.Mock()
+        first.__len__ = lambda self: 5
+
+        assert len(first) == 5
+        with pytest.raises(TypeError):
+            len(second)
+        for refused in ("__init__", "__getattr__", "__setattr__", "__del__"):
+            with pytest.raises(AttributeError, match="unsupported magic"):
+                setattr(first, refused, lambda self: None)
+
+    def test_a_deleted_name_is_not_rebuilt_until_it_is_assigned(self) -> None:
+        mock = unittest.mock.Mock()
+        assert mock.name_a is not None
+
+        for name in ("name_a", "never_touched"):
+            delattr(mock, name)
+            with pytest.raises(AttributeError):
+                getattr(mock, name)
+            with pytest.raises(AttributeError):
+                delattr(mock, name)
+            assert name not in dir(mock)
+
+            setattr(mock, name, 3)
+            assert getattr(mock, name) == 3
+
+    def test_deleting_does_not_scan_the_spec(self) -> None:
+        class Refusing(list):  # noqa: FURB189 - the refusal is the subject
+            def __contains__(self, item: object) -> bool:
+                raise AssertionError("the spec was scanned")
+
+        mock = unittest.mock.Mock(spec_set=["present"])
+        mock.__dict__["_mock_methods"] = Refusing(["present"])
+        with pytest.raises(AssertionError, match="was scanned"):
+            mock.present = 1
+
+        del mock.present
+
+    def test_dir_lists_children_and_assigned_attributes(self) -> None:
+        mock = unittest.mock.Mock()
+        assert mock.child.grandchild is not None
+        mock.assigned = 1
+        for index in range(50):
+            delattr(mock, f"deleted{index}")
+
+        assert {"child", "assigned"} <= set(dir(mock))
+        assert "grandchild" not in dir(mock)
+        # A deleted name keeps an entry for dir() to pass over.
+        assert "deleted7" not in dir(mock)
+        assert len(internal(mock, "_mock_children")) == 51
+
+    def test_the_non_callable_mock_defines_no_call(self) -> None:
+        mock: Any = unittest.mock.NonCallableMock()
+
+        assert not callable(mock)
+        with pytest.raises(TypeError, match="not callable"):
+            mock()
+
+
+class TestACallsRecordsShareItsArguments:
+    """Every record of one call holds the same tuple and the same dictionary."""
+
+    def test_every_ancestor_refers_to_the_same_arguments(self) -> None:
+        nodes: list[Any] = [unittest.mock.Mock()]
+        for _ in range(5):
+            nodes.append(nodes[-1].link)
+        payload = [1]
+        nodes[-1](payload, key=payload)
+
+        args, kwargs = nodes[-1].call_args
+        for node in nodes:
+            assert node.mock_calls[0].args is args
+            assert node.mock_calls[0].kwargs is kwargs
+        for node in nodes[:-1]:
+            assert node.method_calls[0].args is args
+            assert node.method_calls[0].kwargs is kwargs
+        assert nodes[-1].call_args_list[0].args is args
+        assert nodes[-1].call_args_list[0].kwargs is kwargs
+        assert args[0] is payload
+        assert kwargs["key"] is payload
+
+        payload.append(2)
+        assert nodes[0].mock_calls == [
+            unittest.mock.call.link.link.link.link.link([1, 2], key=[1, 2])
+        ]
+
+    @pytest.mark.timing
+    @pytest.mark.parametrize("keyword", [False, True])
+    def test_the_cost_of_a_call_follows_its_argument_count(self, keyword: bool) -> None:
+        """64x the arguments: linear predicts at most 64, quadratic 4,096."""
+
+        def cost(count: int) -> float:
+            mock = unittest.mock.Mock(return_value=None)
+            args = () if keyword else tuple(range(2_000, 2_000 + count))
+            kwargs = {f"k{index}": index for index in range(count)} if keyword else {}
+
+            def burst() -> None:
+                for _ in range(20):
+                    mock(*args, **kwargs)
+
+            return timed(burst, repeats=5)
+
+        ratio = cost(64_000) / cost(1_000)
+
+        assert 8 < ratio < 600, f"64x the arguments cost x{ratio:.1f}"
+
+    def test_the_default_return_value_is_built_when_a_call_first_needs_it(self) -> None:
+        mock = unittest.mock.Mock(side_effect=[1, unittest.mock.DEFAULT, unittest.mock.DEFAULT])
+
+        assert mock() == 1
+        assert mock._mock_return_value is unittest.mock.DEFAULT
+
+        returned = mock()
+        assert isinstance(returned, unittest.mock.Mock)
+        assert mock._mock_return_value is returned
+        assert mock() is returned
+
+    @pytest.mark.parametrize("option", ["side_effect", "wraps"])
+    def test_delegated_work_runs_on_top_of_the_recording(self, option: str) -> None:
+        reached: list[int] = []
+        mock = unittest.mock.Mock(**{option: reached.append})
+
+        mock(1)
+        mock(2)
+
+        assert reached == [1, 2]
+        assert mock.call_count == 2
+
+    def test_magic_methods_are_recorded_calls(self) -> None:
+        parent = unittest.mock.MagicMock()
+        mock = parent.child
+        assert "__len__" not in mock._mock_children
+
+        for _ in range(3):
+            assert len(mock) == 0
+        assert bool(mock)
+        assert list(iter(mock)) == []
+
+        call = unittest.mock.call
+        assert "__len__" in mock._mock_children
+        assert mock.mock_calls == [
+            call.__len__(),
+            call.__len__(),
+            call.__len__(),
+            call.__bool__(),
+            call.__iter__(),
+        ]
+        assert len(parent.mock_calls) == 5
+
+    def test_a_property_mock_is_called_through_the_class_and_survives_assignment(self) -> None:
+        holder = unittest.mock.PropertyMock(return_value=7)
+
+        class Target:
+            value: Any = holder
+
+        instance = Target()
+        assert holder.mock_calls == []
+
+        assert Target.value == 7
+        instance.value = 9
+        assert instance.value == 7
+
+        call = unittest.mock.call
+        assert holder.mock_calls == [call(), call(9), call()]
+
+
+class TestCallComparison:
+    """== on two calls reads the arguments, and parents only when both have them.
+
+    The page names the operator alone: `call.__eq__` is not the comparison but
+    another chained call, which the last test pins.
+    """
+
+    @staticmethod
+    def _chained(argument: Any, depth: int) -> Any:
+        chained = unittest.mock.call
+        for _ in range(depth):
+            chained = chained.link(argument)
+        return chained
+
+    @pytest.mark.parametrize("depth", [1, 10, 50])
+    def test_chained_calls_compare_every_parent(self, depth: int) -> None:
+        left = self._chained(UnhashableCounted(1), depth)
+        right = self._chained(UnhashableCounted(1), depth)
+        UnhashableCounted.comparisons = 0
+
+        assert left == right
+        assert UnhashableCounted.comparisons == depth
+
+        # Each parent's name spells the whole path above it, so the names a
+        # comparison reads over the chain total a triangular sum.
+        called = left.call_list()
+        assert [name for name, _, _ in called] == [
+            "().".join(["link"] * hops) for hops in range(1, depth + 1)
+        ]
+
+    def test_a_recorded_call_has_no_parents_to_compare(self) -> None:
+        mock = unittest.mock.Mock()
+        mock.link(0).link(UnhashableCounted(1))
+        chained = unittest.mock.call.link(5).link(UnhashableCounted(1))
+        UnhashableCounted.comparisons = 0
+
+        # The recorded name carries the path, and the parent's differing
+        # argument goes unseen.
+        assert mock.mock_calls[-1] == chained
+        assert UnhashableCounted.comparisons == 1
+
+    def test_any_equals_everything_through_its_own_method(self) -> None:
+        assert unittest.mock.ANY == object()
+        assert not (unittest.mock.ANY != object())
+
+    def test_a_dunder_read_off_call_is_another_call(self) -> None:
+        operand = unittest.mock.call(2)
+        spelled: Any = unittest.mock.call(1).__eq__(operand)
+
+        assert type(spelled) is type(unittest.mock.call)
+        # Compared as a plain tuple: a call's own == ignores some names.
+        assert tuple(spelled) == ("().__eq__", (operand,), {})
 
 
 class TestVersionBoundaries:
