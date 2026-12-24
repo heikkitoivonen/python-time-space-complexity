@@ -3,7 +3,7 @@
 The page prices the bytes `read()`, `write()` and `writeall()` move and
 counts every other call as a fixed number of system calls; waiting for the
 device is outside every bound. The module exists on Python 3.11 and 3.12, and
-the uv-installed 3.11.17 and 3.12.14 builds have it, but this machine
+the uv-installed 3.11.18 and 3.12.16 builds have it, but this machine
 has no OSS device, and `open()` raises unless its file answers the
 `SNDCTL_DSP_GETFMTS` ioctl. So an audio device object cannot be made here,
 and everything about one is read from `Modules/ossaudiodev.c`. A mixer can be
@@ -12,7 +12,7 @@ the module checks before it reaches the device is run against the real module
 through that. Tests touching the real module take the `ossaudiodev` fixture,
 which skips from 3.13 and off Linux and FreeBSD; run them with one of those
 interpreters. The C file
-differs between v3.11.14 and v3.12.12 in `setparameters()` parsing `strict`
+differs between v3.11.18 and v3.12.16 in `setparameters()` parsing `strict`
 as a truth value from 3.12 rather than an `int`, and in changes that move no
 bound.
 
@@ -34,8 +34,11 @@ Measurement scope:
   `OSSAudioError` on that same file, so those checks precede the ioctl;
   `get(SOUND_MIXER_NRDEVICES)` passes the check and raises `OSError`.
   After `close()`, a second `close()` returns `None`, and `fileno()` and every
-  control call raise `ValueError`; a `with` block returns the mixer itself
-  and closes it on exit.
+  control call raise `ValueError`; a `with` block returns the mixer itself,
+  closes it on exit and lets an exception from the block through. A closed
+  mixer enters a `with` block, and its first control call raises
+  `ValueError`. `close()` returns `None` when its system call fails, seen by
+  closing the descriptor first in a subprocess.
 * `OSSAudioError` is `error`, an `Exception` and not an `OSError`.
   `control_labels` and `control_names` each have `SOUND_MIXER_NRDEVICES`
   entries, and `control_names[SOUND_MIXER_PCM]` is `'pcm'`. The `AFMT_*`,
@@ -55,7 +58,7 @@ Measurement scope:
   in samples, as the source does. It shows that each block's own Python is
   sound; it says nothing about a device.
 
-Not settled here (source-only, `Modules/ossaudiodev.c` at v3.12.12, or the
+Not settled here (source-only, `Modules/ossaudiodev.c` at v3.12.16, or the
 official documentation where the driver decides):
 
 * `read(size)` allocates a `size`-byte object before one `read()` system
@@ -77,9 +80,13 @@ official documentation where the driver decides):
   ioctl, and falls back to `/dev/dsp` without `AUDIODEV`; `openmixer()` falls
   back to `/dev/mixer` without `MIXERDEV`. Neither default is opened here,
   as a machine with an OSS device would open it. The audio device's
-  `close()` is idempotent, its `__exit__` calls it, and `fileno()` and every
+  `close()` is idempotent and ignores a failed system call, and `fileno()` and every
   ioctl or transfer method check the descriptor first and raise
-  `ValueError`; `closed`, `name` and `mode` are read-only.
+  `ValueError`; `closed`, `name` and `mode` are read-only. Both device types
+  put the same two C functions behind `__enter__` and `__exit__`: the first
+  returns the object without checking the descriptor, the second calls
+  `close()` and returns `None`. The mixer's `with` tests run that code; only
+  the `close()` it reaches is the mixer's own.
 * What waiting costs, that `sync()` returns once the buffer has played and
   that `close()` waits for it too, that `reset()` discards what is buffered,
   that `post()` tells the driver a pause is likely, that a write within `obuffree()` does not wait, that `nonblock()` cannot
@@ -92,10 +99,10 @@ official documentation where the driver decides):
   FreeBSD, and the tests that touch it skip elsewhere. `configure.ac` builds
   it wherever an OSS `soundcard.h` is found, except on macOS; that is a build
   fact, not run. The page-scoped audit run on
-  3.12.14 reports no missing names. Its device members are listed as
-  unresolved because the two device types are not module attributes, and
-  `control_labels` and `control_names` as needing classification because
-  the official inventory omits them; the page prices all of them. The 3.13
+  3.11.18 and 3.12.16 reports no missing or unresolved names. It lists
+  `control_labels` and `control_names`, which the page prices, and `flush()`
+  and `getptr()` as needing classification because the official inventory
+  omits them. The 3.13
   and later inventories have no `ossaudiodev` names.
 """
 
@@ -345,7 +352,7 @@ class TestOpen:
 
 
 class TestOpenMixer:
-    """`ossaudiodev.openmixer(device=None)` | O(1): any readable and writable
+    """`ossaudiodev.openmixer([device])` | O(1): any readable and writable
     file opens; the first control call is what fails on a non-mixer."""
 
     def test_a_non_mixer_opens_and_fails_at_the_first_control(self, mixer: Any) -> None:
@@ -414,9 +421,9 @@ class TestMixerChecksBeforeTheDevice:
 
 
 class TestClosingTheMixer:
-    """`oss_mixer_device.close()`: a second call does nothing, a `with` block
-    calls it, and `fileno()` and every control call then raise
-    `ValueError`."""
+    """`oss_mixer_device.close()`, `__enter__()` and `__exit__()`: a second
+    `close()` does nothing, a `with` block closes the mixer, and `fileno()`
+    and every control call then raise `ValueError`."""
 
     def test_close_is_idempotent_and_later_calls_raise(self, ossaudiodev: Any) -> None:
         mixer = ossaudiodev.openmixer(os.devnull)
@@ -442,6 +449,50 @@ class TestClosingTheMixer:
             assert mixer.fileno() >= 0
         with pytest.raises(ValueError):
             mixer.fileno()
+
+    def test_a_with_block_closes_it_and_lets_an_exception_through(self, ossaudiodev: Any) -> None:
+        mixer = ossaudiodev.openmixer(os.devnull)
+        raised = KeyError("from the block")
+        with pytest.raises(KeyError) as caught:
+            with mixer:
+                raise raised
+        assert caught.value is raised
+        with pytest.raises(ValueError, match="closed OSS device"):
+            mixer.fileno()
+
+    def test_a_closed_mixer_enters_and_fails_at_the_first_call(self, ossaudiodev: Any) -> None:
+        mixer = ossaudiodev.openmixer(os.devnull)
+        mixer.close()
+        with mixer as entered:
+            assert entered is mixer
+            with pytest.raises(ValueError, match="closed OSS device"):
+                mixer.controls()
+        assert mixer.__exit__(None, None, None) is None
+
+    def test_close_ignores_a_failed_system_call(self, ossaudiodev: Any) -> None:
+        """In a subprocess, so that no other thread can take the descriptor
+        number between the two closes."""
+        source = (
+            "import os, ossaudiodev\n"
+            "mixer = ossaudiodev.openmixer(os.devnull)\n"
+            "fd = mixer.fileno()\n"
+            "os.close(fd)\n"
+            "try:\n"
+            "    os.close(fd)\n"
+            "except OSError:\n"
+            "    print('closing it again fails')\n"
+            "print(mixer.close())\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-W", "ignore::DeprecationWarning", "-c", source],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.splitlines() == ["closing it again fails", "None"]
 
 
 class TestConstantsAndExceptions:

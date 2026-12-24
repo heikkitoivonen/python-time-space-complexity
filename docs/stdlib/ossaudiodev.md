@@ -43,7 +43,8 @@ sample width times the channel count to get bytes.
 | `oss_audio_device.reset()` | O(1) | O(1) | Stops at once, discarding what is buffered |
 | `oss_audio_device.post()` | O(1) | O(1) | Tells the driver a pause in output is likely |
 | `oss_audio_device.fileno()` | O(1) | O(1) | |
-| `oss_audio_device.close()` | O(1) | O(1) | Waits for buffered playback to finish, as `sync()` does. A second call does nothing; a `with` block calls it on exit. `fileno()` and every device call then raise `ValueError` |
+| `with dsp:`, `oss_audio_device.__enter__()` | O(1) | O(1) | Returns the device itself. A closed device enters too, and raises at the first device call in the block |
+| `oss_audio_device.close()`, `oss_audio_device.__exit__(*args)` | O(1) | O(1) | Waits for buffered playback to finish, as `sync()` does. A second call does nothing. Leaving a `with` block calls `close()` and does not suppress an exception. `fileno()` and every device call then raise `ValueError` |
 | `oss_audio_device.closed`, `oss_audio_device.name`, `oss_audio_device.mode` | O(1) | O(1) | Read-only |
 
 ### oss_mixer_device
@@ -55,13 +56,14 @@ sample width times the channel count to get bytes.
 | `oss_mixer_device.set(control, (left, right))` | O(1) | O(1) | Returns the volume as set. A control number `get()` rejects, or a volume outside 0 to 100, raises `OSSAudioError` |
 | `oss_mixer_device.get_recsrc()`, `oss_mixer_device.set_recsrc(bitmask)` | O(1) | O(1) | Bitmask of the controls recording now; `set_recsrc()` returns the new one |
 | `oss_mixer_device.fileno()` | O(1) | O(1) | |
-| `oss_mixer_device.close()` | O(1) | O(1) | A second call does nothing; a `with` block calls it on exit. `fileno()` and every device call then raise `ValueError` |
+| `with mixer:`, `oss_mixer_device.__enter__()` | O(1) | O(1) | Returns the device itself. A closed device enters too, and raises at the first device call in the block |
+| `oss_mixer_device.close()`, `oss_mixer_device.__exit__(*args)` | O(1) | O(1) | A second call does nothing. Leaving a `with` block calls `close()` and does not suppress an exception. `fileno()` and every device call then raise `ValueError` |
 
 ### Constants and exceptions
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `ossaudiodev.OSSAudioError`, `ossaudiodev.error` | O(1) | O(1) | One class under two names, raised for a bad `open()` mode, a mixer control number or volume out of range, and a `strict` mismatch in `setparameters()`; failed system calls raise `OSError` |
+| `ossaudiodev.OSSAudioError`, `ossaudiodev.error` | O(1) | O(1) | One class under two names, raised for a bad `open()` mode, a mixer control number or volume out of range, and a `strict` mismatch in `setparameters()`; a failed system call raises `OSError`, except in `close()`, which ignores it |
 | `ossaudiodev.control_labels`, `ossaudiodev.control_names` | O(1) | O(1) | Lists indexed by control number, one entry per control |
 | `ossaudiodev.AFMT_*`, `ossaudiodev.SOUND_MIXER_*`, `ossaudiodev.SNDCTL_*` | O(1) | O(1) | Integer constants from the system's `soundcard.h`: sample formats, mixer control numbers, and raw `ioctl` requests |
 
