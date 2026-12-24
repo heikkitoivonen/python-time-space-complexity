@@ -101,17 +101,21 @@ Measurement scope:
 * From 3.12 `__subclasshook__` on `Traversable`, `PackageMetadata` and
   `SimplePath`, over MROs 10 and 200 classes deep with every member at the
   far end, reads each class's dictionary once per member and the defining
-  class's twice, counted by a metaclass property; on 3.11 it raises
-  `TypeError`. A counting stand-in for `issubclass` in `typing` sees one
-  `issubclass(C, Generic)` per member and class lacking it from 3.14 and
+  class's twice, counted by a metaclass property. Over the same depths it
+  adds an empty `__annotations__` to each of the 10 and 200 classes lacking
+  the members on 3.12 and 3.13, and no name to any class from 3.14; an
+  existing `__annotations__` is kept. On 3.11 it reads no class's dictionary,
+  and raises `TypeError` when called from a function and returns
+  `NotImplemented` from the top level of a script. A counting stand-in for
+  `issubclass` in `typing` sees one `issubclass(C, Generic)` per member and class lacking it from 3.14 and
   none on 3.12 and 3.13; that each walks the MRO of `C`, the second factor
   of L, is `is_subtype_with_mro` in Objects/typeobject.c. Unasserted, the
   hook over MROs 300 and 3,000 deep costs 50x or more on 3.14 and near 11x
   on 3.12.
-  The intermediate classes have no annotations: on 3.12 and 3.13 one that
-  annotates a member without assigning it takes that walk as well, which
-  the page does not price. `issubclass()` against each
-  protocol, and `isinstance()` against the two metadata ones, raise
+  Where each of those classes annotates every member without assigning it,
+  the count is one per member and class on 3.12 and 3.13 too.
+  `issubclass()` against each protocol, and `isinstance()` against the two
+  metadata ones, raise
   `TypeError` on every version, as does subscripting `Traversable` and
   `PackageMetadata`. `Traversable`'s `/` is one `joinpath()` call.
 * From 3.15 the `discover()` defaults return `()`. `FileFinder.discover()`
@@ -2039,9 +2043,11 @@ class TestNamespacePackageResources:
 
 
 class TestProtocolMachinery:
-    """`__subclasshook__(C)` | O(L), and the checks and subscriptions the
-    protocols refuse. Every member is supplied by the class at the far end of
-    the MRO, so each is looked for in all of them."""
+    """`__subclasshook__(C)` | O(L), O(L²) from 3.14, the annotations its
+    search leaves behind on 3.12 and 3.13, and the checks and subscriptions the
+    protocols refuse.
+    Every member is supplied by the class at the far end of the MRO, so each is
+    looked for in all of them."""
 
     PROTOCOLS: tuple[Any, ...] = (
         resources_abc.Traversable,
@@ -2050,40 +2056,43 @@ class TestProtocolMachinery:
     )
 
     @staticmethod
-    def _chain(protocol: Any, depth: int) -> tuple[type, list[None]]:
-        """A `depth`-deep chain whose root has the members, counting MRO visits."""
-        visits: list[None] = []
+    def _chain(protocol: Any, depth: int, annotated: bool = False) -> tuple[type, list[type]]:
+        """A `depth`-deep chain whose root has the members, and the classes whose
+        `__dict__` is read; `annotated` classes annotate the members they lack."""
+        visits: list[type] = []
 
         class Meta(type):
             @property
             def __dict__(cls) -> Any:  # type: ignore[override]
-                visits.append(None)
+                visits.append(cls)
                 return type.__dict__["__dict__"].__get__(cls)
 
-        members = {name: (lambda self: None) for name in protocol.__protocol_attrs__}
+        # 3.11 keeps no list of the members
+        names = getattr(protocol, "__protocol_attrs__", ())
+        members = {name: (lambda self: None) for name in names}
         cls: type = Meta("Root", (), members)
         for _ in range(depth):
-            cls = Meta("Sub", (cls,), {})
+            body = {"__annotations__": dict.fromkeys(names, int)} if annotated else {}
+            cls = Meta("Sub", (cls,), body)
         return cls, visits
 
     @pytest.mark.skipif(sys.version_info < (3, 12), reason="version: the 3.11 hook raises")
     @pytest.mark.parametrize("protocol", PROTOCOLS)
     def test_the_hook_walks_the_mro_once_per_member(self, protocol: Any) -> None:
-        counts: dict[int, int] = {}
+        members = len(protocol.__protocol_attrs__)
         for depth in (10, 200):
             cls, visits = self._chain(protocol, depth)
             visits.clear()
             assert protocol.__subclasshook__(cls) is True
-            counts[depth] = len(visits)
 
-        members = len(protocol.__protocol_attrs__)
-        # One read in each class that lacks a member and two in the one that has it
-        assert counts == {depth: members * (depth + 2) for depth in counts}, counts
+            # One read in each class that lacks a member and two in the one that has it
+            reads = [visits.count(base) for base in cls.__mro__]
+            assert reads == [members] * depth + [2 * members, 0]
         assert protocol.__subclasshook__(object) is NotImplemented
 
     @pytest.mark.skipif(sys.version_info < (3, 12), reason="version: the 3.11 hook raises")
     @pytest.mark.parametrize("protocol", PROTOCOLS)
-    def test_a_class_lacking_a_member_costs_a_subclass_test_from_3_14(
+    def test_a_class_lacking_or_annotating_a_member_can_cost_a_subclass_test(
         self, protocol: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         tested: list[Any] = []
@@ -2101,11 +2110,63 @@ class TestProtocolMachinery:
             expected = members * depth if sys.version_info >= (3, 14) else 0
             assert tested == [(cls, typing.Generic)] * expected, len(tested)
 
-    @pytest.mark.skipif(sys.version_info >= (3, 12), reason="version: only the 3.11 hook raises")
+            cls, _ = self._chain(protocol, depth, annotated=True)
+            tested.clear()
+            assert protocol.__subclasshook__(cls) is True
+            assert tested == [(cls, typing.Generic)] * (members * depth), len(tested)
+
+    @pytest.mark.skipif(
+        sys.version_info < (3, 12), reason="version: the 3.11 hook searches nothing"
+    )
     @pytest.mark.parametrize("protocol", PROTOCOLS)
-    def test_the_311_hook_raises(self, protocol: Any) -> None:
+    def test_the_search_leaves_annotations_on_3_12_and_3_13(self, protocol: Any) -> None:
+        for depth in (10, 200):
+            cls, _ = self._chain(protocol, depth)
+            before = [set(vars(base)) for base in cls.__mro__]
+            assert protocol.__subclasshook__(cls) is True
+            added = [
+                set(vars(base)) - names for base, names in zip(cls.__mro__, before, strict=True)
+            ]
+
+            # The root has every member and `object` is not reached
+            left = {"__annotations__"} if sys.version_info < (3, 14) else set()
+            assert added == [left] * depth + [set(), set()]
+            if left:
+                stored = [vars(base)["__annotations__"] for base in cls.__mro__[:depth]]
+                assert stored == [{}] * depth
+                assert len({id(annotations) for annotations in stored}) == depth
+
+    @pytest.mark.skipif(
+        sys.version_info < (3, 12), reason="version: the 3.11 hook searches nothing"
+    )
+    @pytest.mark.parametrize("protocol", PROTOCOLS)
+    def test_the_search_keeps_existing_annotations(self, protocol: Any) -> None:
+        root, _ = self._chain(protocol, 0)
+        annotations = {"unrelated": int}
+        cls: Any = type(root)("Sub", (root,), {"__annotations__": annotations})
+
+        assert protocol.__subclasshook__(cls) is True
+        assert cls.__annotations__ is annotations
+        assert annotations == {"unrelated": int}
+
+    @pytest.mark.skipif(sys.version_info >= (3, 12), reason="version: later hooks search the MRO")
+    @pytest.mark.parametrize("protocol", PROTOCOLS)
+    def test_the_311_hook_searches_nothing(self, protocol: Any) -> None:
+        cls, visits = self._chain(protocol, 10)
+        visits.clear()
         with pytest.raises(TypeError, match="[Pp]rotocols"):
-            protocol.__subclasshook__(object)
+            protocol.__subclasshook__(cls)
+        assert visits == []
+
+        # At the top level of a script the hook's caller has no caller of its own
+        script = (
+            f"from {protocol.__module__} import {protocol.__name__} as protocol\n"
+            "print(protocol.__subclasshook__(int))\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True, check=True
+        )
+        assert result.stdout.strip() == "NotImplemented"
 
     def test_the_checks_each_protocol_refuses(self) -> None:
         with pytest.raises(TypeError, match="non-method members"):
