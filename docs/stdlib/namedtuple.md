@@ -6,7 +6,8 @@ tuples with no per-instance `__dict__`, so they cost what a tuple of the same le
 
 `f` is the fields of a named tuple class, `k` is the keyword arguments in one call, and `n` is the
 items an iterable yields. Field names and values are priced at O(1) each: a value's own `repr`,
-comparison or hash is the caller's cost, not the class's. Bounds are for calls that succeed.
+comparison, hash or pickling is the caller's cost, not the class's. Bounds are for calls that
+succeed.
 
 ## Complexity Reference
 
@@ -32,8 +33,9 @@ comparison or hash is the caller's cost, not the class's. Bounds are for calls t
 | `p[i]`, `len(p)` | O(1) | O(1) | Plain tuple operations |
 | Iterating `p` | O(f) | O(1) | Plain tuple iteration |
 | Unpacking `x, y = p` | O(f) | O(f) | One reference per target |
-| `p == q`, `p < q`, `hash(p)` | O(f) | O(1) | Tuple semantics: field names and the class are not compared, so a named tuple equals a plain tuple with the same items |
-| `repr(p)` | O(f) | O(f) | `Point(x=1, y=2)`, plus each value's own `repr` |
+| `p == q`, `p < q` | O(f) | O(1) | Tuple semantics: field names and the class are not compared, so a named tuple equals a plain tuple with the same items |
+| `hash(p)` | O(f) first call; O(1) after it on 3.14+ | O(1) | The tuple's hash; 3.11-3.13 recompute it on every call |
+| `repr(p)`, `Point.__repr__()` | O(f) | O(f) | `Point(x=1, y=2)`, plus each value's own `repr` |
 
 ### Methods and Class Attributes
 
@@ -41,8 +43,9 @@ comparison or hash is the caller's cost, not the class's. Bounds are for calls t
 |-----------|------|-------|-------|
 | `p._asdict()` | O(f) | O(f) | A new `dict` on every call |
 | `p._replace(**kwargs)` | O(f) | O(f) | A new instance with every field copied, however few change |
-| `copy.replace(p, **kwargs)` | O(f) | O(f) | Python 3.13+; calls `_replace()` |
-| `copy.copy(p)` | O(f) | O(f) | Builds a new instance, where a plain tuple is returned as is |
+| `copy.replace(p, **kwargs)`, `Point.__replace__(**kwargs)` | O(f) | O(f) | Python 3.13+; `__replace__()` is the same function as `_replace()` |
+| `copy.copy(p)`, `Point.__getnewargs__()` | O(f) | O(f) | `__getnewargs__()` returns the items as a plain tuple, and the copy is a new instance built from them; copying a plain tuple returns it as is |
+| `pickle.dumps(p)` | O(f) | O(f) | Stores the items and a reference to the class, which must be bound to its `typename` in its module |
 | `Point._fields` | O(1) | O(1) | The class's tuple of field names, not a copy |
 | `Point._field_defaults` | O(1) | O(1) | The class's dict of field name to default, not a copy |
 | `Point.__match_args__` | O(1) | O(1) | The field names, so `case Point(x, y)` matches by position |
@@ -168,6 +171,38 @@ else:
     raise AssertionError('an unknown field was replaced')
 ```
 
+### Copying and Pickling
+
+`copy.copy()`, and `pickle` from protocol 2 up, take the items from `__getnewargs__()` and build
+the new instance from them. A pickle names the class instead of describing it, so pickling raises
+`PicklingError` unless the class's module holds that class under its `typename`.
+
+```python
+import copy
+import pickle
+from collections import namedtuple
+
+Point = namedtuple('Point', ['x', 'y'])
+p = Point(3, 4)
+
+items = p.__getnewargs__()  # O(f) - a plain tuple
+assert type(items) is tuple and items == (3, 4)
+
+duplicate = copy.copy(p)  # O(f) - a new instance
+assert duplicate == p and duplicate is not p
+
+restored = pickle.loads(pickle.dumps(p))  # O(f) each way
+assert restored == p and type(restored) is Point
+
+Renamed = namedtuple('Coordinate', ['x', 'y'])
+try:
+    pickle.dumps(Renamed(3, 4))
+except pickle.PicklingError as error:
+    assert 'Coordinate' in str(error)
+else:
+    raise AssertionError('a class missing under its typename was pickled')
+```
+
 ## Pattern Matching
 
 `__match_args__` is the field names, so a class pattern can match a named tuple positionally.
@@ -231,6 +266,7 @@ assert sum(float(row.score) for row in rows) == 17.5  # O(n)
 
 - **Python 3.7+**: Added the `defaults` parameter and `_field_defaults`
 - **Python 3.13+**: `copy.replace()` works on named tuples, and `_replace()` with an unknown field raises `TypeError` instead of `ValueError`
+- **Python 3.14+**: `hash(p)` keeps its result in the instance, so repeat calls are O(1)
 
 ## Related Modules
 
@@ -238,3 +274,4 @@ assert sum(float(row.score) for row in rows) == 17.5  # O(n)
 - **[dataclasses](dataclasses.md)** - records with methods, mutable fields and per-field options
 - **[tuple](../builtins/tuple.md)** - the operations every named tuple inherits
 - **[copy](copy.md)** - `copy.replace()` and what copying a record costs
+- **[pickle](pickle.md)** - protocols, and what pickling the values costs

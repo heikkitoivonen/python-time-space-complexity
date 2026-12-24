@@ -5,7 +5,7 @@ plain tuples of f items. Space and identity rows are settled by observation -
 which object an attribute returns, how big an instance is, whether a call
 builds something new - and need no tolerance. Timing is used only where the
 growth class itself is the claim: class creation, keyword construction, field
-access and `_replace()`.
+access, `_replace()`, and the repr, copy and pickle of an instance.
 
 Measurement scope:
 
@@ -15,7 +15,13 @@ Measurement scope:
   the 100x a quadratic factory would give.
 * An instance of a two-field and a 10,000-field class has the `sys.getsizeof`
   of a plain tuple of the same items, no `__dict__`, and is smaller than the
-  dict of the same fields. Equality and hashing match the plain tuple's.
+  dict of the same fields. Equality and hashing match the plain tuple's. Two
+  hashes of one two-item instance make two item `__hash__` calls in total on
+  3.14 and later and four before; hashing a second instance of the same items
+  makes two more.
+* `__repr__`, `__getnewargs__` and, from 3.13, `__replace__` are in the
+  generated class's own namespace. The repr of a 10,000-field instance names
+  every field.
 * Keyword construction is timed with every field passed by name at 1,000 and
   8,000 fields: the 8x step costs over 25x (quadratic predicts 64x, linear
   8x), while positional construction over the same sizes costs under 25x. The
@@ -31,34 +37,43 @@ Measurement scope:
   every access.
 * `_make()` is observed to drain a generator of n items before raising
   `TypeError` for a length other than f. `copy.copy()` returns a new instance
-  for a named tuple and the same object for a plain tuple. `copy.replace()`
+  for a named tuple and the same object for a plain tuple. `copy.replace()`,
+  which returns what `__replace__`, the `_replace` function itself, builds,
   and the `_replace()` exception type are guarded on `sys.version_info` at
   3.13.
+* `__getnewargs__()` returns a plain tuple of all 10,000 items. A replacement
+  that records its calls and returns other items shows `copy.copy()` and every
+  pickle protocol from 2 build the new instance from what it returns, and
+  protocols 0 and 1 do not call it. An instance of a class its module does
+  not hold under its `typename` raises `PicklingError` at every protocol.
+* `repr()`, `__getnewargs__()`, `copy.copy()`, `pickle.dumps()` and
+  `pickle.loads()` are each timed at 1,000 and 8,000 fields of int values: the
+  8x step costs under 25x, where a quadratic predicts 64x.
 * Every fenced Python block runs in its own subprocess, and a mutated
   assertion in one of them is asserted to fail.
 
 Not settled here:
 
-* The O(f) upper bounds for `_asdict()`, `_replace()`, `repr()` and
-  positional construction, and the O(n) of `_make()`, are read from
-  Lib/collections/__init__.py, whose `namedtuple()` changes no bound across
-  3.11-3.14; the tests show the f-sized result each successful call builds,
-  which is the lower bound.
-* Comparison, hashing and unpacking are the tuple's own operations, and
-  `copy.copy()` rebuilds the instance through `__getnewargs__`; their O(f)
-  bounds follow from that. The tests observe tuple semantics and identity on
-  two-field instances, not growth.
+* The O(f) upper bounds for `_asdict()` and `_replace()`, and the O(n) of
+  `_make()`, are read from Lib/collections/__init__.py, whose `namedtuple()`
+  changes no bound across 3.11-3.15; the tests show the f-sized result each
+  successful call builds, which is the lower bound.
+* Comparison, hashing and unpacking are the tuple's own operations, and their
+  O(f) bounds follow from that. The tests observe tuple semantics on two-field
+  instances, not growth.
 * That a keyword is matched by scanning the parameter list is read from
   Python/ceval.c's keyword loop on each supported release. Only the all-
   keyword case is timed; k is not varied at a fixed f.
-* Field-name length and the cost of each value's `repr`, `__eq__` and
-  `__hash__` are held fixed; the page prices both at O(1).
+* Field names are at most six characters long, and the cost of each value's
+  `repr`, `__eq__`, `__hash__` and pickling is held fixed; the page prices both
+  at O(1).
 """
 
 from __future__ import annotations
 
 import copy
 import pathlib
+import pickle
 import re
 import subprocess
 import sys
@@ -72,7 +87,10 @@ from typing import Any
 import pytest
 
 PAGE = pathlib.Path(__file__).parent.parent / "docs" / "stdlib" / "namedtuple.md"
-EXPECTED_BLOCKS = 7
+EXPECTED_BLOCKS = 8
+
+# Bound to its typename, as pickling an instance requires.
+Coordinate = namedtuple("Coordinate", "x y")
 
 
 def best_ns(func: Callable[[], Any], repeats: int = 7, inner: int = 1) -> float:
@@ -168,8 +186,34 @@ class TestInstancesAreTuples:
         assert hash(point) == hash((3, 4))
         assert point < (3, 5)
 
+    def test_the_hash_is_kept_from_3_14(self) -> None:
+        calls = 0
+
+        class Item:
+            def __hash__(self) -> int:
+                nonlocal calls
+                calls += 1
+                return 7
+
+        point = namedtuple("Point", "x y")
+        items = (Item(), Item())
+        first = point(*items)
+
+        assert hash(first) == hash(first)
+        assert calls == (2 if sys.version_info >= (3, 14) else 4)
+
+        calls = 0
+        hash(point(*items))
+        assert calls == 2
+
     def test_repr_names_every_field(self) -> None:
         assert repr(namedtuple("Point", "x y")(1, 2)) == "Point(x=1, y=2)"
+
+        cls = namedtuple("Wide", names(10_000))
+        text = repr(cls(*range(10_000)))
+
+        assert "__repr__" in vars(cls)
+        assert text == "Wide(" + ", ".join(f"f{i}={i}" for i in range(10_000)) + ")"
 
     @pytest.mark.timing
     def test_field_access_does_not_scan_the_fields(self) -> None:
@@ -311,12 +355,85 @@ class TestConversionsBuildNewObjects:
             namedtuple("Point", "x y")(1, 2)._replace(z=1)
 
     @pytest.mark.skipif(sys.version_info < (3, 13), reason="version: copy.replace() is 3.13+")
-    def test_copy_replace_calls_replace(self) -> None:
+    def test_copy_replace_calls_dunder_replace(self, monkeypatch: pytest.MonkeyPatch) -> None:
         replace: Callable[..., Any] = getattr(copy, "replace")  # noqa: B009
-        point = namedtuple("Point", "x y")(1, 2)
+        cls = namedtuple("Point", "x y")
+        point = cls(1, 2)
 
         assert replace(point, x=5) == (5, 2)
-        assert getattr(type(point), "__replace__") is type(point)._replace  # noqa: B009
+        assert vars(cls)["__replace__"] is vars(cls)["_replace"]
+
+        monkeypatch.setattr(cls, "__replace__", lambda self, **changes: (self, changes))
+        assert replace(point, x=5) == (point, {"x": 5})
+
+    def test_getnewargs_is_a_plain_tuple_of_the_items(self) -> None:
+        record = self.WIDE(*range(10_000))
+
+        items = record.__getnewargs__()
+
+        assert "__getnewargs__" in vars(self.WIDE)
+        assert type(items) is tuple
+        assert items == tuple(range(10_000))
+
+    def test_copy_and_pickle_build_from_getnewargs(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls = 0
+
+        def recording(self: Any) -> tuple[int, int]:
+            nonlocal calls
+            calls += 1
+            return (5, 6)
+
+        monkeypatch.setattr(Coordinate, "__getnewargs__", recording)
+        point = Coordinate(1, 2)
+
+        copied = copy.copy(point)
+        assert calls == 1
+        assert type(copied) is Coordinate and copied == (5, 6)
+
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            calls = 0
+            restored = pickle.loads(pickle.dumps(point, protocol))
+            assert type(restored) is Coordinate
+            assert (calls, restored) == ((1, (5, 6)) if protocol >= 2 else (0, (1, 2)))
+
+    def test_a_class_missing_under_its_typename_cannot_be_pickled(self) -> None:
+        renamed = namedtuple("NotBoundInThisModule", "x y")
+
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            with pytest.raises(pickle.PicklingError, match="NotBoundInThisModule"):
+                pickle.dumps(renamed(1, 2), protocol)
+
+    @pytest.mark.timing
+    @pytest.mark.parametrize(
+        ("operation", "prepare"),
+        [
+            (repr, None),
+            (lambda record: record.__getnewargs__(), None),
+            (copy.copy, None),
+            (pickle.dumps, None),
+            (pickle.loads, pickle.dumps),
+        ],
+        ids=["repr", "getnewargs", "copy", "dumps", "loads"],
+    )
+    def test_repr_copy_and_pickle_are_linear_in_fields(
+        self,
+        operation: Callable[[Any], Any],
+        prepare: Callable[[Any], Any] | None,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        durations = []
+        for fields in (1_000, 8_000):
+            cls = namedtuple("Wide", names(fields))
+            monkeypatch.setattr(sys.modules[cls.__module__], "Wide", cls, raising=False)
+            record = cls(*range(2_000, 2_000 + fields))
+            argument = record if prepare is None else prepare(record)
+            assert len(operation(argument)) >= fields
+            durations.append(best_ns(lambda a=argument: operation(a), inner=10))
+        ratio = durations[1] / durations[0]
+
+        assert ratio < 25, (
+            f"8x the fields cost x{ratio:.1f} ({durations} ns); linear predicts x8, quadratic x64"
+        )
 
     @pytest.mark.timing
     def test_replacing_one_field_costs_every_field(self) -> None:
