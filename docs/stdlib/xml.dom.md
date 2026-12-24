@@ -16,9 +16,11 @@ the height of that subtree, and `d` the depth of the node an operation starts fr
 children of the node a method is called on, `a` the attributes of one element, `c` the characters
 in one text node, attribute value or string argument, and `m` the nodes a search returns. `f` is
 the children of a `DocumentFragment`, `r` the nodes in a run of adjacent text nodes and `t` their
-characters, `x` the entities or notations a document type declares, and `b` pulldom's buffer
-size. Names, namespace URIs, feature strings and ID values are treated as short: hashing,
-comparing and splitting them is O(1).
+characters, `x` the entities or notations a document type declares, `b` pulldom's buffer size, and
+`q` the characters pulldom holds beyond it: the start tags of the open elements, a tag, comment or
+processing instruction still being read, everything before the root element, and what the internal
+entities in one read expand to. Names, namespace URIs, feature strings and ID values are treated as
+short: hashing, comparing and splitting them is O(1).
 
 ## Complexity Reference
 
@@ -47,6 +49,7 @@ comparing and splitting them is O(1).
 | `Node.childNodes` | O(1) | O(1) | The node's own `NodeList`, not a copy; it changes as the tree does |
 | `Node.nodeType`, `Node.nodeName`, `Node.nodeValue`, `Node.localName`, `Node.prefix`, `Node.namespaceURI`, `Node.ownerDocument`, `Node.attributes` | O(1) | O(1) | `attributes` is `None` except on elements |
 | `Node.hasChildNodes()`, `Node.hasAttributes()` | O(1) | O(1) | minidom defines `hasAttributes()` on elements only |
+| `if node:`, `Node.__bool__()` | O(1) | O(1) | Always true, for a childless element or an empty text node too |
 | `Node.appendChild(newChild)` | O(1) amortized | O(1) | A child that already has a parent is removed from it first, at that parent's O(k). On a `Document`, O(k): it checks its own children for an existing root |
 | `Node.insertBefore(newChild, refChild)` | O(k) | O(1) | Finds `refChild` by scanning the children; `refChild=None` appends. A child moved from another parent is removed from it first, as for `appendChild()` |
 | `Node.removeChild(oldChild)`, `Node.replaceChild(newChild, oldChild)` | O(k) | O(1) | Both find `oldChild` by scanning the children |
@@ -58,7 +61,8 @@ comparing and splitting them is O(1).
 | `Node.getUserData(key)`, `Node.setUserData(key, data, handler)` | O(1) | O(1) | |
 | `Node.toxml(encoding=None, standalone=None)`, `Node.toprettyxml(indent='\t', newl='\n', encoding=None, standalone=None)` | O(n) | O(n) | minidom only; the whole output is built as one string |
 | `Node.writexml(writer, indent='', addindent='', newl='')` | O(n) | O(c + h) | minidom only; writes piece by piece, holding one escaped value and the recursion. Without indentation, and after the first call: that call also gives every element without attributes its two empty attribute dicts, O(s) that stays |
-| `Node.unlink()`, `with node:` | O(s) | O(a + h) | minidom only; breaks the subtree's parent and attribute cycles so it can be freed without the cycle collector |
+| `with node:`, `Node.__enter__()` | O(1) | O(1) | minidom only; returns the node itself |
+| `Node.unlink()`, leaving a `with node:` block, `Node.__exit__()` | O(s) | O(a + h) | minidom only; breaks the subtree's parent and attribute cycles so it can be freed without the cycle collector |
 
 ### NodeList
 
@@ -87,6 +91,7 @@ comparing and splitting them is O(1).
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `Element.tagName` | O(1) | O(1) | |
+| `repr(element)`, `Element.__repr__()` | O(1) | O(1) | The tag name and address; `toxml()` gives the markup |
 | `Element.getAttribute(name)`, `Element.getAttributeNS(namespaceURI, localName)` | O(1) | O(1) | `''` when the attribute is absent |
 | `Element.getAttributeNode(attrname)`, `Element.getAttributeNodeNS(namespaceURI, localName)` | O(1) | O(1) | `None` when absent |
 | `Element.hasAttribute(name)`, `Element.hasAttributeNS(namespaceURI, localName)` | O(1) | O(1) | |
@@ -108,18 +113,20 @@ comparing and splitting them is O(1).
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `Element.attributes` | O(1) | O(1) | A new `NamedNodeMap` over the element's attribute dicts on every access |
-| `NamedNodeMap.length`, `len(attributes)` | O(1) | O(1) | |
+| `NamedNodeMap.length`, `len(attributes)`, `NamedNodeMap.__len__()` | O(1) | O(1) | |
 | `NamedNodeMap.item(index)` | O(a) | O(a) | Lists the attribute names on every call, so a loop over `item(i)` is O(a²) |
-| `NamedNodeMap.getNamedItem(name)`, `NamedNodeMap.getNamedItemNS(namespaceURI, localName)`, `attributes[name]` | O(1) | O(1) | |
-| `NamedNodeMap.setNamedItem(attr)`, `NamedNodeMap.setNamedItemNS(attr)` | O(1) | O(1) | |
-| `NamedNodeMap.removeNamedItem(name)`, `NamedNodeMap.removeNamedItemNS(namespaceURI, localName)` | O(1) | O(1) | |
+| `NamedNodeMap.getNamedItem(name)`, `NamedNodeMap.getNamedItemNS(namespaceURI, localName)`, `attributes[name]`, `NamedNodeMap.__getitem__()`, `name in attributes`, `NamedNodeMap.__contains__()` | O(1) | O(1) | For an absent name `getNamedItem()` returns `None` and `attributes[name]` raises `KeyError`. A `(namespaceURI, localName)` tuple as the key looks up by namespace |
+| `NamedNodeMap.setNamedItem(attr)`, `NamedNodeMap.setNamedItemNS(attr)`, `attributes[name] = value`, `NamedNodeMap.__setitem__()` | O(1) | O(1) | Assigning a string sets the value, creating the `Attr` if there is none; assigning an `Attr` stores it under its own name |
+| `NamedNodeMap.removeNamedItem(name)`, `NamedNodeMap.removeNamedItemNS(namespaceURI, localName)`, `del attributes[name]`, `NamedNodeMap.__delitem__()` | O(1) | O(1) | `removeNamedItem()` returns the `Attr`, free to set on another element; `del` unlinks it |
+| `attributes == other`, `NamedNodeMap.__eq__()` | O(1) | O(1) | Two maps are equal when they view the same element's attributes; the values are not compared |
 | `attributes.items()` | O(a) | O(a) | A list of `(name, value)` pairs; `keys()` and `values()` are views, O(1) |
 
 ### Text and other character data
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `CharacterData.data`, `CharacterData.length`, `len(node)` | O(1) | O(1) | `Text`, `Comment` and `CDATASection` all hold one string |
+| `CharacterData.data`, `CharacterData.length`, `len(node)`, `CharacterData.__len__()` | O(1) | O(1) | `Text`, `Comment` and `CDATASection` all hold one string |
+| `repr(node)`, `CharacterData.__repr__()` | O(1) | O(1) | Shows the first ten characters at most |
 | `CharacterData.substringData(offset, count)` | O(count) | O(count) | |
 | `CharacterData.appendData(arg)`, `CharacterData.insertData(offset, arg)`, `CharacterData.deleteData(offset, count)`, `CharacterData.replaceData(offset, count, arg)` | O(c) | O(c) | Every edit builds a new string, so appending to one node in a loop is quadratic in its final length |
 | `Text.splitText(offset)` | O(c + k) | O(c) | Inserts the second half as the next sibling |
@@ -133,17 +140,18 @@ comparing and splitting them is O(1).
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `DocumentType.name`, `DocumentType.publicId`, `DocumentType.systemId`, `DocumentType.internalSubset` | O(1) | O(1) | `internalSubset` is the declaration text between the brackets |
-| `DocumentType.entities`, `DocumentType.notations` | O(1) | O(1) | Read-only maps kept as a sequence |
-| `entities.getNamedItem(name)`, `notations.getNamedItem(name)` | O(x) | O(1) | A linear scan of the declarations; `item(i)` is O(1) |
+| `DocumentType.entities`, `DocumentType.notations`, `len(entities)`, `ReadOnlySequentialNamedNodeMap.__len__()` | O(1) | O(1) | Read-only maps kept as a sequence |
+| `entities.getNamedItem(name)`, `notations.getNamedItem(name)`, `entities[name]`, `ReadOnlySequentialNamedNodeMap.__getitem__()` | O(x) | O(1) | A linear scan of the declarations; `item(i)` is O(1) |
 | `Entity.publicId`, `Entity.systemId`, `Entity.notationName`, `Notation.publicId`, `Notation.systemId` | O(1) | O(1) | |
 
 ### pulldom
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `pulldom.parse(stream_or_string, parser=None, bufsize=None)` | O(1) to create, O(n) to exhaust | O(b + d) unless you expand nodes | A string is a file name, opened in binary mode. Reads `b` bytes at a time, `default_bufsize` unless given. The open elements and their attributes are held, and everything before the root element is queued until it arrives |
+| `pulldom.parse(stream_or_string, parser=None, bufsize=None)` | O(1) to create, O(n) to exhaust | O(b + q) unless you expand nodes | A string is a file name, opened in binary mode. Reads `b` bytes at a time, `default_bufsize` unless given. The open elements and their attributes are held, and every event before the root element is queued until it arrives |
 | `pulldom.parseString(string, parser=None)` | O(n) to create and to exhaust | O(n) | The whole string is one read, so the first event queues every other one |
-| Iterating a `DOMEventStream`, `DOMEventStream.getEvent()` | O(n) over the stream | O(1) per event | `(event, node)` pairs; one read of b characters whenever the queue is empty. `getEvent()` returns `None` at the end |
+| `iter(events)`, `DOMEventStream.__iter__()` | O(1) | O(1) | The stream itself, with nothing read; a second loop resumes where the first stopped |
+| Iterating a `DOMEventStream`, `next(events)`, `DOMEventStream.__next__()`, `DOMEventStream.getEvent()` | O(n) over the stream | O(1) for a queued event, O(b + q) to read more | `(event, node)` pairs. When the queue is empty, feeds the default parser `b` characters at a time, bytes from a binary stream, until an event arrives. `getEvent()` returns `None` at the end |
 | `DOMEventStream.expandNode(node)` | O(s) | O(s) | Consumes the events up to the node's end and builds its subtree under it; call it on a `START_ELEMENT` node. Parsing the input it reads is part of the stream's O(n) |
 | `DOMEventStream.reset()` | O(1) | O(1) | Installs a fresh `PullDOM` handler on the same parser and stream |
 | `DOMEventStream.clear()` | O(1) | O(1) | Drops the handler, parser and stream |
@@ -221,6 +229,7 @@ data = b'<log>' + b''.join(b'<entry level="%d">message %d</entry>' % (i % 3, i)
 
 errors = []
 events = pulldom.parse(io.BytesIO(data))  # O(1) - reads nothing yet
+assert iter(events) is events             # O(1) - still nothing read
 for event, node in events:                # O(n) over the whole stream
     if event == pulldom.START_ELEMENT and node.tagName == 'entry':
         if node.getAttribute('level') == '2':
@@ -405,7 +414,8 @@ attributes = element.attributes  # O(1) - a new view each access
 
 pairs = attributes.items()  # O(a)
 assert sorted(pairs) == [('a', '1'), ('b', '2'), ('c', '3')]
-assert attributes.getNamedItem('b').value == '2'  # O(1)
+assert 'b' in attributes and attributes['b'].value == '2'  # O(1)
+assert attributes.getNamedItem('absent') is None  # O(1)
 assert attributes.item(0).name in {'a', 'b', 'c'}  # O(a) per call
 ```
 

@@ -28,9 +28,16 @@ Measurement scope:
   and leaves it detached. `parseString()` queues every event of a
   1,000-record document before returning the first; `parse()` reads
   `bufsize` characters at a time, 16,364 by default, and queues only what
-  one read produced. `getEvent()` returns `None` at the end and iteration
-  stops before `END_DOCUMENT`, a string is
-  opened as a file name, `SAX2DOM` attaches every node, `reset()` and
+  one read produced. `getEvent()` returns `None` at the end and iteration stops
+  before `END_DOCUMENT`, a string is opened as a file name, `iter()` returns
+  the stream with nothing read, a second loop resumes after a `break`, one
+  `next()` takes at least five 1,000-character reads to pass a 5,000-character
+  comment and hands out a queued event by identity, a 100,000-character read
+  queues 25x to 100x what a 2,000-character one does, a 1,000,000-character
+  attribute value peaks above 5x a 50,000-character one, 200 open elements with
+  a 10,000-character attribute each peak above 5x 10 of them, 1,000 processing
+  instructions before the root are read before the first event, an internal
+  entity is queued expanded, `SAX2DOM` attaches every node, `reset()` and
   `clear()` are observed, and indexing is asserted gone.
 * Child lists, timed: `insertBefore()`, `removeChild()` and `replaceChild()`
   against the last child cost more than 20x as much among 100,000 children
@@ -59,8 +66,13 @@ Measurement scope:
 * Attributes: `Element.attributes` is a new object per access,
   `NamedNodeMap.item()` costs more than 50x as much among 10,000 attributes
   as among 10, timed, and `getAttribute()`/`setAttribute()`/
-  `removeAttribute()` cost under 3x as much. Absent attributes, owned
-  `Attr` nodes and `items()` are asserted by result.
+  `removeAttribute()` cost under 3x as much, as does a cycle of
+  `==`, `!=`, assignment, `in`, indexing, `len()` and `del` on the map. Absent attributes, owned
+  `Attr` nodes, `items()`, equality over one element and over two, and an
+  `Attr` reused by `setAttributeNode()` after `removeNamedItem()` but not after
+  `del` are asserted by result. Every `Attr` holds the one text child minidom
+  gives it; `del`, and assigning an `Attr` over an existing one, walk the
+  children of one that was given more.
 * Cloning, importing and serializing are asserted by result.
   `writexml()` to a discarding sink peaks under 10 KB for a 10,000-element
   tree while `toxml()` peaks above the 300 KB it returns; the first
@@ -73,8 +85,13 @@ Measurement scope:
   `getElementById()` and `expandNode()` do not. A chain 0.7 times the limit
   deep is walked by `getElementsByTagName()` and not by `unlink()`.
 * `documentElement` costs under 3x as much over a 100,000-child root as over
-  one child, timed. `entities.getNamedItem()` costs more than 50x as much for
-  the last of 10,000 declared entities as for the last of 10, timed.
+  one child, timed. `entities.getNamedItem()` and `entities[name]` cost more
+  than 50x as much for the last of 10,000 declared entities as for the last of
+  10, timed.
+* `repr()` of a 1,000,000-character text node allocates under 10 KB; `bool()`
+  of an empty text node and of a childless element is asserted true. Leaving a
+  `with` block unlinks all 201 elements, and the text and attributes, of a
+  200-record document.
 * Constants, exceptions, the registry and `DOMImplementation` are asserted
   by value; the registry is restored afterwards.
 * With the cycle collector disabled, an element and its attribute are freed
@@ -102,6 +119,16 @@ Not settled here:
   collector enabled, on elements with one attribute each, and with the
   objects alive beforehand frozen: over 1,000,000 of them, unfrozen, 10x the
   records peaked 3.9x higher on 3.15 instead of 1.4x.
+* Expat puts off reparsing a token that spans several reads until its input
+  has doubled. When a comment or start tag longer than two buffers comes near
+  the end of the input, a `DOMEventStream` stops iterating with the events
+  after it still queued. The tests follow a long token with enough input to
+  be parsed, and the page does not describe the case.
+* A parser without `feed()` makes the stream parse the whole document at the
+  first event; the page prices the default parser.
+* `NamedNodeMap`'s `<`, `<=`, `>` and `>=` order maps by address, and its
+  `__getstate__()`/`__setstate__()` and those of `NodeList` and the entity
+  maps serve `pickle` and `copy`; the page names none of them.
 * The O(c + h) space of `writexml()` is read from Lib/xml/dom/minidom.py; the
   test holds the height at two. With `addindent`, each level also holds a
   longer indent string, which the page excludes and the test does not
@@ -342,7 +369,7 @@ def queued(stream: Any) -> int:
 
 
 class TestPulldomStreams:
-    """`pulldom.parse()` | O(b + d) space unless nodes are expanded;
+    """`pulldom.parse()` | O(b + q) space unless nodes are expanded;
     `pulldom.parseString()` | O(n) space; `expandNode()` | O(s)."""
 
     def test_memory_does_not_follow_the_document(self) -> None:
@@ -421,6 +448,127 @@ class TestPulldomStreams:
             pass
         assert sum(stream.reads) == len(data)
         assert max(stream.reads) == 1_000
+
+    def test_iter_returns_the_stream_and_reads_nothing(self) -> None:
+        stream = CountingStream(records(5).encode())
+        events = pulldom.parse(stream)
+
+        assert iter(events) is events
+        assert stream.reads == []
+
+    def test_a_second_loop_resumes_where_the_first_stopped(self) -> None:
+        def started(events: Any) -> list[str]:
+            return [node.tagName for event, node in events if event == pulldom.START_ELEMENT]
+
+        events = pulldom.parse(io.BytesIO(b"<r><a/><b/><c/></r>"))
+        for event, node in events:
+            if event == pulldom.START_ELEMENT and node.tagName == "a":
+                break
+
+        event, node = next(iter(events))
+        assert (event, node.tagName) == (pulldom.END_ELEMENT, "a")
+        assert started(events) == ["b", "c"]
+
+    def test_one_next_reads_until_an_event_arrives(self) -> None:
+        # Enough input follows the comment for Expat to finish it before the end.
+        data = b"<r><!--" + b"x" * 5_000 + b"-->" + b"<a/>" * 5_000 + b"</r>"
+        stream = CountingStream(data)
+        events = pulldom.parse(stream, bufsize=1_000)
+
+        assert next(events)[0] == pulldom.START_DOCUMENT
+        assert next(events)[1].tagName == "r"
+        assert stream.reads == [1_000]
+        event, node = next(events)
+        assert (event, node.tagName) == (pulldom.START_ELEMENT, "a")
+        reads = len(stream.reads)
+        assert reads - 1 >= 5, f"one call made {reads - 1} reads"
+        assert next(events)[0] == pulldom.END_ELEMENT
+        assert len(stream.reads) == reads, "a queued event needs no read"
+
+    def test_a_queued_event_is_handed_out_as_it_is(self) -> None:
+        events = pulldom.parse(io.BytesIO(records(100).encode()))
+        next(events)
+
+        first = events.pulldom.firstEvent[1][0]
+        assert next(events) is first
+
+    def test_a_read_queues_what_the_buffer_holds(self) -> None:
+        def queued_by_one_read(bufsize: int) -> int:
+            stream = CountingStream(records(5_000).encode())
+            events = pulldom.parse(stream, bufsize=bufsize)
+            next(events)
+            assert stream.reads == [bufsize]
+            return queued(events)
+
+        ratio = queued_by_one_read(100_000) / queued_by_one_read(2_000)
+        assert 25 < ratio < 100, f"50x the buffer queued x{ratio:.1f} the events"
+
+    def test_a_long_start_tag_is_held_whole(self) -> None:
+        def peak_and_value(length: int) -> tuple[int, str]:
+            data = b'<r a="' + b"x" * length + b'">' + b"<!--x-->" * length + b"</r>"
+            events = pulldom.parse(io.BytesIO(data), bufsize=1_000)
+            peak = peak_bytes(lambda: next(events))
+            return peak, next(events)[1].getAttribute("a")
+
+        peak_and_value(50_000)  # warm
+        small, _ = peak_and_value(50_000)
+        large, value = peak_and_value(1_000_000)
+
+        assert value == "x" * 1_000_000
+        assert large > small * 5, f"20x the value peaked at {large} against {small}"
+
+    def test_the_start_tags_of_the_open_elements_are_held(self) -> None:
+        def held_at_the_bottom(depth: int) -> int:
+            opening = b'<a v="' + b"x" * 10_000 + b'">'
+            # Enough input follows the last tag for Expat to finish it before the end.
+            tail = b"<!--x-->" * 5_000
+            stream = io.BytesIO(opening * depth + b"<end/>" + tail + b"</a>" * depth)
+
+            def descend() -> None:
+                events = pulldom.parse(stream, bufsize=1_000)
+                opened = 0
+                for event, node in events:
+                    if event == pulldom.START_ELEMENT:
+                        if node.tagName == "end":
+                            assert opened == depth
+                            return
+                        opened += 1
+                raise AssertionError("the innermost element was not reached")
+
+            return peak_bytes(descend)
+
+        held_at_the_bottom(10)  # warm
+        small, large = held_at_the_bottom(10), held_at_the_bottom(200)
+
+        assert large > small * 5, f"20x the open elements peaked at {large} against {small}"
+
+    def test_the_events_before_the_root_are_queued(self) -> None:
+        stream = CountingStream(b"<?pi x?>" * 1_000 + records(1_000).encode())
+        events = pulldom.parse(stream, bufsize=100)
+
+        assert next(events)[0] == pulldom.START_DOCUMENT
+        assert len(stream.reads) >= 80, "8,000 characters of prolog, 100 at a time"
+        assert queued(events) >= 1_001
+        kinds = [next(events)[0] for _ in range(1_001)]
+        assert kinds == [pulldom.PROCESSING_INSTRUCTION] * 1_000 + [pulldom.START_ELEMENT]
+
+    def test_an_internal_entity_is_queued_expanded(self) -> None:
+        def queued_with(references: int) -> int:
+            declaration = b'<!DOCTYPE r [<!ENTITY e "' + b"<b/>" * 100 + b'">]>'
+            data = declaration + b"<r>" + b"&e;" * references + b"</r>"
+            events = pulldom.parse(io.BytesIO(data), bufsize=len(data))
+            next(events)
+            return queued(events)
+
+        assert queued_with(50) - queued_with(0) == 50 * 100 * 2
+
+    def test_next_raises_at_the_end(self) -> None:
+        events = pulldom.parseString("<r/>")
+        kinds = [next(events)[0] for _ in range(3)]
+
+        assert kinds == [pulldom.START_DOCUMENT, pulldom.START_ELEMENT, pulldom.END_ELEMENT]
+        with pytest.raises(StopIteration):
+            next(events)
 
     def test_the_default_buffer(self) -> None:
         stream = CountingStream(records(2_000).encode())
@@ -947,6 +1095,80 @@ class TestAttributes:
         with pytest.raises(xml.dom.NotFoundErr):
             attributes.removeNamedItem("x")
 
+    def test_map_lookups_by_name_and_by_namespace(self) -> None:
+        element = minidom.parseString('<e xmlns:p="urn:p" p:k="v" a="1"/>').documentElement
+        attributes = element.attributes
+
+        assert "a" in attributes and "absent" not in attributes
+        assert attributes["a"] is attributes.getNamedItem("a") is element.getAttributeNode("a")
+        assert ("urn:p", "k") in attributes and ("urn:p", "absent") not in attributes
+        assert attributes["urn:p", "k"] is attributes.getNamedItemNS("urn:p", "k")
+        assert attributes.getNamedItem("absent") is None
+        with pytest.raises(KeyError):
+            attributes["absent"]
+
+    def test_map_assignment_takes_a_string_or_an_attr(self) -> None:
+        element = self.element_with(1)
+        attributes = element.attributes
+        existing = attributes["a0"]
+
+        attributes["a0"] = "changed"
+        attributes["new"] = "created"
+        assert attributes["a0"] is existing and element.getAttribute("a0") == "changed"
+        assert element.getAttribute("new") == "created"
+
+        node = element.ownerDocument.createAttribute("own")
+        node.value = "v"
+        attributes["ignored"] = node
+        assert attributes["own"] is node and "ignored" not in attributes
+
+    def test_set_attribute_node_takes_a_removed_attr_and_refuses_a_deleted_one(self) -> None:
+        element = self.element_with(2)
+        other = element.ownerDocument.createElement("other")
+        attributes = element.attributes
+        deleted = attributes["a1"]
+
+        removed = attributes.removeNamedItem("a0")
+        del attributes["a1"]
+
+        assert len(attributes) == 0 and not element.hasAttributes()
+        assert removed.firstChild.data == "0" and not deleted.hasChildNodes()
+        other.setAttributeNode(removed)
+        assert other.getAttribute("a0") == "0"
+        with pytest.raises(xml.dom.InuseAttributeErr):
+            other.setAttributeNode(deleted)
+        with pytest.raises(KeyError):
+            del attributes["a1"]
+
+    def test_maps_are_equal_only_over_the_same_element(self) -> None:
+        element, twin = self.element_with(3), self.element_with(3)
+
+        assert element.attributes is not element.attributes
+        assert element.attributes == element.attributes
+        assert element.attributes.items() == twin.attributes.items()
+        assert element.attributes != twin.attributes
+
+    @pytest.mark.timing
+    def test_map_operators_do_not_follow_the_attributes(self) -> None:
+        def cycle(element: Any) -> Callable[[], Any]:
+            attributes, same = element.attributes, element.attributes
+            twin = self.element_with(len(attributes)).attributes
+
+            def run() -> None:
+                assert attributes == same and attributes != twin
+                attributes["new"] = "v"
+                assert "new" in attributes and attributes["new"]
+                assert len(attributes)
+                del attributes["new"]
+
+            return run
+
+        few = best_ns(cycle(self.element_with(10)), inner=200)
+        many = best_ns(cycle(self.element_with(10_000)), inner=200)
+
+        ratio = many / few
+        assert ratio < 3, f"1,000x the attributes cost x{ratio:.1f}"
+
     def test_absent_and_owned_attributes(self) -> None:
         element = self.element_with(1)
         other = element.ownerDocument.createElement("other")
@@ -1196,6 +1418,22 @@ class TestUnlink:
 
         assert element.parentNode is None
 
+    def test_entering_returns_the_node_and_leaving_reaches_every_descendant(self) -> None:
+        doc = minidom.parseString(records(200))
+        nodes = doc.getElementsByTagName("*")
+        items = doc.getElementsByTagName("item")
+        texts = [item.firstChild for item in items]
+        attributes = [item.getAttributeNode("id") for item in items]
+
+        with doc as entered:
+            assert entered is doc
+            assert all(node.parentNode is not None for node in nodes)
+
+        assert len(nodes) == 201
+        assert all(node.parentNode is None and not node.hasChildNodes() for node in nodes)
+        assert all(text.parentNode is None for text in texts)
+        assert not any(attribute.hasChildNodes() for attribute in attributes)
+
 
 class TestNavigation:
     """Links are stored; `childNodes` is the node's own list;
@@ -1231,6 +1469,22 @@ class TestNavigation:
         assert root.hasAttributes() and not hasattr(text, "hasAttributes")
         assert root.isSameNode(root) and not root.isSameNode(text)
         assert root.isSupported("xml", "1.0")
+
+    def test_a_node_is_true_whatever_it_holds(self) -> None:
+        doc = minidom.parseString("<r/>")
+        empty = doc.createTextNode("")
+
+        assert len(empty) == 0 and bool(empty) is True
+        assert not doc.documentElement.childNodes and bool(doc.documentElement) is True
+
+    def test_repr_does_not_follow_the_content(self) -> None:
+        root = minidom.parseString(records(100)).documentElement
+        assert repr(root) == f"<DOM Element: root at {id(root):#x}>"
+
+        text = root.ownerDocument.createTextNode("0123456789" + "x" * 999_990)
+        assert repr(text) == "<DOM Text node \"'0123456789'...\">"
+        peak = peak_bytes(lambda: repr(text))
+        assert peak < 10_000, f"repr() of 1,000,000 characters allocated {peak} bytes"
 
     def test_user_data(self) -> None:
         node = minidom.Document().createElement("e")
@@ -1297,13 +1551,15 @@ class TestDocumentType:
         assert (doctype.name, doctype.publicId, doctype.systemId) == ("r", "-//P//EN", "r.dtd")
         assert doctype.internalSubset == self.SUBSET
         entity = doctype.entities.getNamedItem("e")
-        assert entity is doctype.entities.item(0)
+        assert entity is doctype.entities.item(0) is doctype.entities["e"]
+        assert len(doctype.entities) == len(doctype.notations) == 1
         assert (entity.publicId, entity.systemId, entity.notationName) == (None, None, None)
         notation = doctype.notations.getNamedItem("n")
         assert (notation.publicId, notation.systemId) == (None, "urn:n")
 
     @pytest.mark.timing
-    def test_a_lookup_by_name_scans_the_declarations(self) -> None:
+    @pytest.mark.parametrize("lookup", ["getNamedItem", "__getitem__"])
+    def test_a_lookup_by_name_scans_the_declarations(self, lookup: str) -> None:
         def doctype_with(count: int) -> Any:
             entities = "".join(f'<!ENTITY e{index} "v">' for index in range(count))
             doctype = minidom.parseString(f"<!DOCTYPE r [{entities}]><r/>").doctype
@@ -1312,8 +1568,8 @@ class TestDocumentType:
 
         few, many = doctype_with(10), doctype_with(10_000)
 
-        ratio = best_ns(lambda: many.getNamedItem("e9999"), inner=5) / best_ns(
-            lambda: few.getNamedItem("e9"), inner=5
+        ratio = best_ns(lambda: getattr(many, lookup)("e9999"), inner=5) / best_ns(
+            lambda: getattr(few, lookup)("e9"), inner=5
         )
         assert ratio > 50, f"1,000x the entities cost x{ratio:.1f} per lookup"
 
