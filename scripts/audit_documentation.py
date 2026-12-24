@@ -1270,6 +1270,16 @@ def mentions(text: str, name: str) -> bool:
     return re.search(r"(?<![\w])" + re.escape(name) + r"(?![\w])", text) is not None
 
 
+def mentions_member(text: str, member: str) -> bool:
+    """Match a member where its class is the subject, on its own page or under its heading.
+
+    A dunder qualified by another class, `bytes.__iter__`, is that class's.
+    """
+    if is_dunder(member):
+        return re.search(r"(?<![\w.])" + re.escape(member) + r"(?!\w)", text) is not None
+    return mentions(text, member)
+
+
 def is_scandir_call(node: ast.AST) -> bool:
     """Recognize the qualified factory without executing documentation code."""
     return (
@@ -1375,10 +1385,7 @@ def documents_member(text: str, owner: str, member: str, dedicated: bool) -> boo
     if not is_dunder(member) and any(mentions(text, f"{alias}.{member}") for alias in aliases):
         return True
     if dedicated:
-        # A dunder qualified by another class, `bytes.__iter__`, is that class's.
-        if is_dunder(member):
-            return re.search(r"(?<![\w.])" + re.escape(member) + r"(?!\w)", text) is not None
-        return mentions(text, member)
+        return mentions_member(text, member)
     lines = text.splitlines()
     for index, line in enumerate(lines):
         heading = re.match(r"^(#{1,6})\s+(.+)", line)
@@ -1390,7 +1397,7 @@ def documents_member(text: str, owner: str, member: str, dedicated: bool) -> boo
             if following and len(following[1]) <= len(heading[1]):
                 break
             end += 1
-        if mentions("\n".join(lines[index:end]), member):
+        if mentions_member("\n".join(lines[index:end]), member):
             return True
     return False
 

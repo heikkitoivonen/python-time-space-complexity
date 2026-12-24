@@ -42,7 +42,7 @@ row, and reading a cached key again costs O(1).
 | Iterating a shelf (`Shelf.__iter__()`), `list(shelf)`, iterating `shelf.keys()` | O(n) | O(n) | The backend's whole key list is built before the first key comes back; nothing is unpickled. `shelf.keys()` itself is an O(1) view |
 | Iterating `shelf.items()` or `shelf.values()` | O(n + V) | O(n + v) | The key list, then one lookup and one unpickle per key |
 | `value in shelf.values()` | O(n + V) | O(n + v) | The same, stopping at the first match |
-| `shelf == other` | O(n + k + V) | O(n + k + V) | Inherited from `Mapping`: both sides are read into dicts before anything is compared, so every value of a shelf on either side is unpickled even when the sizes differ. Against anything but a mapping nothing is read |
+| `shelf == other`, `Shelf.__eq__(other)` | O(n + k + V) | O(n + k + V) | Inherited from `Mapping`: both sides are read into dicts before anything is compared, so every value of a shelf on either side is unpickled even when the sizes differ. Against anything but a mapping nothing is read |
 | `shelf.pop(key[, default])`, `shelf.setdefault(key, default=None)` | O(v) | O(v) | A read and a delete, or a read that falls back to a store |
 | `shelf.popitem()` | O(n + v) | O(n + v) | Builds the whole key list to find one key |
 | `shelf.update(other)` | O(V) | O(v), O(k + v) from another shelf | One store per item of `other`; another shelf builds its whole key list first |

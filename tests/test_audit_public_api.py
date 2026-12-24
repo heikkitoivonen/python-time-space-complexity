@@ -1162,6 +1162,16 @@ def test_returned_types_are_visited_under_their_inventory_spelling(
     assert not audit.documents_name("### thing\n`iter(x)`", "probe", "probe.made.__iter__")
 
 
+def test_a_shared_heading_does_not_lend_one_class_the_dunders_of_another() -> None:
+    text = "### Lock and RLock\n`Lock.__enter__()`, `__exit__`, `lock.release()`\n"
+
+    assert audit.documents_name(text, "probe", "probe.Lock.__enter__")
+    assert not audit.documents_name(text, "probe", "probe.RLock.__enter__")
+    for owner in ("Lock", "RLock"):
+        assert audit.documents_name(text, "probe", f"probe.{owner}.__exit__")
+        assert audit.documents_name(text, "probe", f"probe.{owner}.release")
+
+
 def test_the_lock_a_factory_function_returns_has_its_dunders_audited() -> None:
     assert not isinstance(threading.RLock, type), "RLock is a class: drop its RETURNED_TYPES entry"
     assert audit.returned_types("threading") == [("threading.RLock", type(threading.RLock()))]

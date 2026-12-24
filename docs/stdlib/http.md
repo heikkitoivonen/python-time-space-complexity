@@ -122,6 +122,7 @@ A readable stream over the connection, returned by `getresponse()`.
 | `HTTPResponse.peek(n)` | O(r) | O(r) | r = bytes actually returned. n is only a hint to the underlying buffered stream, which may return more or fewer, and may refill an empty buffer from the socket first. Nothing is consumed |
 | `HTTPResponse.close()`, `HTTPResponse.isclosed()`, `HTTPResponse.readable()`, `HTTPResponse.flush()` | O(1) | O(1) | Closing does not read the rest of the body. Whatever was not yet buffered stays on a kept-alive connection, where the next response is parsed from it, so read a body to its end before reusing the connection |
 | `with response`, `HTTPResponse.__enter__()`, `HTTPResponse.__exit__()` | O(1) | O(1) | Enters as the response itself, or raises `ValueError` once it is closed; leaving calls `close()`, unread body and all |
+| `HTTPResponse.__del__()` | O(1) | O(1) | Closes a response that is collected while still open, also without reading the rest of the body |
 | `HTTPResponse.fileno()` | O(1) | O(1) | Delegates to the stream the connection made over the socket |
 | `HTTPResponse.debuglevel` | O(1) | O(1) | As for the connection |
 
@@ -243,7 +244,7 @@ accepted input: a refusal's message quotes what it refused, name and values whol
 | `Morsel.isReservedKey(K)` | O(len(K)) | O(len(K)) | Lowercases the key, then looks it up; the lookup is the O(1) part, and nothing here follows how many cookies exist |
 | `Morsel.output(attrs, header)`, `str(morsel)`, `Morsel.__str__()`, `Morsel.js_output(attrs)`, `Morsel.OutputString(attrs)`, `repr(morsel)`, `Morsel.__repr__()` | O(v) | O(v) | The value plus the reserved keys that were set, of which there is a fixed number. `str()` is `output()` with its defaults, `Set-Cookie:` included. `js_output` is deprecated in Python 3.15 |
 | `Morsel.copy()` | O(1) | O(1) | A new `Morsel` over the fixed key set, independent of the original |
-| `morsel == other`, `Morsel.__eq__(other)` | O(v) | O(1) | Compares the attributes, the name and both forms of the value. A plain `dict` is compared with the attributes alone |
+| `morsel == other`, `Morsel.__eq__(other)`, `morsel != other`, `Morsel.__ne__(other)` | O(v) | O(1) | Compares the attributes, the name and both forms of the value. A plain `dict` is compared with the attributes alone |
 | `Morsel.update(values)`, `morsel \|= values`, `Morsel.__ior__(values)` | O(u·v) | O(u) | u = entries supplied, which are collected into a dict before any key is checked, so an invalid batch is allocated before it is refused; each value in that dict is scanned for control characters, and from 3.14.11 and 3.15.3 for a `;`. Where `update()` does not scan for control characters, `\|=` is the plain `dict` one: it accepts any key, and the rows here assume none was added that way |
 | `Morsel.setdefault(key, val)` | O(v) | O(1) | Validates the key and scans the value for control characters, then behaves as `dict.setdefault`. On a morsel that still has its full key set it never stores, because every reserved key already exists as an empty string; after `del morsel['domain']` it does |
 | `Morsel.__getstate__()` | O(1) | O(1) | The name and both forms of the value, by reference; pickling adds the attributes as dict items |

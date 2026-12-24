@@ -199,9 +199,6 @@ Not settled here:
   document them. The same holds for the compiled regex objects the module
   keeps at module level.
 
-* `HTTPResponse.__del__`, which `io` supplies: it closes the response as it is
-  collected, and deallocation is not priced.
-
 Axes not varied: non-ASCII header values and cookie values, `blocksize` other
 than the default beyond the one two-chunk check, chunked transfer encoding
 beyond iterating one short body, directory entry counts beyond the 21 used for the stat counts, name
@@ -217,6 +214,7 @@ length of the values compared. The `attrs`, `header` and `sep` arguments of the
 """
 
 import contextlib
+import gc
 import http
 import http.client
 import http.cookiejar
@@ -808,6 +806,27 @@ class TestHTTPResponseProtocols:
         connection.request("GET", "/next")
         with pytest.raises(http.client.BadStatusLine):
             connection.getresponse()
+
+    def test_a_collected_response_is_closed_with_its_body_unread(self) -> None:
+        """O(1): `__del__` closes the stream where it stands."""
+        reply = self.unread()
+        _, sock, response = self.exchange(reply)
+        stream = response.fp
+        taken = sock.raw.source.tell()
+        assert 0 < taken < len(reply) and not stream.closed
+
+        response.__del__()
+
+        assert response.closed and stream.closed
+        assert sock.raw.source.tell() == taken
+
+        connection, sock, response = self.exchange(reply)
+        stream = response.fp
+        del connection, response  # the connection holds its latest response too
+        gc.collect()
+
+        assert stream.closed
+        assert sock.raw.source.tell() == taken
 
     def test_reading_to_the_end_leaves_the_connection_usable(self) -> None:
         """The control: the same body, iterated first.
@@ -1626,6 +1645,18 @@ class TestMorsel:
         assert morsel.__eq__(dict(morsel)) is NotImplemented
         assert morsel == dict(morsel)
         assert morsel != {**morsel, "path": "/x"}
+
+    def test_inequality_sees_the_name_and_both_values(self) -> None:
+        """`dict.__ne__` would compare the attributes alone."""
+        morsel, other = http.cookies.Morsel(), http.cookies.Morsel()
+        morsel.set("name", "value", "coded")
+
+        for fields in (("x", "value", "coded"), ("name", "x", "coded"), ("name", "value", "x")):
+            other.set(*fields)
+            assert morsel != other
+            assert not dict.__ne__(morsel, other)
+        other.set("name", "value", "coded")
+        assert not morsel != other  # noqa: SIM202
 
     def test_getstate_holds_the_name_and_values_by_reference(self) -> None:
         morsel = http.cookies.Morsel()

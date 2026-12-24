@@ -168,7 +168,9 @@ did:
    (`next(dict_reader)`, `DictReader.__next__()`, iterating a `DictReader`), so
    the audit can match the name. Spell a dunder under its class's name or the
    owner spelling `RETURNED_TYPES` gives (`reader.__next__()`). The audit also
-   accepts a bare dunder beneath a heading naming the class, but never an
+   accepts a bare dunder beneath a heading naming the class, but never one
+   qualified by another class under a shared heading - beneath
+   `### Lock and RLock`, `Lock.__enter__()` does not cover `RLock` - and never an
    instance alias: the page's `reader = csv.DictReader(...)` would otherwise
    let `reader.__iter__()` in the reader table cover `DictReader.__iter__`.
    Price every row, including constants and exception

@@ -70,7 +70,7 @@ domain a C extension tracks through the C API adds one table to walk.
 |-----------|------|-------|-------|
 | `len(traceback)`, `Traceback.__len__()` | O(1) | O(1) | |
 | `traceback[i]`, `Traceback.__getitem__(i)` | O(1), or O(k) for a slice | O(1), or O(k) | Frames run oldest first; builds a new `Frame`. A slice of k frames returns a tuple of k new ones, not a `Traceback` |
-| Iterating a `Traceback` | O(f) | O(1) | A new `Frame` per step |
+| Iterating a `Traceback` (`Traceback.__iter__()`) or `reversed(traceback)` (`Traceback.__reversed__()`) | O(f) | O(1) | A new `Frame` per step, none before the first; `reversed()` starts from the most recent |
 | `frame in traceback`, `Traceback.__contains__(frame)` | O(f) | O(1) | Compares filename and line, building no `Frame`; pass a `Frame`, since a `(filename, lineno)` tuple raises `AttributeError` |
 | `traceback == other`, `Traceback.__eq__(other)` | O(f) | O(1) | Compares the stored frames and ignores `total_nframe` |
 | `<`, `<=`, `>`, `>=`: `Traceback.__lt__(other)`, `Traceback.__le__(other)`, `Traceback.__gt__(other)`, `Traceback.__ge__(other)` | O(f) | O(1) | Compares frame by frame from the oldest, so tracebacks that share their outer callers are walked past them |

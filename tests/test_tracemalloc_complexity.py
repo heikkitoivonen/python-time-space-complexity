@@ -95,7 +95,7 @@ Measurement scope:
   have equal traces.
 * The `Frame` objects built are counted by substituting a counting subclass:
   one for an index and for `str(traceback)`, one per item for a slice, a
-  loop and `repr()`, and none for `in`. `Trace` objects are counted the same
+  loop, `reversed()` and `repr()`, and none for `in`. `Trace` objects are counted the same
   way for `Snapshot.traces`. `str()` of a 60-frame trace builds one 60-frame
   `Traceback`. Each `str()` shows the oldest frame and no other.
 * `trace in snapshot.traces` over 100 traces that agree with the probe on
@@ -130,8 +130,9 @@ Not settled here:
   varied.
 * The O(1) space of the comparisons and hashes is read from
   Lib/tracemalloc.py, which hands the stored tuples to the tuple operations.
-* `Traceback` and `Snapshot.traces` also inherit `index()`, `count()` and
-  `reversed()` from `collections.abc.Sequence`; the page does not list them.
+* `Traceback` and `Snapshot.traces` also inherit `index()` and `count()` from
+  `collections.abc.Sequence`, and `Snapshot.traces` inherits `reversed()`; the
+  page does not list them.
 * `get_tracemalloc_memory()` walks one table per tracked domain; only the
   default domain is exercised, since other domains come from the C API.
 * `filter_traces()` first splits its p filters into inclusive and exclusive
@@ -1158,6 +1159,10 @@ class TestReadingFramesFromATraceback:
         assert building(lambda: traceback[3]) == 1
         assert building(lambda: traceback[2:6]) == 4
         assert building(lambda: [None for _ in traceback]) == FRAMES
+        assert building(lambda: [None for _ in reversed(traceback)]) == FRAMES
+        assert building(lambda: (iter(traceback), reversed(traceback))) == 0
+        assert building(lambda: next(iter(traceback))) == 1
+        assert building(lambda: next(reversed(traceback))) == 1
         assert building(lambda: probe in traceback) == 0
         assert building(lambda: len(traceback)) == 0
         assert building(lambda: str(traceback)) == 1
@@ -1175,6 +1180,12 @@ class TestReadingFramesFromATraceback:
         part: Any = traceback[:2]
         assert type(part) is tuple
         assert [(frame.filename, frame.lineno) for frame in part] == [("a.py", 1), ("b.py", 2)]
+
+    def test_reversed_starts_from_the_most_recent_frame(self) -> None:
+        traceback = tracemalloc.Traceback((("c.py", 3), ("b.py", 2), ("a.py", 1)))
+
+        assert [frame.lineno for frame in traceback] == [1, 2, 3]
+        assert [frame.lineno for frame in reversed(traceback)] == [3, 2, 1]
 
     def test_membership_compares_filename_and_line(self) -> None:
         traceback = tracemalloc.Traceback(counted_frames())

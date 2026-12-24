@@ -172,6 +172,16 @@ def best_ns(func: Callable[[], Any], repeats: int = 5) -> float:
     return best
 
 
+def cost_ratio(func: Callable[[], Any], baseline: Callable[[], Any], rounds: int = 50) -> float:
+    """Fastest run of `func` over the fastest of `baseline`, taking turns.
+
+    Alternating puts a slow spell of the machine on both sides, where timing one
+    after the other can put all of it on a call that lasts microseconds.
+    """
+    pairs = [(best_ns(func, 1), best_ns(baseline, 1)) for _ in range(rounds)]
+    return min(pair[0] for pair in pairs) / min(pair[1] for pair in pairs)
+
+
 def peak_bytes(func: Callable[[], Any]) -> int:
     """Peak traced allocation while func runs."""
     tracemalloc.start()
@@ -243,7 +253,7 @@ class TestSingleKeyOperationsAreIndexed:
         def opening(path: pathlib.Path) -> Callable[[], None]:
             return lambda: backend.open(path, "r").close()
 
-        ratio = best_ns(opening(large)) / best_ns(opening(small))
+        ratio = cost_ratio(opening(large), opening(small))
 
         assert ratio < 3, f"100x the keys cost x{ratio:.1f} to open"
 
@@ -541,7 +551,7 @@ class TestNdbm:
         def opening(path: str) -> Callable[[], None]:
             return lambda: ndbm.open(path, "r").close()
 
-        ratio = best_ns(opening(large)) / best_ns(opening(small))
+        ratio = cost_ratio(opening(large), opening(small))
 
         assert ratio < 3, f"100x the keys cost x{ratio:.1f} to open"
 

@@ -246,7 +246,7 @@ Widget options reach Tk through one routine that rebuilds the argument tuple onc
 | `Image(imgtype, name, cnf, master, **k)` | O(k²) | O(k) | Names default to `pyimage<n>` from a class counter; the same quadratic option marshalling as widgets |
 | `PhotoImage(file=path)` / `PhotoImage(data=bytes)` / `BitmapImage(file=path)` | O(P) | O(P) | Decodes the whole image of P pixels into Tk's 32-bit buffer, whatever the file's depth, or the bitmap into one bit per pixel |
 | `Image.configure(**k)` / `image[key] = value`, `Image.__setitem__()` | O(k²) | O(k) | `file=` or `data=` reloads the image, O(P) |
-| `image[key]`, `Image.__getitem__()` / `PhotoImage.cget(option)` | O(m) | O(m) | One Tk call; the value's m characters, or on a `BitmapImage` the option's whole specification, its name and default included |
+| `image[key]`, `Image.__getitem__()` / `PhotoImage.__getitem__()` / `PhotoImage.cget(option)` | O(m) | O(m) | One Tk call; the value's m characters, or on a `BitmapImage` the option's whole specification, its name and default included |
 | `str(image)`, `Image.__str__()` | O(1) | O(1) | The stored image name |
 | `Image.height()` / `Image.width()` / `Image.type()` / `PhotoImage.get(x, y)` / `PhotoImage.transparency_get(x, y)` / `PhotoImage.transparency_set(x, y, boolean)` | O(1) | O(1) | |
 | `PhotoImage.blank()` | O(P) | O(1) | Clears every pixel to transparent |

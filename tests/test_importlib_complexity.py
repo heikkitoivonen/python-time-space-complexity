@@ -1937,6 +1937,8 @@ class TestResources:
         assert set(contents) >= {"data.txt", "__init__.py"}
         assert hasattr(resources, "Package")
         assert hasattr(resources, "Anchor") is (sys.version_info >= (3, 12))
+        assert hasattr(resources, "Resource") is (sys.version_info < (3, 13))
+        assert getattr(resources, "Resource", str) is str
 
     def test_traversable_resources_defaults_go_through_files(self, tmp_path: pathlib.Path) -> None:
         (tmp_path / "data.txt").write_bytes(b"payload")
