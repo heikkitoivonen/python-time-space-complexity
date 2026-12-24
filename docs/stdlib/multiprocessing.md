@@ -100,7 +100,9 @@ call `TerminateProcess()` and `interrupt()` is unavailable, there is no resource
 | `SimpleQueue.put(obj)` | O(b + w) | O(b) | Pickles in the caller, then writes under the writer lock |
 | `SimpleQueue.get()` | O(w + b) | O(b) | |
 | `SimpleQueue.empty()`, `SimpleQueue.close()` | O(1) | O(1) | |
-| `pickle.dumps(queue)`, `Queue.__getstate__()`, `SimpleQueue.__getstate__()` | O(1) | O(1) | Raises `RuntimeError` except while a process is being started, so a queue reaches a worker through `Process(args=...)` or a pool's `initargs`, not as a pool task argument. One made by the `fork` context raises it even then, if the child starts by another method |
+| `pickle.dumps(queue)`, `Queue.__getstate__()`, `JoinableQueue.__getstate__()`, `SimpleQueue.__getstate__()` | O(1) | O(1) | Raises `RuntimeError` except while a process is being started, so a queue reaches a worker through `Process(args=...)` or a pool's `initargs`, not as a pool task argument. One made by the `fork` context raises it even then, if the child starts by another method |
+| Unpickling a queue in a child, `Queue.__setstate__(state)`, `JoinableQueue.__setstate__(state)`, `SimpleQueue.__setstate__(state)` | O(1) | O(1) | The same pipe and locks, and for a `JoinableQueue` the same count of unfinished tasks. A `Queue` or `JoinableQueue` starts with an empty buffer and no feeder thread: items the parent has yet to write stay in the parent, whose feeder sends them |
+| `multiprocessing.queues.Queue[int]`, `Queue.__class_getitem__(item)`, `multiprocessing.queues.SimpleQueue[int]`, `SimpleQueue.__class_getitem__(item)` | O(1) | O(1) | A `types.GenericAlias` for type annotations. `multiprocessing.Queue` is a method, not the class, so subscripting it raises `TypeError`. `Queue` and `JoinableQueue` have it from Python 3.12 |
 
 ### Pipe and Connection
 
@@ -140,17 +142,23 @@ call `TerminateProcess()` and `interrupt()` is unavailable, there is no resource
 | `Semaphore.get_value()` | O(1) | O(1) | Raises `NotImplementedError` on macOS |
 | `with lock:`, `Lock.__enter__()`, `Lock.__exit__(exc_type, exc_val, exc_tb)` | O(w) | O(1) | `acquire()` with no timeout, then `release()`; the same for an `RLock` and both semaphores |
 | `pickle.dumps(lock)`, `Lock.__getstate__()` | O(1) | O(1) | Raises `RuntimeError` when a `Queue` would; so does an `RLock`, a semaphore, a `Condition`, an `Event` or a `Barrier` |
+| Unpickling a lock in a child, `Lock.__setstate__(state)` | O(1) | O(1) | Opens the same operating-system semaphore; the same for an `RLock` and both semaphores. An `RLock` its parent holds is not held by the child |
+| `repr(lock)`, `Lock.__repr__()`, `RLock.__repr__()` | O(ℓ) | O(ℓ) | ℓ = the length of the names shown. If the calling thread took the lock, names the process and, unless its name is `MainThread`, the thread; otherwise says `SomeOtherThread`, `SomeOtherProcess` or, for a free lock, `None`. An `RLock` adds how many times the caller holds it. Does not wait for the lock |
+| `repr(semaphore)`, `Semaphore.__repr__()`, `BoundedSemaphore.__repr__()` | O(1) | O(1) | The count, `unknown` on macOS, without waiting; for a `BoundedSemaphore`, also the initial value |
 
 ### Condition
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `multiprocessing.Condition(lock=None)` | O(1) | O(1) | A new `RLock` unless given a lock |
-| `Condition.acquire()`, `Condition.release()`, `with condition:` | O(w) | O(1) | The underlying lock's |
+| `Condition.acquire()`, `Condition.release()` | O(w) | O(1) | The underlying lock's |
+| `with condition:`, `Condition.__enter__()`, `Condition.__exit__(exc_type, exc_val, exc_tb)` | O(w) | O(1) | Acquires the underlying lock with no timeout, then releases it once, even if the block raised |
 | `Condition.wait(timeout=None)` | O(w + d) | O(1) | Releases a lock held d times all the way, waits, and takes it back d times |
 | `Condition.wait_for(predicate, timeout=None)` | O(w + c·(f + d)) | O(f) | c = predicate calls, one before waiting and one per wakeup |
 | `Condition.notify(n=1)` | O(u + t + w) | O(1) | u = sleepers it wakes, t = waits that timed out since the last notify, whose bookkeeping it clears first. It waits for every woken sleeper to acknowledge, so a sleeper killed mid-wait blocks it for good |
 | `Condition.notify_all()` | O(v + t + w) | O(1) | `notify()` for every sleeper |
+| `pickle.dumps(condition)`, `Condition.__getstate__()`, `Condition.__setstate__(state)` | O(1) | O(1) | Pickling raises `RuntimeError` when a `Queue` would. A child given the condition has the same lock and sleepers, so its `notify()` wakes a waiter in the parent |
+| `repr(condition)`, `Condition.__repr__()` | O(ℓ) | O(ℓ) | The underlying lock's `repr()` and the number of sleepers, `unknown` on macOS; does not wait for the lock |
 
 ### Event
 
@@ -160,6 +168,7 @@ call `TerminateProcess()` and `interrupt()` is unavailable, there is no resource
 | `Event.set()` | O(v + t + w) | O(1) | Wakes every waiter through `notify_all()`, killed-sleeper hang included |
 | `Event.clear()`, `Event.is_set()` | O(w) | O(1) | Both take the event's lock |
 | `Event.wait(timeout=None)` | O(w) | O(1) | Immediate once set |
+| `repr(event)`, `Event.__repr__()` | O(w) | O(1) | Shows `set` or `unset`. Calls `is_set()`, so it waits for the event's lock, which a `set()` in progress holds |
 
 ### Barrier
 
@@ -169,6 +178,9 @@ call `TerminateProcess()` and `interrupt()` is unavailable, there is no resource
 | `Barrier.wait(timeout=None)` | O(w + v + f) | O(f) | The last of the parties runs `action`, f, and wakes the others; a timeout that expires breaks the barrier |
 | `Barrier.reset()`, `Barrier.abort()` | O(v + w) | O(1) | Every waiter raises `BrokenBarrierError`; `abort()` leaves the barrier broken, `reset()` does not |
 | `Barrier.parties`, `Barrier.n_waiting`, `Barrier.broken` | O(1) | O(1) | |
+| `pickle.dumps(barrier)` | O(b) | O(b) | b = the pickled `action`. One that cannot be pickled, such as a lambda, fails first; then the barrier's condition raises `RuntimeError` when a `Queue` would |
+| `Barrier.__getstate__()`, `Barrier.__setstate__(state)` | O(1) | O(1) | Hand over the shared count of waiters, so parties in different processes meet at one barrier. `__getstate__()` never raises by itself |
+| `repr(barrier)`, `Barrier.__repr__()` | O(1) | O(1) | `n_waiting` and `parties`, or that the barrier is broken, without waiting |
 
 ### Value and Array
 

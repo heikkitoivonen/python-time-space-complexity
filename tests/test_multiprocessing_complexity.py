@@ -122,7 +122,30 @@ Measurement scope:
   queues raises RuntimeError outside a process start, as passing a Queue to
   ``Pool.apply()`` does, while a ``spawn`` pool's worker puts into a Queue it
   got through ``initargs``. A Queue, SimpleQueue or Lock from the ``fork``
-  context raises it while a ``spawn`` child is being started too.
+  context raises it while a ``spawn`` child is being started too. Called
+  directly, ``__getstate__()`` raises it for each of them but an Event, which
+  has none of its own, and a Barrier, whose action has been pickled once by the
+  time its Condition refuses and which a lambda action fails before that.
+  Leaving a Condition's block twice entered releases one hold, with an
+  exception in flight too.
+* ``__setstate__``, in one ``spawn`` child given every primitive while the
+  parent holds the Lock and the RLock: the Lock and the RLock read
+  ``SomeOtherProcess`` and the RLock refuses the child; the Queue arrives with
+  an empty buffer and no feeder while the parent has one item in its feeder and
+  one buffered, and the child's own item overtakes both. The child's
+  ``release()``, ``acquire()`` and ``task_done()`` take effect in the parent, its
+  ``notify()`` wakes the parent's sleeper and its ``Barrier.wait()`` releases the
+  parent's waiter. A Lock this thread took still names it in ``repr()`` once the
+  child has released it, since that reads this process's own count.
+* ``repr()``: a Lock and an RLock held by another thread, by the caller in a
+  named thread and by the caller in one named ``MainThread``; a Semaphore at 0
+  and a BoundedSemaphore at 2 of 3; a Condition with one sleeper and with one
+  timed-out wait; a Barrier with one of two waiting and a broken one. Each but
+  the Event's returns while another thread holds the primitive, and the Event's
+  is still blocked after 50 ms with the event's lock held.
+* ``multiprocessing.queues.SimpleQueue[int]`` is a GenericAlias, as are
+  ``Queue[int]`` and ``JoinableQueue[int]`` from 3.12 and not before;
+  ``multiprocessing.Queue[int]`` raises TypeError.
 * Shared ctypes: ``Value(lock=False)`` is the bare ctypes object; a counting
   lock passed to ``Value`` is taken once per read or write of ``value`` -
   twice for ``+=`` - and by ``Array`` once per item, once per slice and never
@@ -229,18 +252,22 @@ Not settled here:
 * The deadlock of two peers that both send a large message before receiving
   is inferred from the one-way block, not staged.
 * macOS, where ``Queue.qsize()`` and ``Semaphore.get_value()`` raise
-  NotImplementedError and a ``BoundedSemaphore`` checks over-release only
-  for an initial value of 1: the tests skip those assertions or guard them
-  on ``sys.platform``, so no run here verifies them. The SharedMemory and
-  ShareableList tests look blocks up in /dev/shm and run on Linux only,
-  except the ShareableList slot sizes and the tests of indexing, ``repr()``
-  and copying, which run everywhere.
+  NotImplementedError, a semaphore's or condition's ``repr()`` shows ``unknown``
+  for the count, as a lock's does before 3.12 unless the caller holds it, and a
+  ``BoundedSemaphore`` checks over-release only for an initial value of 1: the
+  tests skip those assertions or guard them on ``sys.platform``, so no run on
+  Linux verifies them. The SharedMemory and ShareableList tests look blocks up
+  in /dev/shm and run on Linux only, except the ShareableList slot sizes and the
+  tests of indexing, ``repr()`` and copying, which run everywhere.
 * Windows, where ``Pipe()`` returns a PipeConnection, ``Listener`` uses a
   named pipe whose ``last_accepted`` stays None, the signals are
   TerminateProcess, ``interrupt()`` is missing, there is no resource
   tracker, ``SharedMemory.unlink()`` does nothing, and
   ``multiprocessing.popen_spawn_win32`` imports ``msvcrt``, which is also why
   the page-scoped audit reports that module as an import error here.
+* The number of sleepers in a Condition's ``repr()`` is the difference of two
+  counts read one after the other without the lock, so while a ``notify()`` is
+  in flight it can be off by the sleepers being woken; the test reads it at rest.
 
 Not varied: pool workers beyond two except for the default count, pickled
 sizes beyond a few kilobytes except for the 4 MiB blocking send, manager
@@ -420,6 +447,15 @@ class Blocking:
         return {}
 
 
+class Held(Blocking):
+    """Holds it for as long as the gate stays shut, which the test must open in any case."""
+
+    def __getstate__(self) -> dict[str, int]:
+        FEEDER_ENTERED.set()
+        FEEDER_GATE.wait()
+        return {}
+
+
 def identity(value: Any) -> Any:
     return value
 
@@ -531,6 +567,32 @@ def keep(target: Any) -> None:
 
 def put_into_kept(item: int) -> None:
     KEPT["queue"].put(item)
+
+
+def use_primitives_the_parent_holds(conn: Any, shared: dict[str, Any]) -> None:
+    """Report what the primitives look like on arrival, then act on each for the parent to see."""
+    lock, rlock, condition = shared["lock"], shared["rlock"], shared["condition"]
+    conn.send(
+        {
+            "lock": repr(lock),
+            "rlock": repr(rlock),
+            "rlock taken": rlock.acquire(False),
+            "condition": repr(condition),
+            "barrier": repr(shared["barrier"]).partition(": ")[2],
+            "buffered": len(shared["queue"]._buffer),
+            "feeder": shared["queue"]._thread,
+        }
+    )
+    lock.release()
+    shared["semaphore"].acquire()
+    shared["simple"].put("child")
+    shared["queue"].put("child")
+    shared["joinable"].get(timeout=WAIT)
+    shared["joinable"].task_done()
+    with condition:
+        condition.notify()
+    shared["barrier"].wait(WAIT)
+    conn.close()
 
 
 class HoldsAPool:
@@ -1515,6 +1577,162 @@ class TestPicklingPrimitives:
             assert queue.get(timeout=WAIT) == 5
 
 
+class TestPrimitivesInAChild:
+    """The ``__setstate__()`` rows: what a queue or primitive unpickled in a child is."""
+
+    def test_each_is_the_parents_with_no_hold_and_no_buffered_items(self) -> None:
+        FEEDER_ENTERED.clear()
+        FEEDER_GATE.clear()
+        context = multiprocessing.get_context("spawn")
+        shared: dict[str, Any] = {
+            "lock": context.Lock(),
+            "rlock": context.RLock(),
+            "semaphore": context.BoundedSemaphore(3),
+            "condition": context.Condition(),
+            "barrier": context.Barrier(2, action=os.getpid),
+            "queue": context.Queue(),
+            "joinable": context.JoinableQueue(),
+            "simple": context.SimpleQueue(),
+        }
+        woken: list[bool] = []
+        arrivals: list[int] = []
+
+        def sleep() -> None:
+            with shared["condition"]:
+                woken.append(shared["condition"].wait(WAIT * 3))
+
+        helpers = [
+            spawn_thread(sleep),
+            spawn_thread(lambda: arrivals.append(shared["barrier"].wait(WAIT * 3))),
+        ]
+        parent_end, child_end = context.Pipe()
+        child: Any = context.Process(
+            target=use_primitives_the_parent_holds, args=(child_end, shared)
+        )
+        try:
+            assert wait_until(lambda: shared["barrier"].n_waiting == 1)
+            assert wait_until(lambda: not shared["condition"]._sleeping_count._semlock._is_zero())
+            with shared["condition"]:  # taken once the sleeper has let go of it
+                pass
+            shared["joinable"].put("task")
+            # The feeder holds the first item and the second is still buffered.
+            shared["queue"].put(Held())
+            assert FEEDER_ENTERED.wait(WAIT)
+            shared["queue"].put("parent")
+            shared["lock"].acquire()
+            shared["rlock"].acquire()
+            child.start()
+            child_end.close()
+
+            assert parent_end.poll(WAIT * 3)
+            sleepers = "unknown" if sys.platform == "darwin" else 1
+            unknown = LOCK_REPR_READS_THE_COUNT
+            other = "unknown, unknown" if unknown else "SomeOtherProcess, nonzero"
+            free = "unknown, unknown" if unknown else "None, 0"
+            assert parent_end.recv() == {
+                "lock": f"<Lock(owner={other.partition(',')[0]})>",
+                "rlock": f"<RLock({other})>",
+                "rlock taken": False,
+                "condition": f"<Condition(<RLock({free})>, {sleepers})>",
+                "barrier": "waiters=1/2>",
+                "buffered": 0,
+                "feeder": None,
+            }
+            assert wait_until(lambda: not shared["simple"].empty())
+            assert shared["simple"].get() == "child"
+            process = multiprocessing.current_process().name
+            assert repr(shared["lock"]).startswith(f"<Lock(owner={process}")
+            assert shared["lock"].acquire(False), "the child's release() had no effect"
+            assert shared["queue"].get(timeout=WAIT) == "child"
+            join_threads(helpers)
+            unfinished = shared["joinable"]._unfinished_tasks._semlock
+            assert wait_until(unfinished._is_zero), "the child's task_done() had no effect"
+            shared["joinable"].join()
+            assert woken == [True]
+            assert arrivals == [0]
+            join_process(child)
+            assert child.exitcode == 0
+            taken = [shared["semaphore"].acquire(False) for _ in range(3)]
+            assert taken == [True, True, False], "the child's acquire() had no effect"
+
+            assert shared["queue"].empty(), "the parent's items arrived with the feeder held"
+            FEEDER_GATE.set()
+            assert isinstance(shared["queue"].get(timeout=WAIT), Held)
+            assert shared["queue"].get(timeout=WAIT) == "parent"
+        finally:
+            FEEDER_GATE.set()
+            killed = False
+            if child.pid is not None:
+                child.join(WAIT)
+                if child.is_alive():
+                    child.kill()
+                    child.join(WAIT)
+                    killed = True
+            parent_end.close()
+            for name in ("queue", "joinable"):
+                shared[name].close()
+                if killed:  # it may have died holding the writer lock the feeder needs
+                    shared[name].cancel_join_thread()
+                else:
+                    shared[name].join_thread()
+            shared["simple"].close()
+
+    @pytest.mark.parametrize(
+        "factory",
+        [
+            "Queue",
+            "JoinableQueue",
+            "SimpleQueue",
+            "Lock",
+            "RLock",
+            "Semaphore",
+            "BoundedSemaphore",
+            "Condition",
+        ],
+    )
+    def test_getstate_itself_refuses_outside_a_process_start(self, factory: str) -> None:
+        primitive = getattr(multiprocessing, factory)()
+
+        with pytest.raises(RuntimeError, match=f"^{factory} objects .* through inheritance"):
+            primitive.__getstate__()
+
+    def test_a_barrier_pickles_its_action_and_its_condition_refuses(self) -> None:
+        barrier: Any = multiprocessing.Barrier(1, action=cast("Any", Counting("action")))
+        PICKLES.clear()
+
+        with pytest.raises(RuntimeError, match="^Condition objects .* through inheritance"):
+            pickle.dumps(barrier)
+
+        assert PICKLES == ["action"]
+        assert barrier.__getstate__()[:3] == (1, barrier._action, None)
+
+    def test_a_barrier_action_that_cannot_be_pickled_fails_first(self) -> None:
+        with pytest.raises((pickle.PicklingError, AttributeError)):
+            pickle.dumps(multiprocessing.Barrier(1, action=lambda: None))
+
+
+class TestQueueSubscription:
+    """``Queue.__class_getitem__()`` and ``SimpleQueue.__class_getitem__()``."""
+
+    def test_the_classes_are_subscriptable_and_the_factories_are_not(self) -> None:
+        classes: list[Any] = [multiprocessing.queues.SimpleQueue]
+        if sys.version_info >= (3, 12):
+            classes += [multiprocessing.queues.Queue, multiprocessing.queues.JoinableQueue]
+        else:
+            for cls in (multiprocessing.queues.Queue, multiprocessing.queues.JoinableQueue):
+                with pytest.raises(TypeError):
+                    cast("Any", cls)[int]
+
+        for cls in classes:
+            alias = cls[int]
+            assert isinstance(alias, types.GenericAlias)
+            assert alias.__origin__ is cls
+            assert alias.__args__ == (int,)
+        for factory in (multiprocessing.Queue, multiprocessing.SimpleQueue):
+            with pytest.raises(TypeError, match="not subscriptable"):
+                cast("Any", factory)[int]
+
+
 class TestConnectionRows:
     """Pipe() and the Connection objects it returns."""
 
@@ -1835,6 +2053,17 @@ class TestSynchronizationRows:
         assert primitive.acquire(False), "leaving the block did not release it"
         primitive.release()
 
+    def test_leaving_a_condition_block_releases_the_lock_once_even_on_an_error(self) -> None:
+        condition = multiprocessing.Condition()
+        semlock = cast("Any", condition)._lock._semlock
+
+        with condition:
+            with pytest.raises(KeyError), condition:
+                assert semlock._count() == 2
+                raise KeyError
+            assert semlock._count() == 1
+        assert semlock._count() == 0
+
     def test_notify_wakes_n_sleepers_and_notify_all_the_rest(self) -> None:
         condition = multiprocessing.Condition()
         woken: list[tuple[int, bool]] = []
@@ -2073,6 +2302,113 @@ class TestSynchronizationRows:
 
         assert result.returncode == 0, result.stderr
         assert result.stdout.split() == ["True", str(method != "fork")]
+
+
+def in_thread(function: Callable[[], object], name: str = "helper") -> object:
+    """Call a function in a named thread and return its result, failing if it blocks."""
+    results: list[object] = []
+    thread = threading.Thread(target=lambda: results.append(function()), name=name, daemon=True)
+    thread.start()
+    join_threads([thread])
+    return results[0]
+
+
+# Before 3.12 a lock's repr() reads the count that macOS does not provide.
+LOCK_REPR_READS_THE_COUNT = sys.platform == "darwin" and sys.version_info < (3, 12)
+LOCK_REPR_REASON = "before Python 3.12 a lock's repr() calls sem_getvalue(), which macOS lacks"
+
+
+class TestSynchronizationReprs:
+    """What each ``__repr__()`` reads, and which one waits for a lock."""
+
+    @pytest.mark.skipif(LOCK_REPR_READS_THE_COUNT, reason=LOCK_REPR_REASON)
+    def test_a_lock_names_the_calling_thread_and_no_other_owner(self) -> None:
+        process = multiprocessing.current_process().name
+        lock = multiprocessing.Lock()
+        rlock = multiprocessing.RLock()
+        assert (repr(lock), repr(rlock)) == ("<Lock(owner=None)>", "<RLock(None, 0)>")
+
+        def held() -> tuple[str, str]:
+            with lock, rlock, rlock:
+                return repr(lock), repr(rlock)
+
+        assert in_thread(held, "a-name") == (
+            f"<Lock(owner={process}|a-name)>",
+            f"<RLock({process}|a-name, 2)>",
+        )
+        assert in_thread(held, "MainThread") == (
+            f"<Lock(owner={process})>",
+            f"<RLock({process}, 2)>",
+        )
+        with lock, rlock:
+            assert in_thread(lambda: (repr(lock), repr(rlock))) == (
+                "<Lock(owner=SomeOtherThread)>",
+                "<RLock(SomeOtherThread, nonzero)>",
+            )
+
+    def test_a_semaphore_shows_its_count_without_waiting(self) -> None:
+        semaphore = multiprocessing.Semaphore(1)
+        bounded = multiprocessing.BoundedSemaphore(3)
+
+        with semaphore, bounded:
+            counts = ("unknown", "unknown") if sys.platform == "darwin" else (0, 2)
+            assert in_thread(lambda: (repr(semaphore), repr(bounded))) == (
+                f"<Semaphore(value={counts[0]})>",
+                f"<BoundedSemaphore(value={counts[1]}, maxvalue=3)>",
+            )
+
+    @pytest.mark.skipif(LOCK_REPR_READS_THE_COUNT, reason=LOCK_REPR_REASON)
+    def test_a_condition_shows_its_lock_and_sleepers_without_waiting(self) -> None:
+        condition = multiprocessing.Condition(multiprocessing.Lock())
+        shown = (lambda count: "unknown") if sys.platform == "darwin" else str
+        waiting = threading.Event()
+
+        def sleep() -> None:
+            with condition:
+                waiting.set()
+                condition.wait(WAIT)
+
+        sleeper = spawn_thread(sleep)
+        assert waiting.wait(WAIT)
+        with condition:  # taken once the sleeper is asleep and has let go of it
+            assert in_thread(lambda: repr(condition)) == (
+                f"<Condition(<Lock(owner=SomeOtherThread)>, {shown(1)})>"
+            )
+            condition.notify()
+        join_threads([sleeper])
+        with condition:
+            condition.wait(0)
+        assert repr(condition) == f"<Condition(<Lock(owner=None)>, {shown(0)})>"
+
+    def test_an_event_repr_waits_for_the_events_lock(self) -> None:
+        event = multiprocessing.Event()
+        assert repr(event).endswith(" unset>")
+        event.set()
+        assert repr(event).endswith(" set>")
+        shown: list[str] = []
+
+        with cast("Any", event)._cond:
+            reader = spawn_thread(lambda: shown.append(repr(event)))
+            reader.join(SHORT)
+            assert reader.is_alive(), "repr() returned while the event's lock was held"
+        join_threads([reader])
+        assert shown[0].endswith(" set>")
+
+    def test_a_barrier_shows_its_waiters_without_waiting(self) -> None:
+        barrier = multiprocessing.Barrier(2)
+
+        def shown() -> str:
+            return repr(barrier).partition(": ")[2]
+
+        assert shown() == "waiters=0/2>"
+        waiter = spawn_thread(lambda: barrier.wait(WAIT))
+        assert wait_until(lambda: barrier.n_waiting == 1)
+        with cast("Any", barrier)._cond:
+            assert in_thread(shown) == "waiters=1/2>"
+        barrier.wait(WAIT)
+        join_threads([waiter])
+        barrier.abort()
+        assert shown() == "broken>"
 
 
 class TestSharedCtypesRows:
