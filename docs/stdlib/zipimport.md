@@ -11,8 +11,9 @@ for: nothing caches member data or compiled code, and nothing writes bytecode ba
 archive.
 
 `n` is the entries in the archive's central directory, and `b` is the size of the one member being
-read, compressed and inflated. Entry names are priced at O(1), and compiling or unmarshalling a
-member at O(b); running a module's body is the module's own cost and is not priced here.
+read, compressed and inflated. Paths and entry names are priced at O(1), and compiling or
+unmarshalling a member at O(b); running a module's body is the module's own cost and is not priced
+here.
 
 ## Complexity Reference
 
@@ -33,6 +34,7 @@ member at O(b); running a module's body is the module's own cost and is not pric
 | `zipimporter.invalidate_caches()` | O(1) | O(1) | Drops the cached directory, and the next lookup rereads it, O(n). Python 3.11 and 3.12 reread it here, O(n) |
 | `zipimporter.get_resource_reader(fullname)` | O(1) | O(1) | Each `files()` call on the reader opens the archive with `zipfile` and reads its central directory again, O(n) |
 | `zipimporter.archive`, `zipimporter.prefix` | O(1) | O(1) | The archive's path, and the subpath inside it: `''`, or ending in a separator |
+| `repr(importer)`, `zipimporter.__repr__()` | O(1) | O(1) | Shows `archive` and `prefix`, joined by a separator; reads nothing from the archive |
 
 ### Constants and exceptions
 

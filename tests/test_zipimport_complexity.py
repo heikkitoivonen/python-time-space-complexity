@@ -53,6 +53,10 @@ Measurement scope:
   `ZipImportError` subclasses `ImportError` and is raised for a file that is
   not an archive and a module the archive lacks; `archive` and `prefix` are
   asserted on a subpath.
+* `repr()` of an importer is asserted in full with and without a prefix after
+  its archive and cached directory are deleted, reads no directory or member,
+  and gives the same text for an instance that holds only `archive` and
+  `prefix`.
 * The Version Notes are asserted on both sides of each boundary: a directory
   with no entry of its own is found as a namespace package on 3.14+ and not
   before; a module in a 70,001-entry archive, which `zipfile` writes with a
@@ -68,7 +72,7 @@ Not settled here:
   are not built; the 3.13 boundary is asserted on entry count alone.
 * Compiling and unmarshalling are priced at O(b). Compile cost is the
   compiler's, and pathological sources are not varied.
-* Entry names are priced at O(1); name length, path depth, compression
+* Paths and entry names are priced at O(1); their length, path depth, compression
   method and archive comments are not varied. Construction on a file that is
   not an archive is asserted to raise, and its cost is not measured.
 * API coverage: the page-scoped audit reports no missing names.
@@ -623,6 +627,30 @@ class TestLoaderProtocol:
 
         assert reads == 3
         assert files[0].joinpath("data.txt").read_text() == "x"
+
+
+class TestRepr:
+    """`repr(importer)` | O(1) | O(1): `archive` and `prefix` joined by a
+    separator, with nothing read from the archive."""
+
+    @pytest.mark.parametrize("subpath", ["", "lib"])
+    def test_repr_formats_the_two_attributes_and_reads_nothing(
+        self, tmp_path: pathlib.Path, calls: Calls, subpath: str
+    ) -> None:
+        archive = build(tmp_path / "a.zip", {"lib/mod.py": ""})
+        importer = zipimport.zipimporter(os.path.join(archive, subpath) if subpath else archive)
+        prefix = subpath + os.sep if subpath else ""
+        bare = object.__new__(zipimport.zipimporter)
+        bare.archive, bare.prefix = archive, prefix
+        del zipimport._zip_directory_cache[archive]  # type: ignore[attr-defined]  # noqa: SLF001
+        os.unlink(archive)
+        calls.reset()
+
+        text = repr(importer)
+
+        assert text == f'<zipimporter object "{archive}{os.sep}{prefix}">'
+        assert repr(bare) == text, "repr() used more than archive and prefix"
+        assert (calls.directory, calls.member) == (0, 0)
 
 
 class TestVersionBoundaries:
