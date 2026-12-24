@@ -40,6 +40,19 @@ Measurement scope:
 * `open()` is asserted to pick its mode from `file.mode`, to default to
   `'rb'`, and to reject any other mode; `close()` is asserted to close a file
   it opened by name and to leave a file object open.
+* Entering a `with` block returns the object itself, with no read, write or
+  seek. Leaving it, and dropping the last reference, close a file opened by
+  name and leave a file object open. For a writer of 11 and 100,001 frames both
+  patch the header with the same three seeks, and an exception from the block
+  reaches the caller as the same object. With no parameters set, `close()`,
+  the `with` block and the finalizer each hit `wave.Error`: the first two
+  raise it, in the block's place if the block raised, the finalizer hands it
+  to `sys.unraisablehook`, and the named file is closed, and empty, after all
+  three; a second `close()` does nothing. A sink that refuses to seek gives
+  `OSError` in the same places, with the header still holding the first
+  call's frame count; one with no `tell()` gives `AttributeError` from
+  `close()`. When a reference cycle holds a writer and the only reference to
+  its file, the file is closed first and ends up short of the frames written.
 * Version notes: a `WAVE_FORMAT_EXTENSIBLE` PCM header reads on 3.12+ and
   raises `wave.Error` before; `getmarkers()` and `getmark()` warn on 3.13
   and 3.14, not before, and are gone from 3.15. A float (format 3) file
@@ -60,6 +73,14 @@ Not settled here:
   and `writeframes()` byte-swap samples wider than a byte into a copy. It is
   read from `_byteswap` in Lib/wave.py; the space tests here are skipped on a
   big-endian host, and no run this project performs is on one.
+* `__del__()` is priced as the `close()` it calls. When an unreferenced object
+  is collected is the interpreter's to decide; the tests drop the last
+  reference and call `gc.collect()`. Freeing the object is not priced. The
+  cycle test pins the order CPython 3.11 to 3.15 finalizes a file created
+  before its writer in; no version promises it, which is why the page says
+  the file can be closed first.
+* What the file object's own `flush()` and `close()` cost is its business; the
+  sinks here count seeks, not the bytes those calls push out.
 * The per-chunk cost of skipping on a seekable stream is one `seek()`; what
   that `seek()` costs is the file object's business and is not measured.
 * `Wave_read.getfp()`, `Wave_read.initfp()`, `Wave_write.initfp()` and,
@@ -75,6 +96,7 @@ Not settled here:
 from __future__ import annotations
 
 import array
+import gc
 import io
 import os
 import pathlib
@@ -615,6 +637,254 @@ class TestOpenAndClose:
         opened = wav._i_opened_the_file  # type: ignore[attr-defined]  # noqa: SLF001
         wav.close()
         assert opened.closed
+
+
+def patching_writer(sink: Any, frames: int = 100) -> wave.Wave_write:
+    """A writer whose header holds one frame while `frames` more follow it."""
+    out = stereo_writer(sink)
+    out.writeframesraw(bytes(4))
+    out.writeframesraw(bytes(4 * frames))
+    return out
+
+
+class UnseekableSink(RecordingSink):
+    """A write target that refuses to seek or tell, like a pipe."""
+
+    def tell(self) -> int:
+        raise io.UnsupportedOperation("tell")
+
+    def seek(self, position: int, whence: int = 0) -> int:
+        raise io.UnsupportedOperation("seek")
+
+
+@pytest.fixture
+def reported(monkeypatch: pytest.MonkeyPatch) -> list[BaseException | None]:
+    """What finalizers could not raise, recorded from `sys.unraisablehook`."""
+    errors: list[BaseException | None] = []
+    gc.collect()  # earlier tests' finalizers run before the hook is replaced
+    monkeypatch.setattr(sys, "unraisablehook", lambda u: errors.append(u.exc_value))
+    return errors
+
+
+class TestContextManagerAndFinalizer:
+    """`__enter__()` returns the object; `__exit__()` and `__del__()` are
+    `close()` | O(1) | O(1): a writer's header is patched, only a file opened
+    by name is closed, and only the finalizer keeps an error from the caller."""
+
+    def test_entering_returns_the_object_and_does_no_io(self) -> None:
+        stream = CountingStream(wav_bytes(10))
+        wav = open_read(stream)
+        counts = (stream.bytes_read, stream.seeks)
+        assert wav.__enter__() is wav
+        assert (stream.bytes_read, stream.seeks) == counts
+
+        sink = RecordingSink()
+        out = stereo_writer(sink)
+        assert out.__enter__() is out
+        assert (sink.written, sink.seeks) == ([], 0)
+        out.close()
+
+    @pytest.mark.parametrize("ending", ["with", "del"])
+    def test_a_reader_closes_only_a_file_it_opened(
+        self, ending: str, tmp_path: pathlib.Path
+    ) -> None:
+        path = tmp_path / "a.wav"
+        path.write_bytes(wav_bytes(3))
+        stream = io.BytesIO(wav_bytes(3))
+
+        def finish(wav: wave.Wave_read) -> None:
+            if ending == "with":
+                with wav:
+                    pass
+
+        wav = wave.open(str(path), "rb")
+        opened = wav._i_opened_the_file  # type: ignore[attr-defined]  # noqa: SLF001
+        finish(wav)
+        if ending == "del":
+            assert not opened.closed
+            del wav
+            gc.collect()
+        assert opened.closed
+
+        passed = wave.open(stream, "rb")
+        finish(passed)
+        del passed
+        gc.collect()
+        assert not stream.closed
+
+    def test_a_reader_does_not_suppress_an_exception(self) -> None:
+        error = KeyError("raised in the block")
+
+        with (
+            pytest.raises(KeyError) as caught,
+            wave.open(io.BytesIO(wav_bytes(1)), "rb"),
+        ):
+            raise error
+
+        assert caught.value is error
+
+    @pytest.mark.parametrize("ending", ["with", "del"])
+    @pytest.mark.parametrize("frames", [10, 100_000])
+    def test_a_writer_patches_once_and_leaves_a_file_object_open(
+        self, ending: str, frames: int
+    ) -> None:
+        sink = RecordingSink()
+        buffer = io.BytesIO()
+        for target in (sink, buffer):
+            out = patching_writer(target, frames)
+            assert sink.seeks == (0 if target is sink else 3)
+            if ending == "with":
+                with out:
+                    pass
+                if target is sink:
+                    assert sink.seeks == 3, "patched before the writer is collected"
+            del out
+            gc.collect()
+
+        assert sink.seeks == 3
+        assert not buffer.closed
+        buffer.seek(0)
+        assert wave.open(buffer, "rb").getnframes() == 1 + frames
+
+    @pytest.mark.parametrize("ending", ["with", "del"])
+    def test_a_writer_closes_a_file_it_opened(self, ending: str, tmp_path: pathlib.Path) -> None:
+        path = str(tmp_path / "a.wav")
+        out = wave.open(path, "wb")
+        opened = out._i_opened_the_file  # type: ignore[attr-defined]  # noqa: SLF001
+        out.setparams((1, 1, 8000, 0, "NONE", "not compressed"))
+        out.writeframesraw(bytes(4))
+        out.writeframesraw(bytes(6))
+        if ending == "with":
+            with out:
+                pass
+        else:
+            del out
+            gc.collect()
+
+        assert opened.closed
+        with wave.open(path, "rb") as wav:
+            assert wav.getnframes() == 10
+
+    def test_a_writer_does_not_suppress_an_exception(self) -> None:
+        sink = RecordingSink()
+        error = KeyError("raised in the block")
+
+        with pytest.raises(KeyError) as caught, patching_writer(sink):
+            raise error
+
+        assert caught.value is error
+        assert sink.seeks == 3, "the header is patched on the way out"
+
+    @pytest.mark.parametrize("missing", ["setnchannels", "setsampwidth", "setframerate"])
+    def test_close_needs_three_parameters_and_closes_the_file_anyway(
+        self, missing: str, tmp_path: pathlib.Path
+    ) -> None:
+        path = tmp_path / "a.wav"
+        out = wave.open(str(path), "wb")
+        opened = out._i_opened_the_file  # type: ignore[attr-defined]  # noqa: SLF001
+        for setter in {"setnchannels", "setsampwidth", "setframerate"} - {missing}:
+            getattr(out, setter)(1)
+
+        with pytest.raises(wave.Error, match="not specified"):
+            out.close()
+
+        assert opened.closed
+        assert path.read_bytes() == b""
+        out.close()  # already closed, so nothing is left to raise
+
+    def test_an_error_from_close_replaces_the_one_from_the_block(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        error = KeyError("raised in the block")
+        path = tmp_path / "a.wav"
+        out = wave.open(str(path), "wb")
+        opened = out._i_opened_the_file  # type: ignore[attr-defined]  # noqa: SLF001
+
+        with pytest.raises(wave.Error, match="not specified") as unset, out:
+            raise error
+        assert unset.value.__context__ is error
+        assert opened.closed
+        assert path.read_bytes() == b""
+
+        out = patching_writer(UnseekableSink())
+        with pytest.raises(OSError) as unseekable, out:
+            raise error
+        assert unseekable.value.__context__ is error
+
+    def test_an_unseekable_stream_raises_only_when_a_patch_is_due(self) -> None:
+        out = patching_writer(UnseekableSink())
+        with pytest.raises(OSError):
+            out.close()
+
+        class WriteOnly:
+            def write(self, data: Any) -> int:
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+        out = patching_writer(WriteOnly())
+        with pytest.raises(AttributeError, match="tell"):
+            out.close()
+
+        sink = UnseekableSink()
+        with stereo_writer(sink, nframes=100) as out:
+            out.writeframesraw(bytes(4 * 100))
+        assert sink.position == 44 + 400
+
+    def test_the_finalizer_does_not_raise_and_still_closes(
+        self, tmp_path: pathlib.Path, reported: list[BaseException | None]
+    ) -> None:
+        path = tmp_path / "a.wav"
+        out = wave.open(str(path), "wb")
+        opened = out._i_opened_the_file  # type: ignore[attr-defined]  # noqa: SLF001
+        del out
+        gc.collect()
+
+        assert [type(error) for error in reported] == [wave.Error]
+        assert opened.closed
+        assert path.read_bytes() == b"", "the header is missing"
+
+        reported.clear()
+        sink = UnseekableSink()
+        out = patching_writer(sink)
+        del out
+        gc.collect()
+
+        assert len(reported) == 1 and isinstance(reported[0], OSError)
+        header = b"".join(sink.written)[:44]
+        assert struct.unpack_from("<L", header, 40)[0] == 4, "one frame, not 101"
+
+    @pytest.mark.parametrize("in_a_cycle", [False, True])
+    def test_a_cycle_holding_the_file_too_can_lose_the_output(
+        self, in_a_cycle: bool, tmp_path: pathlib.Path, reported: list[BaseException | None]
+    ) -> None:
+        path = tmp_path / "a.wav"
+
+        def write_and_drop() -> None:
+            out = patching_writer(open(path, "wb"))  # noqa: SIM115
+            if in_a_cycle:
+                cycle: list[object] = [out]
+                cycle.append(cycle)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ResourceWarning)
+            enabled = gc.isenabled()
+            gc.disable()  # an early collection would change the order files are finalized in
+            try:
+                write_and_drop()
+                gc.collect()
+            finally:
+                if enabled:
+                    gc.enable()
+
+        if in_a_cycle:
+            assert path.stat().st_size < 44 + 4 * 101
+            assert [type(error) for error in reported] == [ValueError]
+        else:
+            with wave.open(str(path), "rb") as wav:
+                assert wav.getnframes() == 101
+            assert reported == []
 
 
 class TestFormats:

@@ -34,7 +34,8 @@ little-endian host; on a big-endian one, samples wider than a byte are swapped i
 | `Wave_read.getparams()` | O(1) | O(1) | A named tuple of the six values above |
 | `Wave_read.getformat()` | O(1) | O(1) | Python 3.15+. The format code read from the header: PCM, IEEE float or extensible |
 | `Wave_read.getmarkers()`, `Wave_read.getmark(id)` | O(1) | O(1) | `getmarkers()` returns `None` and `getmark()` raises `wave.Error`; both deprecated from Python 3.13 and removed in Python 3.15 |
-| `Wave_read.close()` | O(1) | O(1) | Closes the file only if it was opened from a file name |
+| `with wav:`, `Wave_read.__enter__()` | O(1) | O(1) | Returns the reader itself |
+| `Wave_read.close()`, `Wave_read.__exit__(*args)`, `Wave_read.__del__()` | O(1) | O(1) | Closes the file only if it was opened from a file name. Leaving a `with` block or collecting the reader calls `close()`; leaving does not suppress an exception |
 
 ### Wave_write
 
@@ -50,7 +51,9 @@ little-endian host; on a big-endian one, samples wider than a byte are swapped i
 | `Wave_write.getnchannels()`, `Wave_write.getsampwidth()`, `Wave_write.getframerate()` | O(1) | O(1) | Raise `wave.Error` until set |
 | `Wave_write.getcomptype()`, `Wave_write.getcompname()` | O(1) | O(1) | Raise `AttributeError` until `setcomptype()` or `setparams()` is called |
 | `Wave_write.getparams()` | O(1) | O(1) | Raises until channels, sample width, frame rate and compression type are set |
-| `Wave_write.close()` | O(1) | O(1) | Writes the header if no frames were, patches it if the frame count is wrong, then flushes |
+| `with out:`, `Wave_write.__enter__()` | O(1) | O(1) | Returns the writer itself and writes nothing |
+| `Wave_write.close()`, `Wave_write.__exit__(*args)` | O(1) | O(1) | Writes the header if it is still unwritten, patches it if the frame count is wrong, then flushes; closes the file only if it was opened from a file name, even when it raises. It raises `wave.Error` while channels, sample width or frame rate is unset, and raises when a patch is due on a stream that cannot seek. Leaving a `with` block calls `close()` and does not suppress an exception, but an error from that `close()` replaces it |
+| `Wave_write.__del__()` | O(1) | O(1) | A writer collected while still open calls `close()`; an error from that `close()` is not raised, so the header can be left missing or wrong. If a reference cycle holds the writer and the only reference to a file object passed to it, that file can be closed first, leaving the output incomplete |
 
 ## Reading WAV Files
 
