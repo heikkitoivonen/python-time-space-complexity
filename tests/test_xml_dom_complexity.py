@@ -99,7 +99,9 @@ Not settled here:
 * pulldom's bounded memory relies on the cycle collector: an element with
   attributes forms a reference cycle with them, so the plateau is where the
   collector keeps up, not a fixed allocation. The measurement ran with the
-  collector enabled, on elements with one attribute each.
+  collector enabled, on elements with one attribute each, and with the
+  objects alive beforehand frozen: over 1,000,000 of them, unfrozen, 10x the
+  records peaked 3.9x higher on 3.15 instead of 1.4x.
 * The O(c + h) space of `writexml()` is read from Lib/xml/dom/minidom.py; the
   test holds the height at two. With `addindent`, each level also holds a
   longer indent string, which the page excludes and the test does not
@@ -351,10 +353,16 @@ class TestPulldomStreams:
         small = records(50_000).encode()
         large = records(500_000).encode()
         consume(records(100).encode())  # warm
-        gc.collect()
 
-        small_peak = peak_bytes(lambda: consume(small))
-        large_peak = peak_bytes(lambda: consume(large))
+        # A full collection waits for new objects in proportion to those the last one
+        # kept, so what the rest of the suite holds is set aside before collecting.
+        gc.freeze()
+        gc.collect()
+        try:
+            small_peak = peak_bytes(lambda: consume(small))
+            large_peak = peak_bytes(lambda: consume(large))
+        finally:
+            gc.unfreeze()
 
         assert large_peak < small_peak * 3, (
             f"10x the records peaked at {large_peak} against {small_peak}"
