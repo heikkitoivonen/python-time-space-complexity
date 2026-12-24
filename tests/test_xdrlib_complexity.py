@@ -50,7 +50,12 @@ Measurement scope:
   `msg == 'unextracted data remains'` while bytes remain and returns
   `None` after the last one. A short read raises `EOFError`, and a list
   marker of 2 raises `ConversionError`.
-* `ConversionError` subclasses `Error`, which subclasses `Exception`.
+* `ConversionError` subclasses `Error`, which subclasses `Exception`, and
+  inherits its `__repr__` and `__str__`. For a message of 100,000 characters,
+  `repr()` of either class equals the message's own `repr()` and peaks above
+  100,000 traced bytes, while `str()` returns the message object and peaks
+  under 4,096. An error raised by `done()` and one raised by `pack_int()`
+  render the same way.
 * Importing `xdrlib` raises `ModuleNotFoundError` from 3.13; in a
   subprocess it warns on 3.11 and 3.12.
 * Every fenced Python block runs in its own subprocess on 3.11 and 3.12, and
@@ -63,6 +68,10 @@ Not settled here:
   one loop pass per item. Nothing times them. Integers are packed at small
   widths only; a huge integer passed to `pack_hyper()` costs its shifts and
   masks, which the page's fixed-width model leaves out.
+* The exception rows price a `str` message, the only kind the module raises.
+  An `Error` built around another object renders that object, at its cost.
+  The messages rendered hold nothing `repr()` escapes, and `.msg` is not
+  reassigned after construction.
 * `get_buffer()` is the `BytesIO.getvalue()` of the buffer, so its O(n) is
   that method's worst case; the first call after packing is not timed apart
   from the next write.
@@ -70,10 +79,11 @@ Not settled here:
   documentation and PEP 594.
 * API coverage: the audit on 3.14, where `xdrlib` is gone, checks no names
   for the page. On 3.12 the page names `Packer`, `Unpacker`, `Error`,
-  `ConversionError` and every public method of the two classes, and
-  reports none missing. `raise_conversion_error`, the decorator the module
-  wraps its struct calls in, is listed as needing classification and is not
-  on the page: it is not in `__all__`.
+  `ConversionError`, every public method of the first two and the `__repr__`
+  and `__str__` of the exceptions, and reports none missing.
+  `raise_conversion_error`, the decorator the module wraps its struct calls
+  in, is listed as needing classification and is not on the page: it is not
+  in `__all__`.
 """
 
 from __future__ import annotations
@@ -443,13 +453,43 @@ class TestUnpackerReads:
 
 
 class TestExceptions:
-    """`ConversionError` is an `Error`, and `Error` an `Exception`."""
+    """`ConversionError` is an `Error`, and `Error` an `Exception`. `repr()`
+    builds the message's `repr()` and `str()` returns the message itself, so
+    the first grows with the message and the second allocates nothing for it."""
 
     def test_hierarchy(self, xdrlib: Any) -> None:
         error = xdrlib.Error("m")
         assert error.msg == "m"
         assert issubclass(xdrlib.ConversionError, xdrlib.Error)
         assert issubclass(xdrlib.Error, Exception)
+
+    @pytest.mark.parametrize("name", ["Error", "ConversionError"])
+    def test_repr_builds_the_message_repr(self, xdrlib: Any, name: str) -> None:
+        message = "m" * 100_000
+        error = getattr(xdrlib, name)(message)
+        assert repr(error) == repr(message)
+        assert peak_bytes(lambda: repr(error)) > 100_000
+
+    @pytest.mark.parametrize("name", ["Error", "ConversionError"])
+    def test_str_returns_the_message_itself(self, xdrlib: Any, name: str) -> None:
+        message = "m" * 100_000
+        error = getattr(xdrlib, name)(message)
+        assert str(error) is message
+        assert peak_bytes(lambda: str(error)) < PEAK_LIMIT
+
+    def test_errors_the_module_raises_render_their_message(self, xdrlib: Any) -> None:
+        with pytest.raises(xdrlib.Error) as unread:
+            xdrlib.Unpacker(bytes(4)).done()
+        with pytest.raises(xdrlib.ConversionError) as unfit:
+            xdrlib.Packer().pack_int(2**31)
+        for error in (unread.value, unfit.value):
+            assert type(error.msg) is str
+            assert str(error) is error.msg
+            assert repr(error) == repr(error.msg)
+
+    def test_conversion_error_inherits_both(self, xdrlib: Any) -> None:
+        assert xdrlib.ConversionError.__repr__ is xdrlib.Error.__repr__
+        assert xdrlib.ConversionError.__str__ is xdrlib.Error.__str__
 
 
 def _blocks() -> list[tuple[int, str]]:

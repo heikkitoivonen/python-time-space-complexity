@@ -571,6 +571,7 @@ DUNDER_MODULES = {
     "wsgiref.types",
     "wsgiref.util",
     "wsgiref.validate",
+    "xdrlib",
     "builtins",
 }
 # A class's own row prices its construction, and __annotate__ is annotation metadata.
