@@ -33,19 +33,20 @@ two classes `AU_read` and `AU_write`; the module names them `Au_read` and `Au_wr
 |-----------|------|-------|-------|
 | `sunau.Au_read(f)`, `sunau.open(f, 'rb')` | O(1) | O(1) | Reads the header and nothing else. Needs only `read()`: on a stream that cannot report its position, frames still read in order, but `setpos()` and `rewind()` raise `OSError` |
 | `Au_read.readframes(nframes)` | O(k·w) | O(k·w), O(nframes·w) from a file on disk | k = frames returned, which is fewer than `nframes` at the end of the data; a file on disk sizes its read buffer for the request, so asking far past the end costs that much memory. u-law is decoded into a new buffer of 16-bit samples; A-law is returned undecoded, one byte per sample, though `getsampwidth()` reports 2 |
-| `Au_read.setpos(pos)`, `Au_read.rewind()` | O(1) | O(1) | Seek at once, reading nothing; `setpos()` raises `sunau.Error` for a position past the end |
+| `Au_read.setpos(pos)`, `Au_read.rewind()` | O(1) | O(1) | Seek at once, reading nothing; `setpos()` raises `sunau.Error` for a position past `getnframes()` |
 | `Au_read.tell()` | O(1) | O(1) | Frames read so far, or the position set |
 | `Au_read.getnchannels()`, `Au_read.getsampwidth()`, `Au_read.getframerate()`, `Au_read.getnframes()` | O(1) | O(1) | Read from the header when the file was opened. `getnframes()` returns `sunau.AUDIO_UNKNOWN_SIZE` when the header leaves the length unknown, and `readframes()` of that reads to the end |
 | `Au_read.getcomptype()`, `Au_read.getcompname()` | O(1) | O(1) | `'NONE'`, `'ULAW'` or `'ALAW'`, and `'not compressed'`, `'CCITT G.711 u-law'` or `'CCITT G.711 A-law'` |
 | `Au_read.getparams()` | O(1) | O(1) | A named tuple of the six values above |
 | `Au_read.getmarkers()`, `Au_read.getmark(id)` | O(1) | O(1) | AU files have no markers: `getmarkers()` returns `None` and `getmark()` raises `sunau.Error` |
-| `Au_read.close()` | O(1) | O(1) | Closes the file only if it was opened from a file name |
+| `with audio:`, `Au_read.__enter__()` | O(1) | O(1) | Returns the reader itself |
+| `Au_read.close()`, `Au_read.__exit__(*args)`, `Au_read.__del__()` | O(1) | O(1) | Closes the file only if it was opened from a file name. Leaving a `with` block, or collecting a reader still open, calls `close()`; leaving does not suppress an exception |
 
 ### Au_write
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `sunau.Au_write(f)`, `sunau.open(f, 'wb')` | O(1) | O(1) | Writes nothing; the header goes out with the first frames or at `close()`. The compression type starts as `'ULAW'`, not `'NONE'` |
+| `sunau.Au_write(f)`, `sunau.open(f, 'wb')` | O(1) | O(1) | Writes nothing; the header goes out with the first write or at `close()`. The compression type starts as `'ULAW'`, not `'NONE'` |
 | `Au_write.setnchannels(n)`, `Au_write.setsampwidth(n)`, `Au_write.setframerate(n)`, `Au_write.setnframes(n)` | O(1) | O(1) | Raise `sunau.Error` once frames have been written; `setnchannels()` accepts 1, 2 or 4, `setsampwidth()` 1 to 4, and `setnframes()` no negative count |
 | `Au_write.setcomptype(type, name)` | O(1) | O(1) | `'NONE'` or `'ULAW'`; any other type raises `sunau.Error`, and `name` is ignored. Not refused once frames have been written, though the header already names the first type |
 | `Au_write.setparams(params)` | O(1) | O(1) | The five setters in one call |
@@ -55,7 +56,9 @@ two classes `AU_read` and `AU_write`; the module names them `Au_read` and `Au_wr
 | `Au_write.getnchannels()`, `Au_write.getsampwidth()`, `Au_write.getframerate()` | O(1) | O(1) | `getnchannels()` and `getframerate()` raise `sunau.Error` until set, and `getsampwidth()` until the frame rate is |
 | `Au_write.getcomptype()`, `Au_write.getcompname()` | O(1) | O(1) | `'ULAW'` and `'CCITT G.711 u-law'` until `setcomptype()` |
 | `Au_write.getparams()` | O(1) | O(1) | Raises `sunau.Error` until channels and frame rate are set |
-| `Au_write.close()` | O(1) | O(1) | Writes the header if no frames were, patches it on the same condition as `writeframes()`, then flushes; closes the file only if it was opened from a file name |
+| `with out:`, `Au_write.__enter__()` | O(1) | O(1) | Returns the writer itself and writes nothing |
+| `Au_write.close()`, `Au_write.__exit__(*args)` | O(1) | O(1) | Writes the header if no frames were, patches it on the same condition as `writeframes()`, then flushes; closes the file only if it was opened from a file name, even when it raises. It raises `sunau.Error` while channels, sample width or frame rate is unset, and raises when a patch is due on a stream that cannot seek. Leaving a `with` block calls `close()` and does not suppress an exception, but an error from that `close()` replaces it |
+| `Au_write.__del__()` | O(1) | O(1) | A writer collected while still open calls `close()`; an error from that `close()` is not raised, so the header can be left missing or wrong |
 
 ### Constants
 
@@ -242,7 +245,7 @@ with sunau.open(declared, 'wb') as out:
     out.writeframes(bytes(2 * 300))  # O(k·w), the header is already right
 assert declared.seeks == 0
 
-# Parameters are fixed once frames are written
+# The frame rate is fixed once frames are written
 out = sunau.open(io.BytesIO(), 'wb')
 out.setparams((1, 2, 8000, 0, 'NONE', ''))
 out.writeframes(bytes(2))
