@@ -32,14 +32,17 @@ random source and the platform's own UUID generator is priced O(1). The one cost
 |-----------|------|-------|-------|
 | `uuid.UUID(hex)` | O(n) | O(n) | n = string length; braces, hyphens and a `urn:uuid:` prefix are optional |
 | `uuid.UUID(bytes=b)`, `uuid.UUID(bytes_le=b)`, `uuid.UUID(fields=t)`, `uuid.UUID(int=i)` | O(1) | O(1) | Fixed-size input, range-checked; `version=` overwrites the version and variant bits |
-| `UUID.int`, `int(uuid)` | O(1) | O(1) | The stored value; besides `is_safe` it is all a `UUID` holds |
+| `UUID.int`, `int(u)`, `UUID.__int__()` | O(1) | O(1) | The stored value; besides `is_safe` it is all a `UUID` holds |
 | `UUID.bytes`, `UUID.bytes_le` | O(1) | O(1) | 16 bytes; `bytes_le` reverses the byte order of the first three fields |
-| `UUID.hex`, `str(uuid)`, `UUID.urn` | O(1) | O(1) | 32, 36 and 45 characters |
+| `UUID.hex`, `str(u)`, `UUID.__str__()`, `UUID.urn`, `repr(u)`, `UUID.__repr__()` | O(1) | O(1) | 32 characters for `hex`, 36 for `str()`, 45 for `urn`; `repr()` puts the `str()` form inside `UUID('...')` |
 | `UUID.fields`, `UUID.time_low`, `UUID.time_mid`, `UUID.time_hi_version`, `UUID.clock_seq_hi_variant`, `UUID.clock_seq_low`, `UUID.node` | O(1) | O(1) | Bit slices of `int`; `fields` is the six as a tuple |
 | `UUID.time`, `UUID.clock_seq` | O(1) | O(1) | Meaningful for the time-based versions only; `time` is Unix milliseconds for version 7 (Python 3.14+) |
 | `UUID.version`, `UUID.variant` | O(1) | O(1) | `version` is `None` unless the variant is `RFC_4122` |
 | `UUID.is_safe` | O(1) | O(1) | A `SafeUUID`; of the generators, only `uuid1()` sets it to anything but `unknown`, when the platform's generator reports it |
-| `==`, `<`, `hash(uuid)` | O(1) | O(1) | Compare and hash the integer, so UUIDs sort and serve as dictionary keys |
+| `u == v`, `UUID.__eq__(other)`, `u < v`, `UUID.__lt__(other)`, `u <= v`, `UUID.__le__(other)`, `u > v`, `UUID.__gt__(other)`, `u >= v`, `UUID.__ge__(other)` | O(1) | O(1) | Compares the integers and ignores `is_safe`. A `UUID` never equals its string or integer, and ordering it against one raises `TypeError` |
+| `hash(u)`, `UUID.__hash__()` | O(1) | O(1) | Hashes the integer, so UUIDs serve as dictionary keys |
+| `copy.copy(u)`, `copy.deepcopy(u)`, `pickle.dumps(u)`, `UUID.__getstate__()`, `UUID.__setstate__(state)` | O(1) | O(1) | The state is a dictionary of `int`, plus the value of `is_safe` when that is not `unknown`, so both survive the round trip |
+| `u.int = value`, `UUID.__setattr__(name, value)` | O(1) | O(1) | Raises `TypeError` for every name, a new one included |
 
 ### Constants
 
@@ -48,7 +51,7 @@ random source and the platform's own UUID generator is priced O(1). The one cost
 | `uuid.NAMESPACE_DNS`, `uuid.NAMESPACE_URL`, `uuid.NAMESPACE_OID`, `uuid.NAMESPACE_X500` | O(1) | O(1) | Prebuilt `UUID` objects for `uuid3()` and `uuid5()` |
 | `uuid.NIL`, `uuid.MAX` | O(1) | O(1) | Python 3.14+; all 128 bits clear, and all set |
 | `uuid.RESERVED_NCS`, `uuid.RFC_4122`, `uuid.RESERVED_MICROSOFT`, `uuid.RESERVED_FUTURE` | O(1) | O(1) | The strings `UUID.variant` returns |
-| `uuid.SafeUUID`, `SafeUUID.safe`, `SafeUUID.unsafe`, `SafeUUID.unknown` | O(1) | O(1) | Enum members for `UUID.is_safe` |
+| `uuid.SafeUUID`, `SafeUUID.safe`, `SafeUUID.unsafe`, `SafeUUID.unknown` | O(1) | O(1) | Enum members for `UUID.is_safe`. [The `enum` page](enum.md) prices their dunder methods |
 
 ### Command-line interface
 

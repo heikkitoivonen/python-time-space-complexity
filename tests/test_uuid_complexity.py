@@ -48,9 +48,23 @@ Measurement scope:
   a non-RFC 4122 variant; a version 7 `time` is within a second of the clock
   in milliseconds (3.14+). `is_safe` is `SafeUUID.unknown` for `uuid1()`
   given a node, `uuid3()`, `uuid4()`, `uuid5()`, a parsed string, and on
-  3.14+ `uuid6()`, `uuid7()` and `uuid8()`. Equal UUIDs hash as their
-  integer; `int=` and `fields=` are range-checked and `version=` overwrites
+  3.14+ `uuid6()`, `uuid7()` and `uuid8()`. `int=` and `fields=` are range-checked and `version=` overwrites
   the version and variant bits.
+* The dunder methods work on the stored integer. `int(u)` returns that very
+  object when it is a plain `int`. With an `int` subclass that records its calls stored in the UUID,
+  each comparison and `hash()` makes exactly one call on it. The five
+  comparison methods agree with the integers on ordered and equal pairs, and
+  return `NotImplemented` for an `int`, a `str`, `bytes` and `None`, so `==`
+  is `False` and an ordering raises `TypeError`. Two UUIDs that differ only
+  in `is_safe` are equal, hash alike and order as equals. `str()` and `repr()` are 36 and 44
+  characters at 0, at 2**128 - 1 and between.
+* `__getstate__()` is asserted whole for all three `is_safe` values, and
+  `__setstate__()` restores it into a bare instance. Integer and `is_safe`
+  survive `copy.copy()`, `copy.deepcopy()` and pickling at every protocol from
+  0 to `pickle.HIGHEST_PROTOCOL`. `__setattr__()` raises `TypeError` for both
+  slots, a property and a new name, and leaves the value as it was.
+* The dunder methods of `SafeUUID` that the audit lists are asserted to be the
+  objects `enum.Enum` defines, which docs/stdlib/enum.md prices.
 * The namespace constants are asserted by value, `NIL` and `MAX` by value on
   3.14+ and absent before it, the four variant strings as the values
   `UUID.variant` returns, and `SafeUUID` by its three member values.
@@ -82,13 +96,18 @@ Not settled here:
 
 Axes not varied: non-ASCII names for `uuid3()` and `uuid5()` (their UTF-8
 length is m), `bytes` names in timing, strings with braces or a URN prefix in
-timing, and sort order across processes or machines.
+timing, sort order across processes or machines, and subclasses of `UUID`,
+whose extra state or longer class name would add to pickling and `repr()`.
 """
 
 from __future__ import annotations
 
+import copy
+import enum
+import operator
 import os
 import pathlib
+import pickle
 import random
 import re
 import subprocess
@@ -519,15 +538,6 @@ class TestAttributesAreComputedFromTheInt:
 
         assert all(value.is_safe is uuid.SafeUUID.unknown for value in generated)
 
-    def test_equality_and_hash_follow_the_int(self) -> None:
-        twin = uuid.UUID(bytes=self.VALUE.bytes)
-
-        assert twin == self.VALUE
-        assert twin is not self.VALUE
-        assert hash(twin) == hash(self.VALUE) == hash(self.VALUE.int)
-        assert {self.VALUE: "found"}[twin] == "found"
-        assert (uuid.UUID(int=1) < uuid.UUID(int=2)) is True
-
     def test_the_fixed_size_constructors_are_range_checked(self) -> None:
         with pytest.raises(ValueError):
             uuid.UUID(int=1 << 128)
@@ -541,6 +551,150 @@ class TestAttributesAreComputedFromTheInt:
 
         assert value.version == 4
         assert value.variant == uuid.RFC_4122
+
+
+class RecordingInt(int):
+    """An int that records which of its comparison and hash methods run."""
+
+    calls: list[str] = []
+
+    def __eq__(self, other: object) -> bool:
+        self.calls.append("eq")
+        return int.__eq__(self, other)  # type: ignore[arg-type]
+
+    def __lt__(self, other: int) -> bool:
+        self.calls.append("lt")
+        return int.__lt__(self, other)
+
+    def __le__(self, other: int) -> bool:
+        self.calls.append("le")
+        return int.__le__(self, other)
+
+    def __gt__(self, other: int) -> bool:
+        self.calls.append("gt")
+        return int.__gt__(self, other)
+
+    def __ge__(self, other: int) -> bool:
+        self.calls.append("ge")
+        return int.__ge__(self, other)
+
+    def __hash__(self) -> int:
+        self.calls.append("hash")
+        return int.__hash__(self)
+
+
+class TestDunderMethodsUseTheStoredInt:
+    """The `UUID` dunder rows, all O(1) | O(1): conversion, comparison, hashing
+    and pickling each touch the one stored integer, and assignment is refused."""
+
+    VALUE = uuid.UUID("12345678-1234-5678-1234-567812345678")
+    COMPARISONS = ("eq", "lt", "le", "gt", "ge")
+    STATES = (
+        (uuid.SafeUUID.unknown, {"int": 5_000}),
+        (uuid.SafeUUID.safe, {"int": 5_000, "is_safe": 0}),
+        (uuid.SafeUUID.unsafe, {"int": 5_000, "is_safe": -1}),
+    )
+
+    def test_int_returns_the_stored_object(self) -> None:
+        assert type(self.VALUE.int) is int
+        assert int(self.VALUE) is self.VALUE.int
+
+    @pytest.mark.parametrize("number", [0, 5_000, 1 << 100, (1 << 128) - 1])
+    def test_text_forms_have_a_fixed_length(self, number: int) -> None:
+        value = uuid.UUID(int=number)
+
+        assert len(str(value)) == 36
+        assert len(repr(value)) == 44
+        assert repr(value) == f"UUID('{value}')"
+
+    @pytest.mark.parametrize("name", COMPARISONS)
+    def test_a_comparison_makes_one_comparison_of_the_ints(self, name: str) -> None:
+        left = uuid.UUID(int=RecordingInt(5_000))
+        right = uuid.UUID(int=6_000)
+        compare = getattr(operator, name)
+        RecordingInt.calls.clear()
+
+        result = compare(left, right)
+
+        assert RecordingInt.calls == [name]
+        assert result is compare(5_000, 6_000)
+
+    def test_hash_hashes_the_int_once(self) -> None:
+        value = uuid.UUID(int=RecordingInt(5_000))
+        RecordingInt.calls.clear()
+
+        assert hash(value) == hash(5_000)
+        assert RecordingInt.calls == ["hash"]
+        assert hash(self.VALUE) == hash(self.VALUE.int) != self.VALUE.int
+
+    @pytest.mark.parametrize("name", COMPARISONS)
+    @pytest.mark.parametrize("pair", [(1, 2), (2, 1), (2, 2), (0, (1 << 128) - 1)])
+    def test_comparisons_agree_with_the_ints(self, name: str, pair: tuple[int, int]) -> None:
+        left, right = pair
+
+        result = getattr(uuid.UUID, f"__{name}__")(uuid.UUID(int=left), uuid.UUID(int=right))
+
+        assert result is getattr(operator, name)(left, right)
+
+    @pytest.mark.parametrize("other", [VALUE.int, str(VALUE), VALUE.bytes, None])
+    def test_another_type_is_never_equal_and_has_no_order(self, other: object) -> None:
+        for name in self.COMPARISONS:
+            assert getattr(uuid.UUID, f"__{name}__")(self.VALUE, other) is NotImplemented
+
+        assert (self.VALUE == other) is False
+        for name in self.COMPARISONS[1:]:
+            with pytest.raises(TypeError, match="not supported between"):
+                getattr(operator, name)(self.VALUE, other)
+
+    def test_comparisons_and_hash_ignore_is_safe(self) -> None:
+        safe, unsafe = (
+            uuid.UUID(int=self.VALUE.int, is_safe=flag)
+            for flag in (uuid.SafeUUID.safe, uuid.SafeUUID.unsafe)
+        )
+
+        assert safe.is_safe is not unsafe.is_safe
+        assert safe == unsafe
+        assert safe <= unsafe and safe >= unsafe
+        assert not safe < unsafe and not safe > unsafe
+        assert hash(safe) == hash(unsafe)
+        assert {safe: "found"}[unsafe] == "found"
+
+    @pytest.mark.parametrize(("is_safe", "state"), STATES)
+    def test_the_state_is_the_int_and_a_known_is_safe(
+        self, is_safe: uuid.SafeUUID, state: dict[str, int]
+    ) -> None:
+        value = uuid.UUID(int=5_000, is_safe=is_safe)
+        restored = uuid.UUID.__new__(uuid.UUID)
+
+        assert value.__getstate__() == state  # type: ignore[attr-defined]
+        restored.__setstate__(state)  # type: ignore[attr-defined]
+
+        assert restored.int == 5_000
+        assert restored.is_safe is is_safe
+
+    @pytest.mark.parametrize("is_safe", list(uuid.SafeUUID))
+    def test_copies_and_pickles_keep_both_values(self, is_safe: uuid.SafeUUID) -> None:
+        value = uuid.UUID(int=self.VALUE.int, is_safe=is_safe)
+        results = [copy.copy(value), copy.deepcopy(value)]
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            results.append(pickle.loads(pickle.dumps(value, protocol)))
+
+        assert len(results) == pickle.HIGHEST_PROTOCOL + 3
+        for result in results:
+            assert result is not value
+            assert result.int == value.int
+            assert result.is_safe is is_safe
+
+    @pytest.mark.parametrize("name", ["int", "is_safe", "hex", "brand_new"])
+    def test_every_assignment_is_refused(self, name: str) -> None:
+        value = uuid.UUID(int=5_000)
+
+        with pytest.raises(TypeError, match="immutable"):
+            setattr(value, name, 1)
+
+        assert value.int == 5_000
+        assert value.is_safe is uuid.SafeUUID.unknown
+        assert not hasattr(value, "brand_new")
 
 
 class TestConstants:
@@ -578,6 +732,15 @@ class TestConstants:
         assert uuid.SafeUUID.safe.value == 0
         assert uuid.SafeUUID.unsafe.value == -1
         assert uuid.SafeUUID.unknown.value is None
+
+    @pytest.mark.parametrize(
+        "name", ["copy", "deepcopy", "dir", "format", "hash", "reduce_ex", "repr", "str"]
+    )
+    def test_safeuuid_takes_its_dunders_from_enum(self, name: str) -> None:
+        dunder = f"__{name}__"
+
+        assert dunder in vars(enum.Enum)
+        assert getattr(uuid.SafeUUID, dunder) is getattr(enum.Enum, dunder)
 
 
 def _run_cli(*args: str) -> list[str]:
