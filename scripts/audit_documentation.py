@@ -564,6 +564,13 @@ DUNDER_MODULES = {
     "venv",
     "warnings",
     "wave",
+    "wsgiref",
+    "wsgiref.handlers",
+    "wsgiref.headers",
+    "wsgiref.simple_server",
+    "wsgiref.types",
+    "wsgiref.util",
+    "wsgiref.validate",
     "builtins",
 }
 # A class's own row prices its construction, and __annotate__ is annotation metadata.

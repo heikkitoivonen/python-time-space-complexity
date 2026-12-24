@@ -24,6 +24,7 @@ bound.
 | `wsgiref.simple_server.make_server(host, port, app, server_class=WSGIServer, handler_class=WSGIRequestHandler)` | O(1) | O(1) | Binds and listens; binding also calls `socket.getfqdn(host)`, so setup includes a resolver lookup |
 | `WSGIServer(server_address, RequestHandlerClass)` | O(1) | O(1) | An `HTTPServer` with no threading mix-in: one request at a time |
 | `WSGIServer.set_app(application)`, `WSGIServer.get_app()` | O(1) | O(1) | Stores or returns the callable |
+| `with make_server(...) as server`, `WSGIServer.__enter__()`, `WSGIServer.__exit__()` | O(1) | O(1) | Enters as the server itself; leaving calls `server_close()`, which closes the listening socket |
 | `server.handle_request()`, `server.serve_forever()` | O(e + h + c + r) per request | O(e + h) per request | One `WSGIRequestHandler` per connection, run in the serving thread |
 
 ### WSGIRequestHandler
@@ -65,22 +66,24 @@ bound.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `wsgiref.headers.Headers(headers=None)` | O(h) | O(1) | Checks every pair's types; wraps the list it is given without copying it, so changes show up in that list |
-| `headers[name]`, `Headers.get(name, default=None)`, `name in headers` | O(h) | O(1) | Case-insensitive scan of the list; a hit stops at the first match |
+| `headers[name]`, `Headers.__getitem__()`, `Headers.get(name, default=None)`, `name in headers`, `Headers.__contains__()` | O(h) | O(1) | Case-insensitive scan of the list; a hit stops at the first match. `headers[name]` is `None` for a missing name, not a `KeyError` |
 | `Headers.get_all(name)` | O(h) | O(h) | Scans the whole list |
-| `headers[name] = value` | O(h) | O(h) | Deletes every existing `name` by rebuilding the list, then appends |
-| `del headers[name]` | O(h) | O(h) | Rebuilds the list; a missing name is not an error |
+| `headers[name] = value`, `Headers.__setitem__()` | O(h) | O(h) | Deletes every existing `name` by rebuilding the list, then appends |
+| `del headers[name]`, `Headers.__delitem__()` | O(h) | O(h) | Rebuilds the list; a missing name is not an error |
 | `Headers.setdefault(name, value)` | O(h) | O(1) | A `get()` scan, then an append on a miss |
 | `Headers.add_header(name, value, **params)` | O(1 + a) | O(1 + a) | a = keyword parameters; appends without looking for an existing header |
-| `Headers.keys()`, `Headers.values()`, `Headers.items()` | O(h) | O(h) | New lists; `items()` is a copy of the wrapped list |
-| `len(headers)` | O(1) | O(1) | Counts duplicates |
-| `str(headers)`, `bytes(headers)` | O(h) | O(h) | The header block with its closing blank line |
+| `Headers.keys()`, `Headers.values()`, `Headers.items()` | O(h) | O(h) | New lists; `items()` is a copy of the wrapped list. Loop over one of these: `for name in headers` raises `AttributeError` |
+| `len(headers)`, `Headers.__len__()` | O(1) | O(1) | Counts duplicates |
+| `str(headers)`, `Headers.__str__()`, `bytes(headers)`, `Headers.__bytes__()` | O(h) | O(h) | The header block with its closing blank line |
+| `repr(headers)`, `Headers.__repr__()` | O(h) | O(h) | The class name around the list of pairs |
 
 ### FileWrapper
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `wsgiref.util.FileWrapper(filelike, blksize=8192)` | O(1) | O(1) | Keeps the file; forwards its `close()` if it has one |
-| Iterating a `FileWrapper` | O(k) per step | O(k) | One `read(blksize)` per step, stopping at the first empty read |
+| `wsgiref.util.FileWrapper(filelike, blksize=8192)` | O(1) | O(1) | Keeps the file; forwards its `close()` if it has one. `BaseHandler.wsgi_file_wrapper` is this class, which an application finds in `environ['wsgi.file_wrapper']` |
+| `iter(file_wrapper)`, `FileWrapper.__iter__()` | O(1) | O(1) | Returns the wrapper itself, so a second loop resumes where the first stopped |
+| `next(file_wrapper)`, `FileWrapper.__next__()`, iterating a `FileWrapper` | O(k) per step | O(k) | One `read(blksize)` per step, stopping at the first empty read |
 
 ### Module functions
 
@@ -101,6 +104,11 @@ bound.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `wsgiref.types.StartResponse`, `wsgiref.types.WSGIEnvironment`, `wsgiref.types.WSGIApplication`, `wsgiref.types.InputStream`, `wsgiref.types.ErrorStream`, `wsgiref.types.FileWrapper` | O(1) | O(1) | Protocols and aliases for type checkers; nothing checks them at run time. Python 3.11+ |
+| `StartResponse.__call__(status, headers, exc_info)`, `InputStream.__iter__()`, `wsgiref.types.FileWrapper.__call__(file, block_size)` | O(1) | O(1) | Empty bodies that return `None`; the objects a server passes cost what their own classes make them cost |
+| `class C(wsgiref.types.InputStream)`, `StartResponse.__init_subclass__()`, `InputStream.__init_subclass__()`, `ErrorStream.__init_subclass__()`, `wsgiref.types.FileWrapper.__init_subclass__()` | O(1) | O(1) | On top of what the class body costs. `C` can be instantiated, which the protocols cannot, and a method it leaves out returns `None` |
+| `isinstance(x, wsgiref.types.InputStream)`, `issubclass(C, wsgiref.types.InputStream)` | O(1) | O(1) | Raises `TypeError` for all four protocols: none is runtime-checkable |
+| `StartResponse.__subclasshook__(C)`, `InputStream.__subclasshook__(C)`, `ErrorStream.__subclasshook__(C)`, `wsgiref.types.FileWrapper.__subclasshook__(C)` | O(1) on 3.11; O(L) on 3.12 and 3.13; O(L²) from 3.14 | O(1) on 3.11; O(L) on 3.12 and 3.13; O(1) from 3.14 | Raises `TypeError` on 3.11. From 3.12 a direct call searches the L classes in the MRO of `C` for the protocol's methods, as the `Supports` protocols on the [typing](typing.md) page do |
+| `InputStream[bytes]`, `StartResponse.__class_getitem__(bytes)`, `InputStream.__class_getitem__(bytes)`, `ErrorStream.__class_getitem__(bytes)`, `wsgiref.types.FileWrapper.__class_getitem__(bytes)` | O(1) | O(1) | Raises `TypeError`: the protocols are not generic |
 
 ## Serving Requests
 
