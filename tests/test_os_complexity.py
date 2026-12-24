@@ -126,6 +126,15 @@ os_DirEntry___fspath___impl in Modules/posixmodule.c. PathLike's hook reads
 the dictionary of each class in the MRO, 10 and 200 deep, up to the one that
 defines __fspath__, and isinstance() asks it once per class.
 
+One next() of a scan is measured by its traced peak, the dearer of the first
+call and a later one, each the least of five; the two are not compared: a
+directory name 99 characters longer adds at least 90 bytes and under 1,000,
+nothing like that by descriptor, and 1,000 entries cost no more than ten. That
+exhaustion, leaving a with block and dropping the iterator each close the
+directory is counted in /proc/self/fd where there is one. On every platform an
+iterator dropped part way issues a ResourceWarning, and one that was
+exhausted, closed or left by its with block does not.
+
 Code blocks: seven on the page, all of them run and all of them must exit
 zero. Every path they touch is relative, so the runner's temporary working
 directory is enough to make them real.
@@ -157,9 +166,11 @@ Not settled by execution:
   interpreter. Their rows are sourced from the argument vectors and
   environments they marshal, which is visible in Modules/posixmodule.c and in
   the PATH search in Lib/os.py, not from a run.
-* The dunders of types os hands out without documenting them: os.environ's
-  mapping class, whose rows are written as the operations, and the iterator
-  os.scandir() returns.
+* The dunders of os.environ's mapping class, which os hands out without
+  documenting; its rows are written as the operations.
+* What the filesystem does for one next() of a scan. ScandirIterator_iternext
+  in Modules/posixmodule.c takes one directory entry, plus "." and ".." where
+  it meets them, and the page counts that as O(1) like any other syscall.
 * waitid_result, which os.waitid() returns, shares the struct sequence
   methods; the page has no section for it, so no row names it.
 * os.sync, os.fsync and os.fdatasync block on however much dirty data exists,
@@ -213,6 +224,7 @@ import time
 import timeit
 import tracemalloc
 import types
+import warnings
 from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -432,6 +444,48 @@ class TestScandirBuildsAPathPerEntry:
                 os.close(descriptor)
 
         assert abs(kept[1] - kept[0]) < 10 * self.ENTRIES, f"{kept} bytes"
+
+    @staticmethod
+    def _next_bytes(target: Any) -> int:
+        """The traced peak of a scan's first next() or of a later one, whichever is dearer.
+
+        Each is the least of five, so that a stray allocation is dropped.
+        """
+        firsts, laters = [], []
+        for _ in range(5):
+            with os.scandir(target) as entries:
+                advance = functools.partial(next, entries)
+                firsts.append(peak_bytes(advance))
+                laters.append(peak_bytes(advance))
+        return max(min(firsts), min(laters))
+
+    def test_one_next_builds_one_path(self, directories: list[pathlib.Path]) -> None:
+        """`next(entries)` | O(L) | O(L): the joined path, whatever the entry count."""
+        few = directories[0].parent / "f"
+        few.mkdir()
+        for index in range(10):
+            (few / f"{index:04d}").touch()
+
+        short, long = (self._next_bytes(str(directory)) for directory in directories)
+        smaller = self._next_bytes(str(few))
+
+        assert 90 <= long - short < 1_000, f"{short} and {long} bytes"
+        assert abs(short - smaller) < 90, f"{smaller} bytes of 10 entries, {short} of 1,000"
+
+    @pytest.mark.skipif(
+        os.scandir not in os.supports_fd,
+        reason="platform: Windows has no directory descriptors to scan",
+    )
+    def test_one_next_by_descriptor_builds_no_path(self, directories: list[pathlib.Path]) -> None:
+        peaks = []
+        for directory in directories:
+            descriptor = os.open(directory, os.O_RDONLY)
+            try:
+                peaks.append(self._next_bytes(descriptor))
+            finally:
+                os.close(descriptor)
+
+        assert abs(peaks[1] - peaks[0]) < 90, f"{peaks} bytes"
 
 
 # gh-89727 rewrote _walk() around an explicit stack; the commit first ships in
@@ -1667,30 +1721,6 @@ class TestScandirCarriesTheType:
         is_junction = getattr(entry, "is_junction")  # noqa: B009 - typeshed 3.12+
         assert is_junction() is False
 
-    @HAS_PROC_FD
-    def test_close_releases_the_directory_handle(self, tmp_path: pathlib.Path) -> None:
-        """`os.scandir.close()` - what the `with` statement calls.
-
-        The iterator is held alive across the close, so nothing is released by
-        the garbage collector on its behalf. Counting the process's open
-        descriptors is what separates releasing the handle from merely marking
-        the iterator exhausted.
-        """
-
-        def open_descriptors() -> int:
-            return len(os.listdir("/proc/self/fd"))
-
-        self._populate(tmp_path, files=3, dirs=0)
-        before = open_descriptors()
-        entries = os.scandir(tmp_path)
-        next(iter(entries))
-        assert open_descriptors() == before + 1, "scandir holds a directory open"
-
-        entries.close()
-
-        assert open_descriptors() == before, "and close() gives it back"
-        assert list(entries) == [], "the iterator yields nothing further either"
-
     def test_both_listings_agree(self, tmp_path: pathlib.Path) -> None:
         self._populate(tmp_path, files=50, dirs=5)
 
@@ -1716,6 +1746,112 @@ class TestScandirCarriesTheType:
         assert listdir_peak > 3 * scandir_peak, (
             f"listdir holds every name at once: {listdir_peak} B against {scandir_peak} B"
         )
+
+
+class TestScandirIterator:
+    """The rows for the iterator itself: what it returns and when it closes."""
+
+    @pytest.fixture
+    def directory(self, tmp_path: pathlib.Path) -> pathlib.Path:
+        for index in range(3):
+            (tmp_path / f"f{index}.txt").touch()
+        return tmp_path
+
+    @staticmethod
+    def _open_descriptors() -> int:
+        return len(os.listdir("/proc/self/fd"))
+
+    @staticmethod
+    def _warnings_when_dropped(held: list[Any]) -> list[str]:
+        """The ResourceWarnings naming held's one iterator once that reference goes."""
+        name = repr(held[0])
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            held.clear()
+        return [
+            str(warning.message)
+            for warning in caught
+            if warning.category is ResourceWarning and name in str(warning.message)
+        ]
+
+    def test_iter_and_enter_return_the_iterator(self, directory: pathlib.Path) -> None:
+        scan = os.scandir(directory)
+        with scan as entries:
+            assert entries is scan
+            assert iter(entries) is entries
+
+            names = []
+            for entry in entries:
+                names.append(entry.name)
+                break
+            for entry in entries:
+                names.append(entry.name)
+
+        assert sorted(names) == ["f0.txt", "f1.txt", "f2.txt"], "the second loop continues"
+
+    @HAS_PROC_FD
+    def test_close_releases_the_directory_handle(self, directory: pathlib.Path) -> None:
+        """`os.scandir.close()` | O(1): the descriptor goes back at once.
+
+        The iterator is held alive across the close, so nothing is released by
+        the garbage collector on its behalf. Counting the process's open
+        descriptors is what separates releasing the handle from merely marking
+        the iterator exhausted.
+        """
+        before = self._open_descriptors()
+        entries = os.scandir(directory)
+        next(iter(entries))
+        assert self._open_descriptors() == before + 1, "scandir holds a directory open"
+
+        entries.close()
+
+        assert self._open_descriptors() == before, "and close() gives it back"
+        assert list(entries) == [], "the iterator yields nothing further either"
+
+    @HAS_PROC_FD
+    def test_exhaustion_exit_and_deletion_release_it_too(self, directory: pathlib.Path) -> None:
+        before = self._open_descriptors()
+
+        exhausted = os.scandir(directory)
+        for _ in range(3):
+            next(exhausted)
+        assert self._open_descriptors() == before + 1, "the last entry does not close it"
+        with pytest.raises(StopIteration):
+            next(exhausted)
+        assert self._open_descriptors() == before, "finding no more does"
+
+        with os.scandir(directory) as left:
+            next(left)
+            assert self._open_descriptors() == before + 1
+        assert self._open_descriptors() == before
+
+        held = [os.scandir(directory)]
+        next(held[0])
+        assert self._open_descriptors() == before + 1
+        assert self._warnings_when_dropped(held)
+        assert self._open_descriptors() == before
+
+    def test_only_an_open_iterator_warns_when_dropped(self, directory: pathlib.Path) -> None:
+        """`os.scandir.__del__()`: a ResourceWarning, unless something closed it first."""
+        unfinished = [os.scandir(directory)]
+        for _ in unfinished[0]:
+            break
+        warned = self._warnings_when_dropped(unfinished)
+        assert len(warned) == 1 and warned[0].startswith("unclosed scandir iterator"), warned
+
+        exhausted = [os.scandir(directory)]
+        drain(exhausted[0])
+        assert self._warnings_when_dropped(exhausted) == []
+
+        closed = [os.scandir(directory)]
+        closed[0].close()
+        assert self._warnings_when_dropped(closed) == []
+
+        left = [os.scandir(directory)]
+        with pytest.raises(KeyError), left[0]:
+            raise KeyError
+        assert list(left[0]) == [], "a block left by an exception closes it as well"
+        assert self._warnings_when_dropped(left) == []
 
 
 class TestAvoidingASecondStat:

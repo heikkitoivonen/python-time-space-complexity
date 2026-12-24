@@ -421,7 +421,10 @@ failed, which is retried every time it is asked.
 | `DirEntry.is_junction()` | O(1) | O(1) | 3.12+; always false on POSIX |
 | `DirEntry.stat()` | O(1) | O(1) | One stat on POSIX, then cached; on Windows only a reparse point needs the call |
 | `DirEntry.inode()` | O(1) | O(1) | From the directory entry where available, then cached |
-| `os.scandir.close()` | O(1) | O(1) | Releases the directory handle; the `with` statement calls it |
+| `iter(entries)`, `os.scandir.__iter__()` | O(1) | O(1) | Returns the iterator itself, so a second loop continues where the first stopped |
+| `next(entries)`, `os.scandir.__next__()` | O(L) | O(L) | One entry, with its `path` joined; O(1) and O(1) for a scan by descriptor. The call that finds no more entries closes the directory |
+| `with entries:`, `os.scandir.__enter__()`, `os.scandir.__exit__()`, `os.scandir.close()` | O(1) | O(1) | Entering returns the iterator itself; leaving the block closes the directory as `close()` does, and iterating after that yields nothing |
+| Dropping the last reference to the iterator, `os.scandir.__del__()` | O(1) | O(1) | Closes a directory still open, with a `ResourceWarning`; use `with` or `close()` when a loop may stop early |
 
 ### stat_result
 
