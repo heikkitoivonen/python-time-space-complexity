@@ -561,6 +561,8 @@ DUNDER_MODULES = {
     "urllib.robotparser",
     "uu",
     "uuid",
+    "venv",
+    "warnings",
     "wave",
     "builtins",
 }

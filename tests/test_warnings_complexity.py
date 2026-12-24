@@ -46,11 +46,29 @@ Measurement scope:
   but not the same object, and the original object is back afterwards;
   `action` installs one filter at the front; `record=True` returns one
   `WarningMessage` per shown warning, carrying the seven documented
-  attributes. On 3.14+ with `-X context_aware_warnings=1` the global list is
-  observed untouched inside the block.
+  attributes, and `module` on 3.15+. On 3.14+ with
+  `-X context_aware_warnings=1` the global list is observed untouched inside
+  the block.
+* `catch_warnings.__enter__()` and `__exit__()`: with a list subclass of
+  1,000 filters that logs every read of itself and of its slices as
+  `warnings.filters`, entering takes one full slice, and leaving reads neither
+  the saved list nor the copy and puts the same object back.
+  This runs with the interpreter's default flags and, on 3.14+, with
+  context-aware warnings both off and on. A second entry, inside the block or
+  after it, and an exit without an entry raise `RuntimeError`; an exception
+  leaves the block with the filters restored.
+* `repr()` and `str()`: `catch_warnings` shows `record` and a foreign
+  `module` and nothing for `action`. A `WarningMessage` whose `file` and
+  `source` count their own `repr()` calls is formatted without one, and
+  without its file entering `linecache`; its `repr()` is asserted from 3.14.1.
 * `deprecated` (3.13+): three calls of a decorated function record three
-  warnings and return the original's result; a decorated class warns on
-  instantiation and on subclassing; `category=None` returns the same object.
+  warnings and return the original's result; five calls under `"ignore"`
+  consult the one filter five times and decorating consults it never. A
+  decorated class warns on instantiation and on subclassing, and not when the
+  subclass is instantiated; `category=None` returns the same object. The
+  wrapper's `__dict__` is asserted to be a separate one holding every one of
+  10 and of 1,000 attributes of the function, and of a class's `__new__` and
+  `__init_subclass__`, while 1,000 attributes of the class itself add none.
 * Every fenced Python block runs in its own subprocess, the `deprecated`
   block only on 3.13+, and a mutated assertion in one of them is asserted to
   fail.
@@ -67,10 +85,17 @@ Not settled here:
   deep category hierarchies are not measured.
 * The Python fallback in Lib/warnings.py (Lib/_py_warnings.py on 3.14) is not
   exercised; every test runs the C `_warnings` implementation CPython ships.
-* Every test but one runs with context-aware warnings off, the default on
+* Every test but two runs with context-aware warnings off, the default on
   the regular builds this project tests; free-threaded builds, where it is
-  on by default, are not run. The one context-aware test starts 3.14 with
-  `-X context_aware_warnings=1`.
+  on by default, are not run. The context-aware tests start 3.14+ with
+  `-X context_aware_warnings=1`. Setting the context variable is O(log n) in
+  the context variables that are set (docs/stdlib/contextvars.md), which the
+  page's cost model treats as O(1); their number is not varied.
+* Decorating a class that already has subclasses also updates each of them,
+  since assigning `__new__` to a type does; `@deprecated` on a class statement
+  runs before there are any. Decorating a callable also unwraps the
+  `functools.partial` objects around it; `partial` flattens a nested one unless
+  it was given attributes of its own, and a chain of those is not varied.
 * `warnings.defaultaction` is an undocumented module attribute and is not
   priced on the page.
 """
@@ -587,6 +612,7 @@ class TestCatchWarnings:
         assert isinstance(message, warnings.WarningMessage)  # type: ignore[attr-defined]
         for name in ("message", "category", "filename", "lineno", "file", "line", "source"):
             assert hasattr(message, name)
+        assert hasattr(message, "module") == (sys.version_info >= (3, 15))
         assert message.category is UserWarning
         assert message.lineno == EMIT_LINE
 
@@ -626,9 +652,227 @@ class TestCatchWarnings:
         assert result.returncode == 0, result.stderr
 
 
+class TestEnteringAndLeavingCatchWarnings:
+    """`catch_warnings.__enter__()` | O(f), `catch_warnings.__exit__()` | O(1):
+    one slice of the whole list on entry, no read of it on exit."""
+
+    @pytest.mark.parametrize(
+        "options",
+        [
+            pytest.param((), id="default"),
+            *(
+                pytest.param(
+                    ("-X", f"context_aware_warnings={flag}"),
+                    id=f"context-aware-{flag}",
+                    marks=pytest.mark.skipif(
+                        sys.version_info < (3, 14), reason="context-aware warnings added in 3.14"
+                    ),
+                )
+                for flag in (0, 1)
+            ),
+        ],
+    )
+    def test_entering_slices_the_list_once_and_leaving_never_reads_it(
+        self, options: tuple[str, ...], tmp_path: pathlib.Path
+    ) -> None:
+        # The flag is fixed at startup, so each setting needs its own process.
+        script = textwrap.dedent(
+            """
+            import sys, warnings
+
+            reads = []
+
+            class Filters(list):
+                def __init__(self, name, items):
+                    super().__init__(items)
+                    self.name = name
+
+                def __getitem__(self, index):
+                    reads.append((self.name, index))
+                    result = super().__getitem__(index)
+                    return Filters("copy", result) if isinstance(index, slice) else result
+
+                def __iter__(self):
+                    reads.append((self.name, "iter"))
+                    return super().__iter__()
+
+                def copy(self):
+                    reads.append((self.name, "copy"))
+                    return super().copy()
+
+            def active():
+                if getattr(sys.flags, "context_aware_warnings", False):
+                    return warnings._get_filters()
+                return warnings.filters
+
+            entries = [("ignore", None, UserWarning, None, n) for n in range(1, 1001)]
+            filters = Filters("saved", entries)
+            warnings.filters = filters
+            manager = warnings.catch_warnings()
+            assert reads == [], reads
+
+            manager.__enter__()
+            assert reads == [("saved", slice(None))], reads
+            assert active().name == "copy" and len(active()) == 1000
+            warnings.simplefilter("error")
+            try:
+                warnings.warn("inside")
+            except UserWarning:
+                pass
+            else:
+                raise AssertionError("the block's own filter was not used")
+            reads.clear()
+
+            manager.__exit__(None, None, None)
+            assert reads == [], reads
+            assert active() is filters and len(filters) == 1000
+            """
+        )
+        result = subprocess.run(
+            [sys.executable, *options, "-c", script],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
+
+        assert result.returncode == 0, result.stderr
+
+    def test_an_instance_is_entered_once(self) -> None:
+        manager = warnings.catch_warnings()
+        with manager, pytest.raises(RuntimeError, match="Cannot enter .* twice"):
+            manager.__enter__()
+
+        with pytest.raises(RuntimeError, match="Cannot enter .* twice"):
+            manager.__enter__()
+
+    def test_leaving_without_entering_raises(self) -> None:
+        with pytest.raises(RuntimeError, match="without entering first"):
+            warnings.catch_warnings().__exit__(None, None, None)
+
+    def test_an_exception_passes_through_with_the_filters_restored(self) -> None:
+        before = warnings.filters
+        with pytest.raises(KeyError), warnings.catch_warnings():
+            assert warnings.filters is not before
+            raise KeyError
+
+        assert warnings.filters is before
+
+    def test_entry_returns_the_list_only_when_recording(self) -> None:
+        with warnings.catch_warnings() as nothing:
+            assert nothing is None
+        with warnings.catch_warnings(record=True) as caught:
+            assert caught == []
+
+
+class TestReprAndStr:
+    """`catch_warnings.__repr__()`, `WarningMessage.__str__()` | O(1): the
+    stored arguments, with no filter, file or source object consulted."""
+
+    def test_repr_shows_record_and_a_foreign_module_only(self) -> None:
+        plain = warnings.catch_warnings(action="error", category=RuntimeWarning)  # type: ignore[call-overload]
+        foreign = warnings.catch_warnings(record=True, module=re)
+
+        assert repr(plain) == "catch_warnings()"
+        assert repr(foreign) == f"catch_warnings(record=True, module={re!r})"
+
+    def test_a_message_formats_without_its_file_or_source(self) -> None:
+        class Counted:
+            calls = 0
+
+            def __repr__(self) -> str:
+                Counted.calls += 1
+                return "counted"
+
+        linecache.cache.pop(__file__, None)
+        file = cast("Any", Counted())
+        message = warnings.WarningMessage(  # type: ignore[attr-defined]
+            UserWarning("text"), UserWarning, __file__, 1, file=file, source=Counted()
+        )
+
+        text = str(message)
+
+        for part in ("UserWarning('text')", "'UserWarning'", repr(__file__), "lineno : 1", "None"):
+            assert part in text
+        assert ("module :" in text) == (sys.version_info >= (3, 15))
+        if sys.version_info >= (3, 14, 1):
+            assert repr(message) == f"<WarningMessage {text}>"
+        else:
+            assert repr(message) == object.__repr__(message)
+        assert Counted.calls == 0
+        assert __file__ not in linecache.cache, "formatting read the source file"
+
+
 @pytest.mark.skipif(sys.version_info < (3, 13), reason="warnings.deprecated added in 3.13")
 class TestDeprecated:
-    """`deprecated` | O(1) to decorate; each use is one `warn()`."""
+    """`deprecated.__call__()` | O(u): the wrapper copies the function's
+    `__dict__`; each later use is one `warn()`."""
+
+    @pytest.mark.parametrize("size", [10, 1_000])
+    def test_a_functions_attributes_are_copied_into_the_wrapper(self, size: int) -> None:
+        def old() -> None: ...
+
+        attributes = {f"a{index}": index for index in range(size)}
+        vars(old).update(attributes)
+
+        wrapper = warnings.deprecated("old")(old)  # type: ignore[attr-defined]
+
+        assert wrapper is not old
+        assert vars(wrapper).items() >= attributes.items()
+        vars(old).clear()
+        assert len(vars(wrapper)) == size + 2  # __wrapped__ and __deprecated__
+
+    @pytest.mark.parametrize("size", [10, 1_000])
+    def test_a_class_copies_the_attributes_of_its_two_methods_not_its_own(self, size: int) -> None:
+        def new(cls: type) -> Any:
+            return object.__new__(cls)
+
+        def init_subclass(cls: type) -> None: ...
+
+        vars(new).update({f"n{index}": index for index in range(size)})
+        vars(init_subclass).update({f"s{index}": index for index in range(size)})
+        namespace = {"__new__": new, "__init_subclass__": init_subclass}
+        old = type("Old", (), namespace)
+        bare = type("Bare", (), {f"b{index}": index for index in range(1_000)})
+        decorator = warnings.deprecated("old")  # type: ignore[attr-defined]
+
+        assert decorator(old) is old
+        assert decorator(bare) is bare
+
+        for name, original in namespace.items():
+            wrapper = getattr(old, name)
+            assert getattr(wrapper, "__func__", wrapper) is not original
+            assert vars(wrapper) is not vars(original)
+            assert vars(wrapper).items() >= vars(original).items()
+            assert len(vars(wrapper)) == size + 2  # __wrapped__ and __deprecated__
+            assert vars(getattr(bare, name)).keys() <= {"__wrapped__", "__deprecated__"}
+
+    def test_the_filters_are_scanned_per_call_not_when_decorating(self) -> None:
+        matcher = CountingMatcher(True)
+        with warnings.catch_warnings():
+            install(("ignore", matcher))
+
+            @warnings.deprecated("old")  # type: ignore[attr-defined]
+            def old() -> None: ...
+
+            assert matcher.calls == 0
+            for _ in range(5):
+                old()
+
+        assert matcher.calls == 5
+
+    def test_what_can_be_decorated_depends_on_the_category(self) -> None:
+        class Plain:
+            pass
+
+        plain = Plain()
+        with pytest.raises(TypeError, match="must be applied to a class or callable"):
+            warnings.deprecated("old")(plain)  # type: ignore[attr-defined]
+
+        assert warnings.deprecated("old", category=None)(plain) is plain  # type: ignore[attr-defined]
+        assert vars(plain) == {"__deprecated__": "old"}
 
     def test_each_call_warns_once_and_runs_the_original(self) -> None:
         @warnings.deprecated("use add()")  # type: ignore[attr-defined]
@@ -651,9 +895,13 @@ class TestDeprecated:
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             Old()
+            assert len(caught) == 1
 
             class Child(Old):
                 pass
+
+            assert len(caught) == 2
+            Child()
 
         assert [str(w.message) for w in caught] == ["old class", "old class"]
 

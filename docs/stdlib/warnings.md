@@ -9,10 +9,11 @@ the warnings already shown.
 `f` is the entries in the active filter list, `k` is the frames `warn()` walks to find the
 warning's location (`stacklevel`, plus any frames it skips), `d` is the entries in one module's
 `__warningregistry__`, `b` is the size of the source file a warning points into, and `w` is the
-warnings a `catch_warnings(record=True)` block has recorded. Bounds treat a warning's text and
-its source line as short strings and matching one filter as O(1); a `message` or `module` pattern is a regular
-expression run against the text or module name, so a pattern that scans the whole string adds
-that length per filter it is tried on.
+warnings a `catch_warnings(record=True)` block has recorded. Bounds treat a warning's text, its
+source line and the names of files and modules as short strings, and matching one filter or using
+one context variable as O(1); a `message` or `module` pattern is a regular expression run against
+the text or module name, so a pattern that scans the whole string adds that length per filter it
+is tried on.
 
 ## Complexity Reference
 
@@ -41,10 +42,12 @@ that length per filter it is tried on.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `warnings.catch_warnings(*, record=False, module=None, action=None, category=Warning, lineno=0, append=False)` | O(1) | O(1) | Nothing is saved until the block is entered |
-| Entering `catch_warnings` | O(f) | O(f) | Copies the filter list (into a context variable under context-aware warnings, 3.14+) and bumps the version; `action` then applies one `simplefilter()` |
-| Leaving `catch_warnings` | O(1) | O(1) | Puts the saved list back and bumps the version, so each registry is cleared when its module next warns |
+| `with catch_warnings(...) as caught:`, `catch_warnings.__enter__()` | O(f) | O(f) | Copies the filter list (into a context variable under context-aware warnings, 3.14+) and bumps the version; `action` then applies one `simplefilter()`. Returns the list that `record=True` fills, otherwise `None`. Entering the same object again raises `RuntimeError`, even after its block has ended |
+| Leaving the block, `catch_warnings.__exit__(*exc_info)` | O(1) | O(1) | Puts the saved list back, also when the block raises, and bumps the version, so each registry is cleared when its module next warns. Raises `RuntimeError` if the object was never entered |
 | `catch_warnings(record=True)` | O(1) amortized per warning shown | O(w) | Each shown warning is appended to the returned list instead of printed |
-| `warnings.WarningMessage` | O(1) | O(1) | The recorded object: `message`, `category`, `filename`, `lineno`, `file`, `line`, `source` |
+| `repr(catch_warnings(...))`, `catch_warnings.__repr__()` | O(1) | O(1) | Shows `record=True` and a `module` other than `warnings`, not the `action` or the filters |
+| `warnings.WarningMessage` | O(1) | O(1) | The recorded object: `message`, `category`, `filename`, `lineno`, `file`, `line`, `source`, and `module` from Python 3.15 |
+| `str(caught[0])`, `WarningMessage.__str__()`, `repr(caught[0])`, `WarningMessage.__repr__()` | O(1) | O(1) | The attributes except `file` and `source`, without reading the source line. `repr()` shows them from Python 3.14.1, and only the type and address before |
 
 ### Formatting and Display
 
@@ -57,8 +60,9 @@ that length per filter it is tried on.
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `warnings.deprecated(message, /, *, category=DeprecationWarning, stacklevel=1)` | O(1) | O(1) | Python 3.13+. Wraps a function once, or patches a class's `__new__` and `__init_subclass__` |
-| Calling a deprecated function, instantiating or subclassing a deprecated class | O(k + f) | O(1) | One `warn()` per use, then the original; `category=None` returns the object unwrapped and never warns |
+| `warnings.deprecated(message, /, *, category=DeprecationWarning, stacklevel=1)` | O(1) | O(1) | Python 3.13+. Builds the decorator |
+| `@warnings.deprecated(...)`, `deprecated.__call__(arg)` | O(u); O(1) with `category=None` | O(u); O(1) with `category=None` | u = the entries in the `__dict__` of each function wrapped, which its wrapper copies. A function gets a wrapper; a class is returned itself, with `__new__` and `__init_subclass__` wrapped. `category=None` only sets `__deprecated__`, so nothing warns later; otherwise an `arg` that is not callable raises `TypeError` |
+| Calling a deprecated function, instantiating or subclassing a deprecated class | O(k + f) | O(1) | One `warn()` per use, then the original. A subclass warns when it is defined, not when it is instantiated |
 
 ### Warning Categories
 
@@ -268,7 +272,7 @@ checkers.
 ```python
 import warnings
 
-@warnings.deprecated("use add() instead")  # O(1) - wraps once
+@warnings.deprecated("use add() instead")  # O(u) - wraps once
 def plus(a, b):
     return a + b
 
