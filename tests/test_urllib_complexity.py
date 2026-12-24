@@ -18,6 +18,13 @@ Measurement scope:
   other URLs, so the cache is bounded. A warm split of a 1,000,000
   character URL costs under 5x a 10,000 character one (about 75 ns at both
   sizes on 3.14). `urlparse()` returns a new, equal result on every call.
+  A different `scheme`, or `missing_as_none=True`, is a cache entry of its own.
+* `missing_as_none` and `keep_empty` are parameters from 3.15 and raise
+  `TypeError` before it. Passing them leaves the space linear, by the same
+  probe as below. The default of `scheme` is `''` before 3.15 and `None` from
+  it, which only `missing_as_none=True` tells apart. The page names the
+  positional parameters as the official documentation does (`urlstring`,
+  `parts`); the source calls them `url` and `components`.
 * Linear space, one probe per row: the traced peak grows more than 20x from
   10,000 to 1,000,000 characters for `urlsplit` (cache cleared), `urlparse`,
   `urlunsplit`, `urlunparse`, `urljoin`, `urldefrag`, `unwrap`, the six quote
@@ -377,6 +384,17 @@ class TestUrlsplitIsCached:
 
         assert urllib.parse.urlsplit(self.URL) is not first
 
+    def test_other_arguments_are_another_entry(self) -> None:
+        calls: list[dict[str, Any]] = [{}, {"scheme": "http"}]
+        if sys.version_info >= (3, 15):
+            calls.append({"missing_as_none": True})
+        urlsplit: Any = urllib.parse.urlsplit
+        results = [urlsplit(self.URL, **kwargs) for kwargs in calls]
+
+        assert len({id(result) for result in results}) == len(calls)
+        for kwargs, result in zip(calls, results, strict=True):
+            assert urlsplit(self.URL, **kwargs) is result
+
     def test_urlparse_builds_a_new_result(self) -> None:
         assert urllib.parse.urlparse(self.URL) is not urllib.parse.urlparse(self.URL)
         assert urllib.parse.urlparse(self.URL) == urllib.parse.urlparse(self.URL)
@@ -390,6 +408,55 @@ class TestUrlsplitIsCached:
         ratio = durations[1] / durations[0]
 
         assert ratio < 5, f"a cache hit must not scan the URL: {durations}, ratio={ratio}"
+
+
+class TestEmptyComponentParameters:
+    """`missing_as_none` on the parsing functions and `keep_empty` on the
+    building ones are Python 3.15+, and leave the bounds as they are."""
+
+    CASES: dict[str, tuple[str, Callable[[int], Any]]] = {
+        "urlsplit": ("missing_as_none", lambda size: "http://h/" + "p" * size + "?"),
+        "urlparse": ("missing_as_none", lambda size: "http://h/" + "p" * size + "?"),
+        "urldefrag": ("missing_as_none", lambda size: "http://h/" + "p" * size + "#"),
+        "urlunsplit": ("keep_empty", lambda size: ("http", "h", "/" + "p" * size, "", None)),
+        "urlunparse": ("keep_empty", lambda size: ("http", "h", "/" + "p" * size, None, "", None)),
+    }
+
+    @pytest.mark.parametrize("name", sorted(CASES))
+    def test_the_parameter_arrived_in_315(self, name: str) -> None:
+        parameter, make = self.CASES[name]
+        func = getattr(urllib.parse, name)
+        parameters = inspect.signature(func).parameters
+        assert (parameter in parameters) is (sys.version_info >= (3, 15))
+        if "scheme" in parameters:
+            assert parameters["scheme"].default == (None if sys.version_info >= (3, 15) else "")
+        if sys.version_info < (3, 15):
+            with pytest.raises(TypeError, match=parameter):
+                func(make(1), **{parameter: True})
+            return
+
+        assert parameters[parameter].kind is inspect.Parameter.KEYWORD_ONLY
+        if parameter == "missing_as_none":
+            assert parameters[parameter].default is False
+        assert_linear_space(lambda size: partial(func, make(size), **{parameter: True}), name)
+
+    @pytest.mark.skipif(
+        sys.version_info < (3, 15), reason="version: the parameters are Python 3.15+"
+    )
+    def test_an_empty_component_survives_the_round_trip(self) -> None:
+        parse: Any = urllib.parse
+        for split, build in (
+            (parse.urlsplit, parse.urlunsplit),
+            (parse.urlparse, parse.urlunparse),
+        ):
+            kept = split("//h/p?", missing_as_none=True)
+            assert (kept.scheme, kept.query, kept.fragment) == (None, "", None)
+            assert build(kept) == build(tuple(kept), keep_empty=True) == "//h/p?"
+            assert build(split("//h/p?")) == build(kept, keep_empty=False) == "//h/p"
+            assert split("//h/p?") == split("//h/p?", scheme="")
+            assert split("//h/p?", scheme="", missing_as_none=True).scheme == ""
+        assert parse.urldefrag("//h/p", missing_as_none=True).fragment is None
+        assert parse.urldefrag("//h/p").fragment == ""
 
 
 class TestParsingIsLinear:

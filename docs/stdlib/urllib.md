@@ -22,11 +22,11 @@ are outside the bounds and appear as "+ round trip" where an operation makes one
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `urllib.parse.urlsplit(urlstring, scheme='', allow_fragments=True)` | O(n) | O(n) | Splitting the same string object again is a cache hit, O(1); the cache is bounded |
-| `urllib.parse.urlparse(urlstring, scheme='', allow_fragments=True)` | O(n) | O(n) | Builds a new result on every call |
-| `urllib.parse.urlunsplit(parts)`, `urllib.parse.urlunparse(parts)` | O(n) | O(n) | |
+| `urllib.parse.urlsplit(urlstring, scheme='', allow_fragments=True, *, missing_as_none=False)` | O(n) | O(n) | Repeating a call with the same string object is a cache hit, O(1); the cache is bounded. `missing_as_none` is Python 3.15+, where `scheme` defaults to `None` |
+| `urllib.parse.urlparse(urlstring, scheme='', allow_fragments=True, *, missing_as_none=False)` | O(n) | O(n) | Builds a new result on every call. `missing_as_none` is Python 3.15+, where `scheme` defaults to `None` |
+| `urllib.parse.urlunsplit(parts, *, keep_empty=...)`, `urllib.parse.urlunparse(parts, *, keep_empty=...)` | O(n) | O(n) | `keep_empty` is Python 3.15+ |
 | `urllib.parse.urljoin(base, url, allow_fragments=True)` | O(n) | O(n) | n = both URLs |
-| `urllib.parse.urldefrag(url)` | O(n) | O(n) | |
+| `urllib.parse.urldefrag(url, *, missing_as_none=False)` | O(n) | O(n) | `missing_as_none` is Python 3.15+ |
 | `urllib.parse.unwrap(url)` | O(n) | O(n) | Strips a `<URL:...>` wrapper |
 | `urllib.parse.quote(string, safe='/', encoding=None, errors=None)`, `urllib.parse.quote_plus(string, safe='', encoding=None, errors=None)`, `urllib.parse.quote_from_bytes(bytes, safe='/')` | O(n) | O(n) | |
 | `urllib.parse.unquote(string, encoding='utf-8', errors='replace')`, `urllib.parse.unquote_plus(string, encoding='utf-8', errors='replace')`, `urllib.parse.unquote_to_bytes(string)` | O(n) | O(n) | |
@@ -210,8 +210,8 @@ assert fragment == 'frag' and not stripped.endswith('#frag')
 
 ### Splitting Is Cached
 
-`urlsplit()` keeps a bounded cache of recent results, and passing the same string object again
-returns the cached tuple in O(1). `urlparse()` builds a new result every time.
+`urlsplit()` keeps a bounded cache of recent results, and repeating a call with the same string
+object returns the cached tuple in O(1). `urlparse()` builds a new result every time.
 
 ```python
 from urllib.parse import urlsplit, urlparse
@@ -482,8 +482,8 @@ assert rebuilt == 'https://example.com/search?q=python&page=2'
 
 ## Version Notes
 
-- **Python 3.11+**: A repeated `urlsplit()` of the same string is a cache hit, O(1); 3.10 caches
-  the result too but scans the URL first
+- **Python 3.11+**: Repeating a `urlsplit()` call with the same string is a cache hit, O(1); 3.10
+  caches the result too but scans the URL first
 - **Python 3.11+**: `HTTPRedirectHandler` follows 308 redirects
 - **Python 3.13+**: `urlopen()` no longer takes `cafile`, `capath` or `cadefault`; pass an
   `ssl.SSLContext` as `context`
