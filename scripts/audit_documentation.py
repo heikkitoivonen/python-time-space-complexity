@@ -538,6 +538,7 @@ DUNDER_MODULES = {
     "tracemalloc",
     "tty",
     "turtle",
+    "typing",
     "urllib",
     "urllib.error",
     "urllib.parse",

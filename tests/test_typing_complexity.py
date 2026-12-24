@@ -74,6 +74,38 @@ Measurement scope:
   `NoExtraItems`. `no_type_check_decorator` exists before 3.15 and not from
   it, and reading `ByteString` warns `DeprecationWarning` and the name is
   absent from `typing.__all__` from 3.15, neither before.
+* Union operations at 10 and 1,000 members that count their hashes,
+  comparisons and reprs: `|` with a type, a type variable, a `NewType` or
+  another union of that size hashes each counting member at least once, up to
+  20p hashes and 50p comparisons, p counting both sides; substitution hashes between p and 20p times; `==` against the
+  same members in reverse compares between p and 4p times; `repr()` and the
+  refused `class` statement show each member once. An `==` of 10,000 equal
+  members allocates under 1,000 bytes from 3.14, and before it more than 20x
+  what 100 members do.
+* `hash()` of a union of 1,000 members hashes each of them on every call
+  before 3.14 and none from 3.14. From 3.14 the first `hash()` of a
+  50,000-member union takes more than 20x the second.
+* `__parameters__` of a 1,000-member union reads each member once, on the
+  first access, from 3.14; before it, while the alias is built. Later
+  accesses read none.
+* A generic class subscripted with 10 and 100 arguments returns the same
+  alias on a repeat, after hashing each argument once. The list given for a
+  `ParamSpec` cannot be hashed, and builds a fresh alias each time.
+* `ParamSpec.__typing_subst__` checks each of 10 and 1,000 parameters once.
+  `__typing_prepare_subst__` behind 10 and 1,000 other type variables
+  compares against each of them, and `TypeVarTuple`'s reads each of 10 and
+  1,000 arguments once.
+* `Alias[arguments]` stores the very tuple it is given, of the wrong length
+  included, and neither it nor `|` nor `repr()` evaluates a lazy value.
+* `SupportsInt.__subclasshook__` on a class whose `__int__` is 200 and 1,600
+  bases away takes more than 4x longer for 8x the depth. At 50 bases it asks
+  whether the class is a `Generic` 50 times from 3.14, each a walk of the MRO,
+  and never before, when it leaves an empty `__annotations__` on all 50. The timing
+  shows growth with depth; the count tells linear from quadratic. A class that
+  passed calls the hook once in four checks.
+* Refusals: ordering unions, `P.args` or `P.kwargs` raises `TypeError` for
+  all four operators, and so does subclassing a union, a type variable, a
+  `NewType`, `Annotated` or `ForwardRef`.
 * Every fenced Python block runs in its own subprocess, so the
   `from __future__ import annotations` block is the first statement of its
   file, and a mutated assertion in one block is asserted to fail.
@@ -94,6 +126,15 @@ Not settled here:
   only the count of names visited is observed.
 * `clear_overloads()` being O(o) follows from clearing a dictionary of
   every registered variant; it is observed to empty the registry, not timed.
+* The O(s) of comparing, hashing and showing a `ForwardRef` is the length of
+  its string, read from Lib/typing.py and, from 3.14, Lib/annotationlib.py.
+* Unions are measured with hashable members. Members that cannot be hashed
+  are compared pairwise, both when a union is built and in `==`.
+* The second `hash()` of a union is compared with the first, not across sizes.
+* Substitution is measured with one type variable, and one member generic in
+  it; the depth and number of generic members are not varied.
+* The walk a failing `Supports*` check continues with, over registered
+  classes and subclasses, is measured in tests/test_abc_complexity.py.
 * Protocol inheritance depth, hint nesting depth, `Literal` over unhashable
   values, and `get_type_hints()` over more than one level of MRO are not
   varied.
@@ -104,19 +145,27 @@ Not settled here:
 from __future__ import annotations
 
 import builtins
+import copy
+import functools
+import gc
 import inspect
+import operator
 import pathlib
+import pickle
 import re
 import subprocess
 import sys
 import textwrap
+import time
 import tracemalloc
+import types
 import typing
 import warnings
 from collections.abc import Callable
 from typing import (
     TYPE_CHECKING,
     Any,
+    Generic,
     NamedTuple,
     NewType,
     Optional,
@@ -173,6 +222,19 @@ def peak_bytes(func: Callable[[], Any]) -> int:
         return tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
+
+
+def quiet_peak_bytes(func: Callable[[], Any]) -> int:
+    """`peak_bytes` of a warmed callable, with no collection inside the trace."""
+    func()
+    enabled = gc.isenabled()
+    gc.collect()
+    gc.disable()
+    try:
+        return peak_bytes(func)
+    finally:
+        if enabled:
+            gc.enable()
 
 
 def fresh_namespace(source: str, **names: Any) -> dict[str, Any]:
@@ -440,6 +502,7 @@ class TestUnionNormalises:
         assert Union[int, str] == int | str
         assert type(Union[int, str]) is type(int | str)
         assert Union[int, str] is not Union[int, str]
+        assert type(Optional[int]) is type(int | None)
 
 
 class TestTakingAliasesApart:
@@ -731,6 +794,592 @@ class TestDeclaringProtocols:
 
         assert members == {f"m{index}" for index in range(5)}
         assert typing.is_protocol(wide) is True  # type: ignore[attr-defined]
+
+
+class Member:
+    """A type argument that counts how often it is hashed, compared and shown.
+
+    `typing` accepts its instances as type arguments. Two built from one index
+    are equal without being identical, so comparing them cannot stop at
+    identity.
+    """
+
+    hashes = comparisons = reprs = parameter_reads = 0
+
+    def __init__(self, index: int) -> None:
+        self.index = index
+
+    def __call__(self) -> None: ...
+
+    def __hash__(self) -> int:
+        Member.hashes += 1
+        return hash(self.index)
+
+    def __eq__(self, other: object) -> bool:
+        Member.comparisons += 1
+        return isinstance(other, Member) and self.index == other.index
+
+    def __repr__(self) -> str:
+        Member.reprs += 1
+        return f"M{self.index}"
+
+    @property
+    def __parameters__(self) -> tuple[Any, ...]:
+        Member.parameter_reads += 1
+        return ()
+
+    @classmethod
+    def reset(cls) -> None:
+        cls.hashes = cls.comparisons = cls.reprs = cls.parameter_reads = 0
+
+
+def members(count: int, start: int = 2_000) -> tuple[Any, ...]:
+    """`count` distinct members, by default starting past the small-int cache."""
+    return tuple(Member(start + index) for index in range(count))
+
+
+def union_of(count: int, start: int = 2_000) -> Any:
+    return Union[members(count, start)]
+
+
+# Annotated `Any` because these tests use them as runtime objects, not as types.
+T: Any = typing.TypeVar("T")  # type: ignore[misc]
+S: Any = typing.TypeVar("S")  # type: ignore[misc]
+P: Any = typing.ParamSpec("P")  # type: ignore[misc]
+Q: Any = typing.ParamSpec("Q")  # type: ignore[misc]
+Ts: Any = typing.TypeVarTuple("Ts")  # type: ignore[misc]
+UserId: Any = NewType("UserId", int)  # type: ignore[misc]
+PlainAlias: Any = None
+if sys.version_info >= (3, 12):
+    PlainAlias = typing.TypeAliasType("PlainAlias", int)  # type: ignore[misc]
+
+
+def subclass_of(base: object) -> type:
+    """What `class C(base)` does, `__mro_entries__` included."""
+    return types.new_class("C", (base,))  # type: ignore[arg-type]
+
+
+ORDERINGS = {
+    "__lt__": operator.lt,
+    "__le__": operator.le,
+    "__gt__": operator.gt,
+    "__ge__": operator.ge,
+}
+
+
+def assert_unordered(first: Any, second: Any) -> None:
+    for name, compare in ORDERINGS.items():
+        assert getattr(first, name)(second) is NotImplemented, name
+        with pytest.raises(TypeError, match="not supported between instances"):
+            compare(first, second)
+
+
+class TestUnionOperations:
+    """The Union table: `|`, `==`, substitution, `repr()` and subclassing are
+    O(p); from 3.14 a union keeps its hash and compares without allocating;
+    ordering is refused."""
+
+    @pytest.mark.parametrize("count", [10, 1_000])
+    def test_pipe_flattens_and_hashes_both_sides(self, count: int) -> None:
+        other = union_of(count, start=500_000)
+        for build, added in (
+            (lambda u: u | float, 1),
+            (lambda u: float | u, 1),
+            (lambda u: u | other, count),
+            (lambda u: other | u, count),
+            (lambda u: T | u, 1),
+            (lambda u: u | T, 1),
+            (lambda u: P | u, 1),
+            (lambda u: UserId | u, 1),
+            (lambda u: u | UserId, 1),
+        ):
+            union = union_of(count)
+            Member.reset()
+            result = build(union)
+            total = count + added
+            assert len(get_args(result)) == total
+            counting = 2 * count if added == count else count
+            assert counting <= Member.hashes <= 20 * total, Member.hashes
+            assert Member.comparisons <= 50 * total, Member.comparisons
+
+        assert get_args(Union[int, str] | Union[str, float]) == (int, str, float)
+
+    @pytest.mark.parametrize("count", [10, 1_000])
+    def test_equality_compares_each_member_once_in_any_order(self, count: int) -> None:
+        union = union_of(count)
+        reverse = Union[tuple(reversed(members(count)))]
+        Member.reset()
+
+        assert union == reverse
+        assert count <= Member.comparisons <= 4 * count, Member.comparisons
+        assert not (union != reverse)
+        assert union != union_of(count + 1)
+
+    def test_equality_allocates_only_before_314(self) -> None:
+        peaks = []
+        for count in (100, 10_000):
+            first = union_of(count)
+            second = Union[tuple(reversed(members(count)))]
+            assert first is not second and first == second
+            peaks.append(quiet_peak_bytes(lambda a=first, b=second: a == b))
+
+        if sys.version_info >= (3, 14):
+            assert peaks[1] < 1_000, peaks
+        else:
+            assert peaks[1] > peaks[0] * 20, peaks
+
+    def test_from_314_the_hash_is_built_from_stored_member_hashes(self) -> None:
+        union = union_of(1_000)
+        Member.reset()
+
+        assert hash(union) == hash(union)
+
+        # Before 3.14 each call builds a frozenset of the members.
+        assert Member.hashes == (0 if sys.version_info >= (3, 14) else 2_000)
+        assert quiet_peak_bytes(lambda: hash(union)) < 1_000 or sys.version_info < (3, 14)
+
+    @pytest.mark.timing
+    @pytest.mark.skipif(sys.version_info < (3, 14), reason="version: unions keep a hash from 3.14")
+    def test_from_314_a_second_hash_does_not_depend_on_the_members(self) -> None:
+        def fastest(count: int, *, warm: bool) -> int:
+            best = 10**12
+            for _ in range(5):
+                union = union_of(count)
+                if warm:
+                    hash(union)
+                start = time.perf_counter_ns()
+                hash(union)
+                best = min(best, time.perf_counter_ns() - start)
+            return best
+
+        first, again = fastest(50_000, warm=False), fastest(50_000, warm=True)
+
+        assert first > again * 20, f"first {first} ns, again {again} ns"
+
+    def test_an_unhashable_member_makes_the_union_unhashable(self) -> None:
+        with pytest.raises(TypeError, match="unhashable"):
+            hash(Union[typing.Annotated[int, []], str])
+
+    @pytest.mark.parametrize("count", [10, 1_000])
+    def test_substitution_rebuilds_the_union(self, count: int) -> None:
+        union = Union[(T, typing.List[T], *members(count))]
+        Member.reset()
+
+        result = union[int]
+
+        assert get_args(result)[:2] == (int, typing.List[int])
+        assert len(get_args(result)) == count + 2
+        assert count <= Member.hashes <= 20 * count, Member.hashes
+        collapsing: Any = Union[T, int]
+        assert collapsing[int] is int
+        plain: Any = Union[int, str]
+        with pytest.raises(TypeError, match="not a generic class"):
+            plain[int]
+
+    def test_repr_and_subclassing_show_every_member(self) -> None:
+        for count in (10, 1_000):
+            union = union_of(count)
+            Member.reset()
+            assert repr(union).count("M") == count
+            assert Member.reprs == count
+            with pytest.raises(TypeError, match="Cannot subclass"):
+                subclass_of(union)
+            assert Member.reprs == 2 * count
+
+    def test_arguments_are_handed_back(self) -> None:
+        union = union_of(1_000)
+        assert union.__args__ is union.__args__
+
+        arguments = members(1_000, start=700_000)
+        Member.reset()
+        fresh = Union[arguments]
+        at_build = Member.parameter_reads
+        assert fresh.__parameters__ == ()
+        assert Member.parameter_reads == 1_000
+        assert at_build == (0 if sys.version_info >= (3, 14) else 1_000)
+        assert fresh.__parameters__ == ()
+        assert Member.parameter_reads == 1_000
+
+    def test_unions_have_no_order(self) -> None:
+        assert_unordered(Union[int, str], Union[int, float])
+
+    def test_union_defines_its_methods_from_314(self) -> None:
+        defined = "__class_getitem__" in getattr(Union, "__dict__", {})
+        assert defined == (sys.version_info >= (3, 14))
+
+
+class TestGenericSubscription:
+    """`C[X, ...]` for a user's generic class | O(p), through the cache;
+    `Annotated` cannot be subclassed."""
+
+    @pytest.mark.parametrize("count", [10, 100])
+    def test_a_repeat_hashes_each_argument_and_returns_the_alias(self, count: int) -> None:
+        class Box(Generic[*Ts]):  # type: ignore[misc, valid-type]
+            pass
+
+        alias = Box[members(count)]  # type: ignore[misc]
+        again = members(count)
+        Member.reset()
+
+        assert Box[again] is alias  # type: ignore[misc]
+        assert Member.hashes == count
+
+    def test_a_param_spec_list_bypasses_the_cache(self) -> None:
+        class Call(Generic[P]):  # type: ignore[misc]
+            pass
+
+        subscript: Any = Call
+        assert subscript[[int, str]] == subscript[[int, str]]
+        assert subscript[[int, str]] is not subscript[[int, str]]
+        assert subscript[int, str] is subscript[int, str]
+
+    def test_the_arguments_replace_the_type_variables(self) -> None:
+        class Pair(Generic[T, S]):  # type: ignore[misc]
+            pass
+
+        assert Pair.__parameters__ == (T, S)  # type: ignore[attr-defined]
+        assert get_args(Pair[int, S]) == (int, S)
+        partial: Any = Pair[int, S]
+        assert get_args(partial[str]) == (int, str)
+        with pytest.raises(TypeError, match="Too many arguments"):
+            Pair[int, str, float]  # type: ignore[misc]
+
+    def test_annotated_cannot_be_subclassed(self) -> None:
+        with pytest.raises(TypeError, match="Cannot subclass"):
+            subclass_of(typing.Annotated)
+        special = "__class_getitem__" not in getattr(typing.Annotated, "__dict__", {})
+        assert special == (sys.version_info >= (3, 13))
+
+
+class TestTypeVariableOperations:
+    """The dunder rows of TypeVar, ParamSpec and TypeVarTuple."""
+
+    def test_args_and_kwargs_compare_by_their_param_spec(self) -> None:
+        assert P.args is not P.args and P.kwargs is not P.kwargs
+        assert P.args == P.args and not (P.args != P.args)
+        assert P.kwargs == P.kwargs and not (P.kwargs != P.kwargs)
+        assert P.args != Q.args and P.kwargs != Q.kwargs
+        assert P.args != P.kwargs
+
+    def test_args_and_kwargs_have_no_order(self) -> None:
+        assert_unordered(P.args, Q.args)
+        assert_unordered(P.kwargs, Q.kwargs)
+
+    @pytest.mark.parametrize("variable", [T, P], ids=["TypeVar", "ParamSpec"])
+    def test_pipe_builds_the_union(self, variable: Any) -> None:
+        assert variable | int == Union[variable, int]
+        assert int | variable == Union[int, variable]
+
+    def test_unpacking_a_type_var_tuple_yields_one_item(self) -> None:
+        assert list(Ts) == [typing.Unpack[Ts]]
+
+    def test_repr_is_the_name(self) -> None:
+        assert repr(T) == "~T" and repr(P) == "~P"
+        assert repr(Ts) in ("Ts", "~Ts")
+        assert (repr(P.args), repr(P.kwargs)) == ("P.args", "P.kwargs")
+
+    @pytest.mark.parametrize("variable", [T, P, Ts], ids=["TypeVar", "ParamSpec", "TypeVarTuple"])
+    def test_copies_are_the_object_and_pickles_its_name(self, variable: Any) -> None:
+        assert copy.copy(variable) is variable
+        assert copy.deepcopy(variable) is variable
+        assert variable.__reduce__() == variable.__name__
+        assert pickle.loads(pickle.dumps(variable)) is variable
+        assert hasattr(variable, "__copy__") == (sys.version_info < (3, 12))
+        assert hasattr(variable, "__deepcopy__") == (sys.version_info < (3, 12))
+        with pytest.raises(pickle.PicklingError):
+            pickle.dumps(type(variable)("nowhere"))
+
+    def test_none_of_them_can_be_a_base(self) -> None:
+        for base in (T, P, Ts, P.args, P.kwargs):
+            with pytest.raises(TypeError):
+                subclass_of(base)
+            assert hasattr(base, "__mro_entries__") == (sys.version_info >= (3, 12))
+
+
+class TestSubstitutionHooks:
+    """`__typing_subst__` | O(1), O(p) for `ParamSpec`;
+    `__typing_prepare_subst__` | O(v + p)."""
+
+    @staticmethod
+    def alias_with(variables: int, last: Any) -> Any:
+        """Stands in for an alias whose last type variable is `last`."""
+        return types.SimpleNamespace(__parameters__=(*members(variables), last))
+
+    def test_a_type_var_returns_its_argument(self) -> None:
+        argument = Member(2_000)
+
+        assert T.__typing_subst__(argument) is argument
+        assert T.__typing_subst__("Missing") == typing.ForwardRef("Missing")
+        with pytest.raises(TypeError):
+            Ts.__typing_subst__(argument)
+
+    @pytest.mark.parametrize("count", [10, 1_000])
+    def test_a_param_spec_checks_and_copies_each_parameter(
+        self, count: int, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        checked: list[object] = []
+        original = typing._type_check  # type: ignore[attr-defined]
+
+        def record(arg: object, *args: Any, **kwargs: Any) -> Any:
+            checked.append(arg)
+            return original(arg, *args, **kwargs)
+
+        monkeypatch.setattr(typing, "_type_check", record)
+
+        parameters = [type(f"C{index}", (), {}) for index in range(count)]
+        assert P.__typing_subst__(parameters) == tuple(parameters)
+        assert checked == parameters
+        assert P.__typing_subst__(Q) is Q
+        assert P.__typing_subst__(...) is ...
+
+    @pytest.mark.parametrize("variables", [10, 1_000])
+    @pytest.mark.parametrize("name", ["T", "P", "Ts"])
+    def test_preparing_searches_the_type_variables(self, name: str, variables: int) -> None:
+        variable: Any = {"T": T, "P": P, "Ts": Ts}[name]
+        if name == "T" and sys.version_info < (3, 13):
+            assert not hasattr(variable, "__typing_prepare_subst__")
+            return
+        alias = self.alias_with(variables, variable)
+        arguments = (*(int for _ in range(variables)), [int, str])
+        Member.reset()
+
+        prepared = variable.__typing_prepare_subst__(alias, arguments)
+
+        assert variables <= Member.comparisons <= 2 * variables, Member.comparisons
+        gathered = {"T": [int, str], "P": (int, str), "Ts": ([int, str],)}[name]
+        assert prepared == (*arguments[:-1], gathered)
+
+    @pytest.mark.parametrize("count", [10, 1_000])
+    def test_a_type_var_tuple_gathers_every_argument(self, count: int) -> None:
+        reads = 0
+
+        class Argument:
+            @property
+            def __typing_unpacked_tuple_args__(self) -> None:
+                nonlocal reads
+                reads += 1
+
+        arguments = tuple(Argument() for _ in range(count))
+        alias = types.SimpleNamespace(__parameters__=(Ts,))
+
+        assert Ts.__typing_prepare_subst__(alias, arguments) == (arguments,)
+        assert reads == count
+
+    @pytest.mark.skipif(sys.version_info < (3, 13), reason="version: defaults are 3.13+")
+    def test_a_default_is_filled_in(self) -> None:
+        optional: Any = typing.TypeVar("optional", default=int)  # type: ignore[call-arg]
+        alias = types.SimpleNamespace(__parameters__=(T, optional))
+
+        assert optional.__typing_prepare_subst__(alias, (str,)) == (str, int)
+
+        class Pair(Generic[T, optional]):  # type: ignore[misc, valid-type]
+            pass
+
+        assert get_args(Pair[str]) == (str, int)  # type: ignore[misc]
+
+
+class TestNewTypeOperations:
+    """The NewType table: a call returns its argument, a copy is the object."""
+
+    def test_call_returns_the_argument(self) -> None:
+        value = [1, 2]
+        assert UserId(value) is value  # type: ignore[arg-type]
+        assert UserId.__call__(value) is value  # type: ignore[arg-type]
+
+    def test_pipe_repr_copy_and_pickle(self) -> None:
+        assert UserId | str == Union[UserId, str]  # type: ignore[operator]
+        assert str | UserId == Union[str, UserId]  # type: ignore[operator]
+        assert repr(UserId) == f"{__name__}.UserId"
+        assert copy.copy(UserId) is UserId
+        assert UserId.__reduce__() == "UserId"
+        assert pickle.loads(pickle.dumps(UserId)) is UserId
+
+    def test_subclassing_suggests_another_new_type(self) -> None:
+        with pytest.raises(TypeError, match=r"NewType\('C', UserId\)"):
+            subclass_of(UserId)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="version: TypeAliasType is 3.12+")
+class TestTypeAliasTypeOperations:
+    """The dunder rows of TypeAliasType; none evaluates the alias's value."""
+
+    @staticmethod
+    def lazy(source: str) -> tuple[Any, list[int]]:
+        calls: list[int] = []
+
+        def probe() -> type:
+            calls.append(1)
+            return int
+
+        return fresh_namespace(source, probe=probe)["Alias"], calls
+
+    def test_subscription_keeps_the_argument_tuple(self) -> None:
+        alias, calls = self.lazy("type Alias[X] = probe()")
+        arguments = (int, str, float)
+
+        assert alias[arguments].__args__ is arguments
+        assert calls == []
+        with pytest.raises(TypeError, match="Only generic type aliases"):
+            PlainAlias[int]
+
+    def test_unpacking_yields_one_item_from_314(self) -> None:
+        if sys.version_info >= (3, 14):
+            assert list(PlainAlias) == [typing.Unpack[PlainAlias]]  # type: ignore[call-overload]
+        else:
+            with pytest.raises(TypeError, match="not iterable"):
+                iter(PlainAlias)  # type: ignore[call-overload]
+
+    def test_pipe_and_repr_do_not_evaluate_the_value(self) -> None:
+        alias, calls = self.lazy("type Alias = probe()")
+
+        assert get_args(alias | str) == (alias, str)
+        assert get_args(str | alias) == (str, alias)
+        assert repr(alias).endswith("Alias")
+        assert calls == []
+
+    def test_pipe_keeps_an_alias_of_a_union_as_one_member(self) -> None:
+        alias = typing.TypeAliasType("alias", Union[int, str])  # type: ignore[attr-defined]
+        assert get_args(alias | float) == (alias, float)
+
+    @pytest.mark.parametrize("count", [10, 1_000])
+    def test_pipe_copies_the_other_unions_members(self, count: int) -> None:
+        classes = tuple(type(f"C{index}", (), {}) for index in range(count))
+        union = functools.reduce(operator.or_, classes)
+        assert get_args(PlainAlias | union) == (PlainAlias, *classes)
+        assert get_args(union | PlainAlias) == (*classes, PlainAlias)
+
+    def test_copies_are_the_alias_and_pickles_its_name(self) -> None:
+        assert copy.copy(PlainAlias) is PlainAlias
+        assert PlainAlias.__reduce__() == "PlainAlias"
+        assert pickle.loads(pickle.dumps(PlainAlias)) is PlainAlias
+
+
+class TestForwardRefOperations:
+    """The ForwardRef table: comparing, hashing and `|` evaluate nothing."""
+
+    def test_an_undefined_name_compares_hashes_and_joins_a_union(self) -> None:
+        first, second = typing.ForwardRef("Missing"), typing.ForwardRef("Missing")
+
+        assert first is not second and first == second and hash(first) == hash(second)
+        assert first != typing.ForwardRef("Other")
+        assert get_args(first | int) == (first, int)
+        assert get_args(int | first) == (int, first)
+        assert repr(first) == "ForwardRef('Missing')"
+
+    def test_it_cannot_be_subclassed(self) -> None:
+        with pytest.raises(TypeError, match="Cannot subclass"):
+            subclass_of(typing.ForwardRef)
+
+
+SUPPORTS = {
+    "SupportsAbs": "__abs__",
+    "SupportsBytes": "__bytes__",
+    "SupportsComplex": "__complex__",
+    "SupportsFloat": "__float__",
+    "SupportsIndex": "__index__",
+    "SupportsInt": "__int__",
+    "SupportsRound": "__round__",
+}
+
+
+class TestAbstractStubs:
+    """`Supports*` and `IO` methods are abstract with empty bodies; the first
+    check of a class searches its MRO, and a pass is then cached."""
+
+    @pytest.mark.parametrize(("name", "method"), SUPPORTS.items())
+    def test_supports_methods_have_empty_bodies(self, name: str, method: str) -> None:
+        protocol = getattr(typing, name)
+        assert protocol.__abstractmethods__ == {method}
+        assert getattr(protocol, method)(None) is None
+
+    def test_io_methods_have_empty_bodies(self) -> None:
+        for cls in (typing.IO, typing.TextIO, typing.BinaryIO):
+            assert cls.__enter__(None) is None  # type: ignore[arg-type, func-returns-value]
+        assert typing.IO.__exit__(None, None, None, None) is None  # type: ignore[arg-type, func-returns-value]
+        with open(__file__, encoding="utf-8") as file:
+            assert not isinstance(file, typing.IO)
+
+    @pytest.mark.parametrize(("name", "method"), SUPPORTS.items())
+    def test_the_hook_looks_for_the_method(self, name: str, method: str) -> None:
+        protocol = getattr(typing, name)
+        having = type("Having", (), {method: lambda self: None})
+        lacking = type("Lacking", (), {})
+
+        assert protocol.__subclasshook__(having) is True
+        assert protocol.__subclasshook__(lacking) is NotImplemented
+        assert isinstance(having(), protocol) and issubclass(having, protocol)
+        assert not isinstance(lacking(), protocol) and not issubclass(lacking, protocol)
+
+    @staticmethod
+    def chain(depth: int) -> type:
+        """`depth` classes in a line; only the last one searched has `__int__`."""
+        cls = type("Base", (), {"__int__": lambda self: 1})
+        for index in range(depth):
+            cls = type(f"Level{index}", (cls,), {})
+        return cls
+
+    @pytest.mark.timing
+    def test_the_hook_walks_the_mro(self) -> None:
+        def fastest(depth: int) -> int:
+            cls = self.chain(depth)
+            best = 10**12
+            for _ in range(7):
+                start = time.perf_counter_ns()
+                assert typing.SupportsInt.__subclasshook__(cls) is True
+                best = min(best, time.perf_counter_ns() - start)
+            return best
+
+        costs = [fastest(depth) for depth in (200, 1_600)]
+        growth = costs[1] / costs[0]
+
+        # 8x the depth: 8x where the walk is linear, 64x where it is quadratic.
+        assert growth > 4, costs
+
+    def test_each_class_lacking_the_method_repeats_the_walk_from_314(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cls = self.chain(50)
+        checks = 0
+
+        def record(target: Any, bases: Any) -> bool:
+            nonlocal checks
+            checks += target is cls and bases is Generic
+            return issubclass(target, bases)
+
+        monkeypatch.setattr(typing, "issubclass", record, raising=False)
+
+        assert typing.SupportsInt.__subclasshook__(cls) is True
+        assert checks == (50 if sys.version_info >= (3, 14) else 0)
+
+    def test_before_314_each_class_searched_keeps_empty_annotations(self) -> None:
+        cls = self.chain(50)
+
+        def stored() -> list[Any]:
+            found = [vars(base).get("__annotations__") for base in cls.__mro__]
+            return [annotations for annotations in found if annotations is not None]
+
+        assert stored() == []
+        assert typing.SupportsInt.__subclasshook__(cls) is True
+        assert stored() == ([] if sys.version_info >= (3, 14) else [{}] * 50)
+
+    def test_a_class_that_passed_is_not_searched_again(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cls = self.chain(1)
+        protocol: Any = typing.SupportsInt
+        hooks: list[type] = []
+        structural_check = typing.SupportsInt.__subclasshook__
+
+        def record(other: type) -> Any:
+            hooks.append(other)
+            return structural_check(other)
+
+        monkeypatch.setattr(typing.SupportsInt, "__subclasshook__", record)
+
+        for _ in range(2):
+            assert isinstance(cls(), protocol)
+            assert issubclass(cls, protocol)
+        assert hooks == [cls]
 
 
 class TestAliasesAtRuntime:
