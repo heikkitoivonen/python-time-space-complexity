@@ -27,6 +27,16 @@ Measurement scope:
   within 1 KB of each other on the two. A second `digest()` equals the
   first, an `update()` after it still lands, and a copy diverges from its
   original.
+* `repr()` is timed on the same two objects under the same 3x. For the twelve
+  guaranteed names other than BLAKE2, an object from OpenSSL shows the name,
+  the type and `id()`, and an `update()` leaves that as it was. BLAKE2 objects
+  and the objects of the constructors `hashlib` falls back to without OpenSSL
+  have `object.__repr__`.
+* `copy.copy()`, `copy.deepcopy()` and `pickle.dumps()` raise `TypeError` for
+  every guaranteed name, from OpenSSL and from the fallbacks. No protocol from
+  0 to `pickle.HIGHEST_PROTOCOL` round-trips either: at 0 and 1 `dumps()`
+  writes an OpenSSL object and `loads()` raises `TypeError`, and a fallback
+  fails in one or the other, depending on its module and the version.
 * `shake_128().digest()` at 32 and 1,000,000 bytes costs between 100x and
   100,000x in a timing test, and the 1,000,000-byte call peaks between 900 KB
   and 5 MB; the 32-byte output is a prefix of the longer one, `hexdigest(L)`
@@ -76,6 +86,10 @@ Measurement scope:
 
 Not settled here:
 
+* That `repr()` takes O(1) space, and a refused copy or pickle O(1) time and
+  space, is read from Modules/_hashopenssl.c, which formats one of a fixed set
+  of names, and from the absence of any reduce or copy hook in the hash
+  modules: the refusal comes from the type, before any state is read.
 * That `new(name)` is one name lookup over the named constructor is
   Lib/hashlib.py: `__hash_new` hands the name to `_hashlib.new()`, which
   fetches the OpenSSL digest by name, or for BLAKE2 to a constructor cache
@@ -118,10 +132,12 @@ Not settled here:
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import io
 import os
 import pathlib
+import pickle
 import re
 import subprocess
 import sys
@@ -322,7 +338,7 @@ class TestDigestIsASnapshot:
         assert abs(large_peak - small_peak) < 1_000, f"copy() peaks: {small_peak} vs {large_peak}"
 
     @pytest.mark.timing
-    @pytest.mark.parametrize("method", ["digest", "hexdigest", "copy"])
+    @pytest.mark.parametrize("method", ["digest", "hexdigest", "copy", "__repr__"])
     def test_the_cost_ignores_what_was_absorbed(self, method: str) -> None:
         small = hashlib.sha256(b"x" * 10)
         large = hashlib.sha256(TEN_MB)
@@ -332,6 +348,72 @@ class TestDigestIsASnapshot:
 
         ratio = large_ns / small_ns
         assert ratio < 3, f"{method}() after 10 MB cost x{ratio:.2f} of after 10 bytes"
+
+
+def from_openssl(h: Any) -> bool:
+    """Whether OpenSSL backs this hash object, rather than a built-in module."""
+    return type(h).__module__ == "_hashlib"
+
+
+def fallback(name: str) -> Any:
+    """A hash object from the constructor `hashlib` uses when OpenSSL lacks `name`."""
+    return getattr(hashlib, "__get_builtin_constructor")(name)(b"payload")
+
+
+class TestReprNamesTheAlgorithm:
+    """`hash.__repr__()` | O(1) | O(1): the algorithm, the type and the address,
+    never the digest; BLAKE2 and the built-in fallbacks have `object`'s repr."""
+
+    @pytest.mark.parametrize("name", sorted(GUARANTEED.keys() - {"blake2b", "blake2s"}))
+    def test_an_openssl_hash_shows_no_digest(self, name: str) -> None:
+        h = getattr(hashlib, name)(b"payload")
+        if not from_openssl(h):
+            assert type(h).__repr__ is object.__repr__
+            return
+        kind = "HASHXOF" if name.startswith("shake") else "HASH"
+        before = repr(h)
+
+        shown = re.fullmatch(rf"<{name} _hashlib\.{kind} object @ (0x[0-9a-fA-F]+)>", before)
+        assert shown is not None, before
+        assert int(shown[1], 16) == id(h)
+        h.update(b"more")
+        assert repr(h) == before
+
+    @pytest.mark.parametrize("name", ["blake2b", "blake2s"])
+    def test_blake2_has_the_repr_of_object(self, name: str) -> None:
+        assert type(getattr(hashlib, name)()).__repr__ is object.__repr__
+        assert type(hashlib.new(name)).__repr__ is object.__repr__
+
+    @pytest.mark.parametrize("name", sorted(GUARANTEED))
+    def test_a_fallback_has_the_repr_of_object(self, name: str) -> None:
+        assert type(fallback(name)).__repr__ is object.__repr__
+
+
+class TestOnlyTheCopyMethodDuplicates:
+    """`copy.copy(h)`, `copy.deepcopy(h)`, `pickle.dumps(h)` | O(1) | O(1):
+    each raises `TypeError`, whichever module the object comes from."""
+
+    @pytest.mark.parametrize("name", sorted(GUARANTEED))
+    def test_the_copy_module_and_pickle_are_refused(self, name: str) -> None:
+        for h in (getattr(hashlib, name)(b"payload"), fallback(name)):
+            for refused in (copy.copy, copy.deepcopy, pickle.dumps):
+                with pytest.raises(TypeError, match="cannot pickle"):
+                    refused(h)
+
+            length = (32,) if name.startswith("shake") else ()
+            assert h.copy().digest(*length) == h.digest(*length)
+
+    @pytest.mark.parametrize("name", sorted(GUARANTEED))
+    def test_no_protocol_round_trips(self, name: str) -> None:
+        for h in (getattr(hashlib, name)(b"payload"), fallback(name)):
+            for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+                if from_openssl(h) and protocol < 2:
+                    written = pickle.dumps(h, protocol)
+                    with pytest.raises(TypeError):
+                        pickle.loads(written)
+                else:
+                    with pytest.raises((TypeError, pickle.PicklingError)):
+                        pickle.loads(pickle.dumps(h, protocol))
 
 
 class TestShakeOutputIsLinear:
