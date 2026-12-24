@@ -111,6 +111,12 @@ Measurement scope:
 * `patch.dict` copies the whole dictionary. The ratio is taken over a 1,000x
   size step between two dictionaries patched with the same single key, so the
   term being measured is the dictionary's size and nothing else.
+* A chained `call` is measured at depths 1, 10 and 100 through a property over
+  the parent link and the lengths of the dotted names. Extending a chain, by a
+  name or by a call, and `repr()` read no parent and handle one name, whose
+  length is linear in the depth. `==` between two chained calls is counted at
+  depths 1, 10 and 50 with 1 and 8 arguments in every call: depth times
+  arguments comparisons, with names that total a triangular sum.
 * `ThreadingMock` keeps one event per argument signature. The two runs make the
   same number of calls and differ only in whether the arguments repeat, which
   isolates the signature count from the call count; the assertion is on the
@@ -152,7 +158,8 @@ Measurement scope:
   which is a small int or a one-element list throughout; the size of any one
   argument in a mock call, which is kept by reference; the shape of a nested
   suite under `repr()`, which is a chain or flat; the traceback depth behind a
-  recorded failure; the number of handlers already on a logger under
+  recorded failure; the width from one call to the next within the chains whose
+  `==` comparisons are counted; the number of handlers already on a logger under
   `assertLogs`; and the width of a mock tree in the depth tests, which is always
   a single chain.
 
@@ -2439,25 +2446,26 @@ class TestACallsRecordsShareItsArguments:
 class TestCallComparison:
     """== on two calls reads the arguments, and parents only when both have them.
 
-    The page names the operator alone: `call.__eq__` is not the comparison but
-    another chained call, which the last test pins.
+    The method is reached through the operator: `call(1).__eq__` is not the
+    comparison but another chained call, which the last test pins.
     """
 
     @staticmethod
-    def _chained(argument: Any, depth: int) -> Any:
+    def _chained(depth: int, *args: Any) -> Any:
         chained = unittest.mock.call
         for _ in range(depth):
-            chained = chained.link(argument)
+            chained = chained.link(*args)
         return chained
 
+    @pytest.mark.parametrize("width", [1, 8])
     @pytest.mark.parametrize("depth", [1, 10, 50])
-    def test_chained_calls_compare_every_parent(self, depth: int) -> None:
-        left = self._chained(UnhashableCounted(1), depth)
-        right = self._chained(UnhashableCounted(1), depth)
+    def test_chained_calls_compare_every_parent(self, depth: int, width: int) -> None:
+        left = self._chained(depth, *(UnhashableCounted(1) for _ in range(width)))
+        right = self._chained(depth, *(UnhashableCounted(1) for _ in range(width)))
         UnhashableCounted.comparisons = 0
 
         assert left == right
-        assert UnhashableCounted.comparisons == depth
+        assert UnhashableCounted.comparisons == depth * width
 
         # Each parent's name spells the whole path above it, so the names a
         # comparison reads over the chain total a triangular sum.
@@ -2488,6 +2496,110 @@ class TestCallComparison:
         assert type(spelled) is type(unittest.mock.call)
         # Compared as a plain tuple: a call's own == ignores some names.
         assert tuple(spelled) == ("().__eq__", (operand,), {})
+
+
+class TestBuildingAndRenderingACall:
+    """A chain grows, and prints, from one dotted name without a walk."""
+
+    @staticmethod
+    def _count_parent_reads(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+        """Record every read of a call's link to its parent, a plain attribute."""
+        reads: list[Any] = []
+
+        def read(self: Any) -> Any:
+            reads.append(self)
+            return self.__dict__["_mock_parent"]
+
+        def write(self: Any, value: Any) -> None:
+            self.__dict__["_mock_parent"] = value
+
+        kind = type(unittest.mock.call)
+        monkeypatch.setattr(kind, "_mock_parent", property(read, write), raising=False)
+        return reads
+
+    @pytest.mark.parametrize("depth", [1, 10, 100])
+    def test_a_link_copies_one_name_and_reads_no_parent(
+        self, depth: int, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        chain: Any = unittest.mock.call
+        for _ in range(depth):
+            chain = chain.link
+        reads = self._count_parent_reads(monkeypatch)
+
+        named = chain.last
+        called = chain(1)
+        after = called.last
+
+        assert reads == []
+        path = ".".join(["link"] * depth)
+        assert named[0] == f"{path}.last"
+        assert called[0] == path
+        assert after[0] == f"{path}().last"
+        assert internal(called, "_mock_parent") is chain
+        assert internal(after, "_mock_parent") is called
+        # The control: expanding the chain does read the parents.
+        reads.clear()
+        assert len(called.call_list()) == 1
+        assert len(reads) == depth + 1
+
+    def test_the_arguments_are_kept_as_given(self) -> None:
+        payload = [1]
+        built = unittest.mock.call(payload, *range(1_000), key=payload)
+
+        assert len(built.args) == 1_001
+        assert built.args[0] is payload
+        assert built.kwargs["key"] is payload
+
+    def test_a_name_builds_a_new_call_on_every_read(self) -> None:
+        call: Any = unittest.mock.call
+
+        assert type(call.link) is type(call)
+        assert call.link is not call.link
+
+    def test_the_names_a_tuple_defines_chain_and_a_calls_own_do_not(self) -> None:
+        made: Any = unittest.mock.call(1)
+
+        for name in ("count", "index", "__eq__", "__len__", "__repr__"):
+            assert name in tuple.__dict__
+            linked = getattr(made, name)
+            assert type(linked) is type(made)
+            assert linked[0] == f"().{name}"
+        assert made.args == (1,)
+        assert made.kwargs == {}
+        assert made.call_list() == [made]
+
+    @pytest.mark.parametrize("depth", [1, 10, 100])
+    def test_repr_renders_the_last_calls_arguments_only(
+        self, depth: int, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        rendered: list[str] = []
+
+        class Argument:
+            def __init__(self, label: str) -> None:
+                self.label = label
+
+            def __repr__(self) -> str:
+                rendered.append(self.label)
+                return self.label
+
+        chain: Any = unittest.mock.call
+        for _ in range(depth):
+            chain = chain.link(Argument("earlier"))
+        chain = chain.last(Argument("a"), Argument("b"), key=Argument("c"))
+        reads = self._count_parent_reads(monkeypatch)
+
+        text = repr(chain)
+
+        assert text == f"call{'.link()' * depth}.last(a, b, key=c)"
+        assert rendered == ["a", "b", "c"]
+        assert reads == []
+
+    def test_unequal_calls_can_print_the_same(self) -> None:
+        call: Any = unittest.mock.call
+        first, second = call.link(1).last(), call.link(2).last()
+
+        assert first != second
+        assert repr(first) == repr(second) == "call.link().last()"
 
 
 class TestVersionBoundaries:

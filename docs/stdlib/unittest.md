@@ -29,13 +29,13 @@ runs of consecutive tests sharing a class, in the order the suite executes; w =
 files and directories discovery visits; M = modules in `sys.modules`; A = names
 `dir()` reports on a mock's spec; q = keyword or named attributes an
 operation is given; k = calls recorded on one mock; j = calls one
-assertion expects; d = ancestors above a mock in its parent chain; C = children
+assertion expects; d = ancestors above a mock, or a chained `call`, in its parent chain; C = children
 a mock has already created, over the whole tree below it; D = entries in a
 dictionary `patch.dict` patches, before and after the patch; S = names on an
 autospec target that are functions; s = characters in a test's docstring, or in
 the description a `FunctionTestCase` is given; args = positional and keyword
-arguments in one call. One module, class, method, attribute or mock name counts
-as O(1) characters.
+arguments in one call, or in the widest of a chain. One module, class, method,
+attribute or mock name counts as O(1) characters.
 
 Every assertion row below is the cost when the assertion *passes*. A failing
 one adds the failure-message cost in the table after them, which is the larger
@@ -325,8 +325,10 @@ for each magic method on it. That makes `MagicMock` materially dearer than
 | `Mock.mock_calls` | O(1) | O(k) | Every call to this mock *and* to its descendants, which is why a parent's list is the longer one |
 | `Mock.method_calls` | O(1) | O(k) | The subset made through an attribute rather than on the mock itself. Propagation stops at the first ancestor with no parent, where `mock_calls` continues to the root |
 | `Mock.reset_mock(return_value, side_effect)` | O(C²) | O(C) | Replaces the call lists and recurses into every child and the return value. The already-visited check is a linear scan of a list, so resetting a wide mock tree is quadratic in its node count |
-| `call(*args, **kwargs)` | O(args) | O(args) | The recorded-call value |
-| `call(...) == other` | O(args + d), or O(args + d²) for two chained calls | O(d) | Two chained calls compare their parents pairwise as well, each with its own arguments and full dotted name |
+| `call(*args, **kwargs)`, `call.__call__(*args, **kwargs)` | O(args + d) | O(args + d) | The recorded-call value. A chained one copies the dotted name before it and keeps that earlier call as its parent |
+| `call.name`, `call.__getattr__(name)`, `call.__getattribute__(name)` | O(d) | O(d) | A name the call does not have as an attribute builds a new call on every read, under the dotted name so far. The names `tuple` defines chain too: `call.count` is a call, and so is `call(1).__eq__`, so compare with the operator |
+| `call(...) == other`, `call.__eq__(other)` | O(args + d), or O(d·args + d²) for two chained calls | O(d) | Two chained calls compare their parents pairwise as well, each with its own arguments and full dotted name |
+| `repr(call(...))`, `call.__repr__()` | O(args + d) + the arguments' representations | the same | The dotted name and the last call's arguments. An earlier call in the chain shows as `()`, so two unequal calls can print the same |
 | `call.call_list()` | O(d) | O(d) | Expands a chained call into the sequence of calls it represents, keeping only the levels that were actually called |
 
 ### unittest.mock: the assert methods
