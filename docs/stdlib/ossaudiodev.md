@@ -119,7 +119,8 @@ with ossaudiodev.open("w") as dsp:
 
     room = dsp.obuffree() * frame  # O(1) - samples times bytes per sample
     if room >= len(chunk):
-        assert dsp.write(chunk) == len(chunk)  # O(n), fits in the buffer
+        written = dsp.write(chunk)  # O(n), fits in the buffer
+        assert written == len(chunk)
 ```
 
 ## Mixer Volumes
