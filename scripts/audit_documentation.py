@@ -538,6 +538,8 @@ DUNDER_MODULES = {
     "tracemalloc",
     "tty",
     "turtle",
+    "turtledemo",
+    "types",
     "typing",
     "unicodedata",
     "unittest",
