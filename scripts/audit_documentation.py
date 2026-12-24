@@ -572,6 +572,11 @@ DUNDER_MODULES = {
     "wsgiref.util",
     "wsgiref.validate",
     "xdrlib",
+    "xml.sax",
+    "xml.sax.expatreader",
+    "xml.sax.handler",
+    "xml.sax.saxutils",
+    "xml.sax.xmlreader",
     "builtins",
 }
 # A class's own row prices its construction, and __annotate__ is annotation metadata.

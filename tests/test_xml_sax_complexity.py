@@ -69,6 +69,19 @@ Measurement scope:
   observed by mutating the dictionary it was given and seeing the change
   through the wrapper and through `copy()`; the listing methods are observed to
   build a new list per call.
+* The attribute dunders are observed on both classes over a `dict` subclass
+  that logs what is asked of it: `len()`, a subscript and a membership test
+  each make one call of the same kind on the mapping. The log does not cover
+  `get()`, `values()` or the qualified-name mapping. Looping over a wrapper
+  raises `KeyError`, since neither class has an `__iter__` and the fallback
+  subscripts it with 0. Which key an unprefixed attribute has is read from a
+  namespace-mode parse.
+* `str()` of a `SAXException`, `SAXNotRecognizedException`,
+  `SAXNotSupportedException` or `SAXReaderNotAvailable` is the message object,
+  by identity. `SAXParseException.__str__()` peaks 40x higher, within a factor
+  of two, for a 2,000,000-character message than for a 50,000-character one,
+  and the same for the system identifier. Subscripting is observed to raise on
+  all five classes.
 * `prepareParser()` handing the system identifier to the parser is a peak too:
   on an `InputSource` whose stream holds four bytes, a 500,012-character
   identifier peaks more than half of itself above a short one. That the copy
@@ -135,6 +148,9 @@ Measurement scope:
 
 Not settled here:
 
+* Dictionary lookups priced as average case, with O(1) hashing and comparison
+  of the key, are a cost-model choice. A namespace-mode key compares its URI
+  by characters.
 * `prepare_input_source()` opening a system identifier through
   `urllib.request`. The row prices a network round trip, and no peer is
   reachable from the suite; only the local-file and stream branches run here.
@@ -170,6 +186,7 @@ Not settled here:
 
 from __future__ import annotations
 
+import gc
 import io
 import math
 import os
@@ -1138,6 +1155,161 @@ class TestErrorsStopTheParse:
         assert issubclass(xml.sax.SAXReaderNotAvailable, xml.sax.SAXNotSupportedException)
         wrapped = ValueError("cause")
         assert xml.sax.SAXException("msg", wrapped).getException() is wrapped
+
+
+class TestExceptionProtocols:
+    """`str(exception)`, `SAXException.__str__()` | O(1): the stored message,
+    not a copy. `SAXParseException.__str__()` | O(c): a new string holding the
+    system identifier and the message. `SAXException.__getitem__()` refuses."""
+
+    PLAIN = (
+        xml.sax.SAXException,
+        xml.sax.SAXNotRecognizedException,
+        xml.sax.SAXNotSupportedException,
+        xml.sax.SAXReaderNotAvailable,
+    )
+
+    @staticmethod
+    def _parse_exception(message: str, system_id: str) -> xml.sax.SAXParseException:
+        class Fixed(xmlreader.Locator):
+            def getSystemId(self) -> str:
+                return system_id
+
+        return xml.sax.SAXParseException(message, None, Fixed())
+
+    def test_the_string_is_the_message_object(self) -> None:
+        message = "m" * 2_000
+
+        for cls in self.PLAIN:
+            assert str(cls(message)) is message, f"str() of a {cls.__name__} built a new string"
+
+    @pytest.mark.parametrize("grown", ["message", "system id"])
+    def test_a_parse_exception_builds_its_string(self, grown: str) -> None:
+        def peak(size: int) -> int:
+            text = "x" * size
+            message, system_id = (text, "doc.xml") if grown == "message" else ("bad", text)
+            error = self._parse_exception(message, system_id)
+            assert str(error) == f"{system_id}:-1:-1: {message}"
+            collecting = gc.isenabled()
+            gc.collect()
+            gc.disable()
+            try:
+                return peak_bytes(lambda: str(error))
+            finally:
+                if collecting:
+                    gc.enable()
+
+        small, large = peak(50_000), peak(2_000_000)
+
+        assert 20 < large / small < 80, (
+            f"40x the {grown} peaked at {large} bytes against {small}; O(c) predicts 40x"
+        )
+
+    def test_subscripting_is_refused(self) -> None:
+        errors: list[Any] = [cls("bad") for cls in self.PLAIN]
+        errors.append(self._parse_exception("bad", "doc.xml"))
+
+        for error in errors:
+            for index in (0, -1, "message"):
+                with pytest.raises(AttributeError, match="__getitem__"):
+                    error[index]
+
+
+class RecordingDict(dict[Any, str]):
+    """A dictionary that logs the lookups, length reads and iterations it serves."""
+
+    def __init__(self, *args: Any) -> None:
+        super().__init__(*args)
+        self.log: list[str] = []
+
+    def __getitem__(self, key: Any) -> str:
+        self.log.append("getitem")
+        return super().__getitem__(key)
+
+    def __contains__(self, key: object) -> bool:
+        self.log.append("contains")
+        return super().__contains__(key)
+
+    def __len__(self) -> int:
+        self.log.append("len")
+        return super().__len__()
+
+    def __iter__(self) -> Any:
+        self.log.append("iter")
+        return super().__iter__()
+
+    def keys(self) -> Any:
+        self.log.append("keys")
+        return super().keys()
+
+    def items(self) -> Any:
+        self.log.append("items")
+        return super().items()
+
+
+class TestAttributeProtocols:
+    """`len(attrs)`, `attrs[name]` and `name in attrs` | O(1) on both classes:
+    each is one operation on the wrapped dictionary, where a scan would iterate
+    it. Neither class supports iteration."""
+
+    @staticmethod
+    def _wrappers() -> list[tuple[Any, RecordingDict, Any]]:
+        """Each class over 50 attributes, with its mapping and a key it holds."""
+        plain = RecordingDict({f"n{index}": f"v{index}" for index in range(50)})
+        paired = RecordingDict({("urn:d", name): value for name, value in dict(plain).items()})
+        qnames: Any = {key: f"d:{key[1]}" for key in dict(paired)}
+        wrappers = [
+            (AttributesImpl(plain), plain, "n49"),
+            (AttributesNSImpl(paired, qnames), paired, ("urn:d", "n49")),
+        ]
+        plain.log.clear()
+        paired.log.clear()
+        return wrappers
+
+    def test_each_operation_is_one_dictionary_operation(self) -> None:
+        for attrs, mapping, key in self._wrappers():
+            assert len(attrs) == 50
+            assert mapping.log == ["len"]
+            mapping.log.clear()
+
+            assert attrs[key] == "v49"
+            assert mapping.log == ["getitem"]
+            mapping.log.clear()
+
+            assert key in attrs
+            assert mapping.log == ["contains"]
+
+    def test_looping_over_the_wrapper_raises(self) -> None:
+        for attrs, mapping, key in self._wrappers():
+            assert not hasattr(attrs, "__iter__")
+            with pytest.raises(KeyError) as raised:
+                for _name in attrs:
+                    pass
+            assert raised.value.args == (0,), "the loop did not subscript the mapping with 0"
+            assert mapping.log == ["getitem"]
+            assert key in list(attrs.keys())
+
+    def test_a_namespace_lookup_takes_the_pair(self) -> None:
+        seen: list[Any] = []
+
+        class Keep(ContentHandler):
+            def startElementNS(self, name: Any, qname: Any, attrs: Any) -> None:
+                seen.append(attrs)
+
+        parser = xml.sax.make_parser()
+        parser.setFeature(feature_namespaces, True)
+        parser.setContentHandler(Keep())
+        parser.parse(io.BytesIO(b'<r xmlns="urn:x" xmlns:d="urn:d" id="1" d:tag="2"/>'))
+
+        assert isinstance(seen[0], AttributesNSImpl)
+        attrs: Any = seen[0]
+        assert attrs[(None, "id")] == "1", "the default namespace reached an attribute"
+        assert attrs[("urn:d", "tag")] == "2"
+        assert ("urn:x", "id") not in attrs
+        for bare in ("id", "tag", "d:tag"):
+            assert bare not in attrs
+            with pytest.raises(KeyError):
+                attrs[bare]
 
 
 class TestAttributes:

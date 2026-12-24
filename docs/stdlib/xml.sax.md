@@ -25,6 +25,7 @@ characters in the distinct element and attribute names the parser has met, which
 mode are the expanded ones. `u` is the characters in a namespace URI, which namespace mode writes
 into every name it reports, elements and attributes alike. `p` is the namespace prefix mappings
 open at one point, `f` the filters in a chain, and `r` the pairs in an `entities` mapping.
+Dictionary lookups are average case, with hashing and comparing a key taken as O(1).
 
 Two things sit outside the parse bounds below: the declarations of an internal DTD subset, which
 a document that has one holds for the whole parse, and the source identifier, of which the parser
@@ -156,11 +157,11 @@ does inside the call is yours, and it is paid once per event.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `xml.sax.xmlreader.AttributesImpl(attrs)` | O(1) | O(1) | Wraps the mapping it is given without copying it |
-| `AttributesImpl.getLength()`, `len(attrs)` | O(1) | O(1) | |
-| `AttributesImpl.getValue(name)`, `attrs[name]`, `AttributesImpl.get(name, alternative=None)`, `name in attrs` | O(1) | O(1) | Dictionary lookups |
+| `AttributesImpl.getLength()`, `len(attrs)`, `AttributesImpl.__len__()` | O(1) | O(1) | |
+| `AttributesImpl.getValue(name)`, `attrs[name]`, `AttributesImpl.__getitem__(name)`, `AttributesImpl.get(name, alternative=None)`, `name in attrs`, `AttributesImpl.__contains__(name)` | O(1) | O(1) | Dictionary lookups |
 | `AttributesImpl.getValueByQName(name)`, `AttributesImpl.getNameByQName(name)`, `AttributesImpl.getQNameByName(name)` | O(1) | O(1) | Without namespaces a qualified name is the name |
 | `AttributesImpl.getType(name)` | O(1) | O(1) | Always `'CDATA'` |
-| `AttributesImpl.getNames()`, `AttributesImpl.getQNames()`, `AttributesImpl.keys()`, `AttributesImpl.items()`, `AttributesImpl.values()` | O(a) | O(a) | Each call builds a new list, so call it once rather than per lookup |
+| `AttributesImpl.getNames()`, `AttributesImpl.getQNames()`, `AttributesImpl.keys()`, `AttributesImpl.items()`, `AttributesImpl.values()` | O(a) | O(a) | Each call builds a new list, so call it once rather than per lookup. Loop over `keys()`: `for name in attrs` raises `KeyError` |
 | `AttributesImpl.copy()` | O(1) | O(1) | A new wrapper over the same mapping; to keep attributes past the callback, build a `dict` from `items()` |
 
 ### AttributesNSImpl
@@ -168,6 +169,8 @@ does inside the call is yours, and it is paid once per event.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `xml.sax.xmlreader.AttributesNSImpl(attrs, qnames)` | O(1) | O(1) | Wraps both mappings, keyed by `(uri, localname)` pairs |
+| `len(attrs)`, `AttributesNSImpl.__len__()` | O(1) | O(1) | |
+| `attrs[(uri, localname)]`, `AttributesNSImpl.__getitem__(name)`, `(uri, localname) in attrs`, `AttributesNSImpl.__contains__(name)` | O(1) | O(1) | Dictionary lookups by the pair, so a bare name is not found; an attribute with no prefix is under `(None, localname)` |
 | `AttributesNSImpl.getValueByQName(name)`, `AttributesNSImpl.getNameByQName(name)` | O(a) | O(1) | a string comparisons against the qualified names rather than a lookup; look up by `(uri, localname)` instead where you can |
 | `AttributesNSImpl.getQNameByName(name)` | O(1) | O(1) | Dictionary lookup, the direction the mapping is keyed in |
 | `AttributesNSImpl.getQNames()` | O(a) | O(a) | Builds a new list |
@@ -217,10 +220,12 @@ makes longer than the input.
 |-----------|------|-------|-------|
 | `xml.sax.SAXException(msg, exception=None)` | O(1) | O(1) | |
 | `SAXException.getMessage()`, `SAXException.getException()` | O(1) | O(1) | The stored message and wrapped exception |
+| `str(exception)`, `SAXException.__str__()` | O(1) | O(1) | The message object itself, for every class here but `SAXParseException` |
+| `exception[index]`, `SAXException.__getitem__(index)` | O(1) | O(1) | Always raises `AttributeError`, on every class here |
 | `xml.sax.SAXParseException(msg, exception, locator)` | O(1) | O(1) | Copies the system id, line and column out of the locator at construction, because the locator moves on |
 | `SAXParseException.getLineNumber()`, `SAXParseException.getColumnNumber()`, `SAXParseException.getSystemId()` | O(1) | O(1) | The values cached at construction |
 | `SAXParseException.getPublicId()` | O(1) | O(1) | Asked of the locator on each call, not cached |
-| `str(exception)` | O(c) | O(c) | Builds `systemId:line:column: message` |
+| `str(parse_exception)`, `SAXParseException.__str__()` | O(c) | O(c) | Builds `systemId:line:column: message` |
 | `xml.sax.SAXNotRecognizedException(msg, exception=None)` | O(1) | O(1) | An unknown feature or property name |
 | `xml.sax.SAXNotSupportedException(msg, exception=None)` | O(1) | O(1) | A known name the driver cannot honour |
 | `xml.sax.SAXReaderNotAvailable(msg, exception=None)` | O(1) | O(1) | Raised by `make_parser()` when no driver can be built |
@@ -473,6 +478,7 @@ parser.parse(io.BytesIO(b'<r xmlns:d="urn:d"><d:item d:id="1">text</d:item></r>'
 assert handler.seen == [(("urn:d", "item"), "1")]
 
 attributes = AttributesNSImpl({("urn:d", "id"): "1"}, {("urn:d", "id"): "d:id"})
+assert attributes[("urn:d", "id")] == "1"  # O(1), keyed by the pair
 assert attributes.getQNameByName(("urn:d", "id")) == "d:id"  # O(1)
 assert attributes.getValueByQName("d:id") == "1"  # O(a), a scan of the qualified names
 assert attributes.getNameByQName("d:id") == ("urn:d", "id")  # O(a), the same scan
