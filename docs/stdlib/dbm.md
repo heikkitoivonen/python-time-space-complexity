@@ -8,13 +8,13 @@ bucket in GDBM and ndbm, and a dictionary held in memory beside a data file in `
 
 The backends differ most in what they do to the whole database: how they count keys, whether
 they can iterate, and what deleting or emptying costs. `n` is the keys stored, `v` the length of
-the value read, written, replaced or deleted, `V` the total length of all values, and `d` the
-changes not yet written to disk. For `dbm.gnu` and `dbm.ndbm`, `b` is the size of the file's
-hash table - its buckets and, for GDBM, the directory that points to them. It grows with the keys
-the file has held and is not given back when keys are deleted, so with keys that hash evenly b
-is O(n) for a database that has not shrunk, and n is O(b) always. Keys are treated as short, so
-hashing and comparing one is O(1). Space bounds assume `bytes`; a `str` key or value is first
-encoded to UTF-8, an O(v) copy.
+the value read, written, replaced or deleted (the longest, where an operation handles several),
+`V` the total length of all values, and `d` the changes not yet written to disk. For `dbm.gnu` and
+`dbm.ndbm`, `b` is the size of the file's hash table - its buckets and, for GDBM, the directory
+that points to them. It grows with the keys the file has held and is not given back when keys are
+deleted, so with keys that hash evenly b is O(n) for a database that has not shrunk, and n is O(b)
+always. Keys are treated as short, so hashing and comparing one is O(1). Space bounds assume
+`bytes`; a `str` key or value is first encoded to UTF-8, an O(v) copy.
 
 ## Complexity Reference
 
@@ -35,86 +35,95 @@ object `dbm.sqlite3.open()` returns is called `sqlite3` here, as in the official
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `dbm.sqlite3.open(filename, /, flag='r', mode=0o666)` | O(1) | O(1) | Opens an SQLite connection; independent of the keys already stored |
-| `sqlite3[key]`, `sqlite3.get(key, default=None)`, `sqlite3.setdefault(key, default)` | O(log n + v) | O(v) | One indexed lookup; `setdefault()` also stores a missing key |
-| `key in sqlite3` | O(log n + v) | O(v) | Fetches the value it does not return |
-| `sqlite3[key] = value` | O(log n + v) | O(v) | Committed immediately: another connection sees it before `close()`. v includes a replaced value, whose pages are freed |
-| `del sqlite3[key]` | O(log n + v) | O(1) | Frees the deleted value's pages |
-| `len(sqlite3)`, `bool(sqlite3)` | O(n) | O(1) | Counts the keys on every call; nothing is cached, and `bool()` calls `len()` |
-| Iterating `sqlite3` | O(n) | O(1) | Streams the keys from one query |
+| `sqlite3[key]`, `sqlite3.__getitem__(key)`, `sqlite3.get(key, default=None)`, `sqlite3.setdefault(key, default)` | O(log n + v) | O(v) | One indexed lookup; `setdefault()` also stores a missing key |
+| `key in sqlite3`, `sqlite3.__contains__(key)` | O(log n + v) | O(v) | Fetches the value it does not return |
+| `sqlite3[key] = value`, `sqlite3.__setitem__(key, value)` | O(log n + v) | O(v) | Committed immediately, not at `close()`, though a connection opened with `flag='r'` may not see it until then. v includes a replaced value, whose pages are freed |
+| `del sqlite3[key]`, `sqlite3.__delitem__(key)` | O(log n + v) | O(1) | Frees the deleted value's pages |
+| `len(sqlite3)`, `sqlite3.__len__()`, `bool(sqlite3)` | O(n) | O(1) | Counts the keys on every call; nothing is cached, and `bool()` calls `len()` |
+| Iterating `sqlite3`, `sqlite3.__iter__()` | O(n) for a full walk | O(1) | Streams the keys from one query, which the first key taken starts, not `iter()` |
 | `sqlite3.keys()` | O(n) | O(n) | Builds a list |
 | Iterating `sqlite3.items()` or `sqlite3.values()` | O(n log n + V) | O(v) | One lookup per key on top of the key scan |
 | `sqlite3.clear()` | O(n log n + V) | O(v) | One lookup and one `DELETE` per key; `flag='n'` starts an empty file instead |
-| `sqlite3.close()` | O(w) | O(1) | w = pages in SQLite's write-ahead log, which the last connection to close copies into the database file |
+| `sqlite3 == other`, `sqlite3.__eq__(other)` | O(n log n + V) | O(n + V) | Inherited from `Mapping`: against another mapping, both sides are read into dicts, every value included, even when their sizes differ. n and V count both, and `other` costs its own `items()` |
+| `sqlite3.reorganize()` | O(n + V) | O(n + V) on disk | Python 3.15+. Rebuilds the database without the space deleted keys left, which is otherwise only reused. The new copy goes through the write-ahead log, so the file may not shrink until `close()` |
+| `with sqlite3:`, `sqlite3.__enter__()` | O(1) | O(1) | Returns the database itself |
+| `sqlite3.close()`, leaving a `with` block, `sqlite3.__exit__()` | O(w) | O(w) | w = pages in SQLite's write-ahead log, which the last connection to close copies into the database file |
 | `dbm.sqlite3.error` | O(1) | O(1) | Subclass of `OSError` |
 
 ### dbm.gnu
 
 Unix, and only where CPython was built against the GDBM library; otherwise `import dbm.gnu`
-raises `ImportError`. GDBM hashes keys into buckets, so single-key operations are O(1) on
-average. The object `dbm.gnu.open()` returns is called `gdbm`. It is not iterable and has no
-`items()` or `values()`.
+raises `ImportError`. GDBM hashes keys into buckets, so finding one key is O(1) on average. The
+object `dbm.gnu.open()` returns is called `gdbm`. It is not iterable and has no `items()` or
+`values()`.
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `dbm.gnu.open(filename, flag='r', mode=0o666, /)` | O(b) | O(b) | Reads GDBM's bucket directory into memory; `flag` may add `'f'` (fast: writes are not synchronized), `'s'` (synchronized) or `'u'` (no locking) |
 | `dbm.gnu.open_flags` | O(1) | O(1) | The flag characters this GDBM build accepts |
 | `dbm.gnu.error` | O(1) | O(1) | Subclass of `OSError`; a missing key raises `KeyError` |
-| `gdbm[key]`, `gdbm.get(key, default=None)`, `gdbm.setdefault(key, default)` | O(1 + v) avg | O(v) | `setdefault()` also stores a missing key |
-| `key in gdbm` | O(1) avg | O(1) | Checks for the key without fetching the value |
-| `gdbm[key] = value` | O(1 + v) avg | O(1) | |
-| `del gdbm[key]` | O(1) avg | O(1) | |
-| `len(gdbm)` | O(b), then O(1) | O(1) | Counted once and cached until the next store or delete |
-| `bool(gdbm)` | O(1) to O(b) | O(1) | 3.12+: stops at the first key, walking any emptied buckets ahead of it; before 3.12 it calls `len()` |
-| `gdbm.firstkey()`, `gdbm.nextkey(key)` | O(b) for a full walk | O(1) | Visits every key in hash order without building a list |
-| `gdbm.keys()` | O(b) | O(n) | Builds a list |
+| `gdbm[key]`, `gdbm.__getitem__(key)`, `gdbm.get(key, default=None)`, `gdbm.setdefault(key, default)` | O(1 + v) avg | O(v) | `setdefault()` also stores a missing key |
+| `key in gdbm`, `gdbm.__contains__(key)` | O(1 + v) avg | O(v) | Returns no value, but GDBM reads the whole record, key and value, to check the key |
+| `gdbm[key] = value`, `gdbm.__setitem__(key, value)` | O(1 + v) avg | O(v) | GDBM reads the record being replaced |
+| `del gdbm[key]`, `gdbm.__delitem__(key)` | O(1 + v) avg | O(v) | GDBM reads the record being deleted |
+| `len(gdbm)`, `gdbm.__len__()` | O(b), then O(1) | O(1) | Counted once and cached until the next store or delete |
+| `bool(gdbm)`, `gdbm.__bool__()` | O(1) to O(b + v) | O(v) | 3.12+: answers from a cached count, or stops at the first key, reading its record and walking any emptied buckets ahead of it; before 3.12 it calls `len()` |
+| `gdbm.firstkey()`, `gdbm.nextkey(key)` | O(b + V) for a full walk | O(v) | Visits every key in hash order without building a list; GDBM reads each key's value along with it |
+| `gdbm.keys()` | O(b + V) | O(n + v) | The same walk, building a list |
 | `gdbm.reorganize()` | O(b + V) | O(n + V) on disk | Copies the live records into a new file; space freed by deletes is otherwise only reused, never returned |
 | `gdbm.sync()` | O(d) | O(1) | Needed only in fast mode |
-| `gdbm.clear()` | O(n·b) | O(1) | 3.13+. One delete per key, each finding the first remaining key by walking from the first bucket past the emptied ones: quadratic for a database that has not shrunk |
-| `gdbm.close()` | O(d) | O(1) | Writes pending changes and releases the file |
+| `gdbm.clear()` | O(n·b + V) | O(v) | 3.13+. One delete per key, each finding the first remaining key by walking from the first bucket past the emptied ones: quadratic for a database that has not shrunk |
+| `with gdbm:`, `gdbm.__enter__()` | O(1) | O(1) | Returns the database itself |
+| `gdbm.close()`, leaving a `with` block, `gdbm.__exit__()` | O(d) | O(1) | Writes pending changes and releases the file |
 
 ### dbm.ndbm
 
 Unix, and only where CPython was built against an ndbm library: Berkeley DB, GDBM's ndbm
-emulation, or the system's own. `dbm.ndbm.library` names it. Keys are hashed into buckets, so
-single-key operations are O(1) on average. The object `dbm.ndbm.open()` returns is called
-`ndbm`. It is not iterable and has no `items()` or `values()`.
+emulation, or the system's own. Keys are hashed into buckets, so finding one key is O(1) on
+average. The object `dbm.ndbm.open()` returns is called `ndbm`. It is not iterable and has no
+`items()` or `values()`.
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `dbm.ndbm.open(filename, flag='r', mode=0o666, /)` | O(1) | O(1) | Independent of the keys already stored; built on GDBM's emulation it costs what `dbm.gnu.open()` does |
-| `dbm.ndbm.library` | O(1) | O(1) | The name of the ndbm implementation this build uses |
+| `dbm.ndbm.library` | O(1) | O(1) | `'Berkeley DB'`, or `'GNU gdbm'` for both GDBM's emulation and the system's own library |
 | `dbm.ndbm.error` | O(1) | O(1) | Subclass of `OSError`; a missing key raises `KeyError` |
-| `ndbm[key]`, `ndbm.get(key, default=None)`, `ndbm.setdefault(key, default=b'')` | O(1 + v) avg | O(v) | `setdefault()` also stores a missing key |
-| `key in ndbm` | O(1 + v) avg | O(v) | Fetches the value it does not return |
-| `ndbm[key] = value` | O(1 + v) avg | O(1) | |
-| `del ndbm[key]` | O(1) avg | O(1) | |
-| `len(ndbm)` | O(b), then O(1) | O(1) | Counted once and cached until the next store or delete |
-| `bool(ndbm)` | O(1) to O(b) | O(1) | 3.12+: stops at the first key, walking any emptied buckets ahead of it; before 3.12 it calls `len()` |
-| `ndbm.keys()` | O(b) | O(n) | Builds a list; the only way to list the keys |
-| `ndbm.clear()` | O(n·b) | O(1) | 3.13+. One delete per key, each finding the first remaining key by walking from the first bucket past the emptied ones: quadratic for a database that has not shrunk |
-| `ndbm.close()` | O(d) | O(1) | Writes pending changes and releases the file |
+| `ndbm[key]`, `ndbm.__getitem__(key)`, `ndbm.get(key, default=None)`, `ndbm.setdefault(key, default=b'')` | O(1 + v) avg | O(v) | `setdefault()` also stores a missing key |
+| `key in ndbm`, `ndbm.__contains__(key)` | O(1 + v) avg | O(v) | Fetches the value it does not return |
+| `ndbm[key] = value`, `ndbm.__setitem__(key, value)` | O(1 + v) avg | O(1) | O(v) space on GDBM's emulation, which reads the record being replaced |
+| `del ndbm[key]`, `ndbm.__delitem__(key)` | O(1 + v) avg | O(1) | Frees the deleted value's pages; O(v) space on GDBM's emulation, which reads the record first |
+| `len(ndbm)`, `ndbm.__len__()` | O(b + V), then O(1) | O(v) | Walks the keys once, reading each one's value, and caches the count until the next store or delete |
+| `bool(ndbm)`, `ndbm.__bool__()` | O(1) to O(b + v) | O(v) | 3.12+: answers from a cached count, or stops at the first key, reading its value and walking any emptied buckets ahead of it; before 3.12 it calls `len()`, O(b + V) |
+| `ndbm.keys()` | O(b + V) | O(n + v) | Builds a list, reading each key's value on the way; the only way to list the keys |
+| `ndbm.clear()` | O(n·b + V) | O(v) | 3.13+. One delete per key, each finding the first remaining key by walking from the first bucket past the emptied ones: quadratic for a database that has not shrunk |
+| `with ndbm:`, `ndbm.__enter__()` | O(1) | O(1) | Returns the database itself |
+| `ndbm.close()`, leaving a `with` block, `ndbm.__exit__()` | O(d) | O(1) | Writes pending changes and releases the file |
 
 ### dbm.dumb
 
 Pure Python and always available. A `.dir` file holds the key index, which is read into a
 dictionary when the database is opened and kept in memory until it is closed; a `.dat` file
-holds the values. The object `dbm.dumb.open()` returns is called `dumbdbm`.
+holds the values. The object `dbm.dumb.open()` returns is called `dumbdbm`. Here `n` includes the
+keys deleted since the database was opened, whose places a walk of the dictionary may still pass.
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `dbm.dumb.open(filename, flag='c', mode=0o666)` | O(n) | O(n) | Reads the whole key index; `flag='n'` discards it unread |
 | `dbm.dumb.error` | O(1) | O(1) | `OSError` itself |
-| `dumbdbm[key]`, `dumbdbm.get(key, default=None)`, `dumbdbm.setdefault(key, default)` | O(1 + v) avg | O(v) | A dictionary lookup, then one read of the data file; `setdefault()` also stores a missing key |
-| `key in dumbdbm`, `len(dumbdbm)`, `bool(dumbdbm)` | O(1) avg | O(1) | Answered from the index in memory, without touching a file |
-| `dumbdbm[key] = value` | O(1 + v) avg | O(1) | Writes the value, and a new key's index line; a replacement that does not fit the old value's blocks is appended, and the old blocks are never reused |
-| `del dumbdbm[key]` | O(n) | O(1) | Rewrites the whole key index file |
-| Iterating `dumbdbm` | O(n) | O(1) | Walks the index in memory |
+| `dumbdbm[key]`, `dumbdbm.__getitem__(key)`, `dumbdbm.get(key, default=None)`, `dumbdbm.setdefault(key, default)` | O(1 + v) avg | O(v) | A dictionary lookup, then one read of the data file; `setdefault()` also stores a missing key |
+| `key in dumbdbm`, `dumbdbm.__contains__(key)`, `len(dumbdbm)`, `dumbdbm.__len__()`, `bool(dumbdbm)` | O(1) avg | O(1) | Answered from the index in memory, without touching a file |
+| `dumbdbm[key] = value`, `dumbdbm.__setitem__(key, value)` | O(1 + v) avg | O(1) | Writes the value, and a new key's index line; a replacement that does not fit the old value's blocks is appended, and the old blocks are not reused |
+| `del dumbdbm[key]`, `dumbdbm.__delitem__(key)` | O(n) | O(1) | Rewrites the whole key index file; the value's blocks are not reused |
+| Iterating `dumbdbm`, `dumbdbm.__iter__()` | O(n) for a full walk | O(1) | Walks the index in memory |
 | `dumbdbm.keys()` | O(n) | O(n) | Builds a list |
 | `dumbdbm.items()` | O(n + V) | O(n + V) | Builds a list, reading every value |
 | Iterating `dumbdbm.values()` | O(n + V) | O(v) | One data-file read per key |
 | `dumbdbm.clear()` | O(n² + V) | O(v) | One read and delete per key, each delete rewriting the rest of the index; `flag='n'` starts empty instead |
+| `dumbdbm == other`, `dumbdbm.__eq__(other)` | O(n + V) | O(n + V) | Inherited from `Mapping`: against another mapping, both sides are read into dicts, every value included, even when their sizes differ. n and V count both, and `other` costs its own `items()` |
+| `dumbdbm.reorganize()` | O(n log n + V) | O(n + v) | Python 3.15+. Moves the values together inside the data file, in file order, to give back the blocks deletes and replacements left, then rewrites the key index |
 | `dumbdbm.sync()` | O(n) | O(1) | Rewrites the whole key index if anything has been written |
-| `dumbdbm.close()` | O(n) | O(1) | `sync()`, then releases the index |
+| `with dumbdbm:`, `dumbdbm.__enter__()` | O(1) | O(1) | Returns the database itself |
+| `dumbdbm.close()`, leaving a `with` block, `dumbdbm.__exit__()`, `dumbdbm.__del__()` | O(n) | O(1) | `sync()`, then releases the index; a database collected without `close()` is closed then |
 
 ## Choosing a Backend
 
@@ -155,8 +164,8 @@ else:
 
 ### Store and Retrieve
 
-Every backend accepts `str` keys and values, stores them as UTF-8, and returns `bytes`. Other
-objects need encoding first, which costs O(v) on the way in and on the way out.
+Every backend accepts `str` keys and values, stores them as UTF-8, and returns `bytes`. Encode a
+structured value such as a `dict` before storing it, and decode it when you need the object back.
 
 ```python
 import dbm
@@ -216,7 +225,7 @@ with dbm.open('users', 'c') as db:
     db[b'user2'] = b'Bob'
     db[b'user3'] = b'Charlie'
 
-    # keys() works on every backend and builds a list - O(n), O(b) on ndbm/gnu
+    # keys() works on every backend and builds a list - O(n), O(b + V) on ndbm/gnu
     keys = db.keys()
     assert sorted(keys) == [b'user1', b'user2', b'user3']
     names = {key: db[key] for key in keys}  # one lookup per key
@@ -238,8 +247,8 @@ with dbm.open('users', 'r') as db:
 ### Counting Keys
 
 `dbm.dumb` answers `len()` from memory. `dbm.ndbm` and `dbm.gnu` count by walking every bucket,
-and cache the count until the next write. `dbm.sqlite3` counts every key on every call, and so
-does `bool()`, which it answers through `len()`.
+and cache the count until the next write; `dbm.ndbm` reads every value on the way. `dbm.sqlite3`
+counts every key on every call, and so does `bool()`, which it answers through `len()`.
 
 ```python
 import dbm
@@ -247,7 +256,7 @@ import dbm
 with dbm.open('counted', 'c') as db:
     for i in range(10):
         db[b'k%d' % i] = b'v'
-    assert bool(db)           # O(n) on dbm.sqlite3; O(b) on ndbm/gnu before 3.12
+    assert bool(db)           # O(n) on dbm.sqlite3; ndbm/gnu stop at the first key from 3.12
     assert len(db) == 10      # O(n) on dbm.sqlite3 every time; ndbm/gnu walk once, then cache
 ```
 
@@ -257,7 +266,9 @@ with dbm.open('counted', 'c') as db:
 `dbm.ndbm` and `dbm.gnu` each one walks past the emptied buckets to find the first remaining
 key. All three are quadratic in the keys, and `dbm.ndbm` and `dbm.gnu` cost more again in a file
 that once held more. Opening with `flag='n'` gives an empty database without touching the old
-keys.
+keys. Open it through the backend that wrote the file: `dbm.open()` with `flag='n'` takes the first
+backend available, and when that is a different one, the old files can stay on disk and be the ones
+`whichdb()` finds next.
 
 ```python
 import dbm
@@ -391,6 +402,8 @@ assert config == {'database.host': 'localhost', 'database.port': 5432, 'debug': 
 - **Python 3.12+**: `bool()` on a `dbm.gnu` or `dbm.ndbm` database no longer counts every key
 - **Python 3.13+**: Added `dbm.sqlite3`, which `dbm.open()` tries first when it creates a new
   database; `dbm.gnu` and `dbm.ndbm` databases gained `clear()`
+- **Python 3.15+**: `dbm.sqlite3` and `dbm.dumb` databases gained `reorganize()`, which `dbm.gnu`
+  has on every version
 
 ## Related Modules
 
