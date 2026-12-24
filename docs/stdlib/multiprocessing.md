@@ -187,13 +187,20 @@ call `TerminateProcess()` and `interrupt()` is unavailable, there is no resource
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `multiprocessing.RawValue(typecode_or_type, *args)`, `multiprocessing.Value(typecode_or_type, *args, lock=True)` | O(z) | O(z) | z = the type's size, zeroed and then initialised; `Value()` wraps it with an `RLock`, or returns the raw ctypes object with `lock=False` |
-| `multiprocessing.RawArray(typecode_or_type, size_or_initializer)`, `multiprocessing.Array(typecode_or_type, size_or_initializer, *, lock=True)` | O(z) | O(z) | z = the whole array, zeroed or copied from the sequence. A child given it through `Process()` shares the memory rather than copying it; as a pool task argument, this and every object in this table raises `RuntimeError` |
+| `multiprocessing.RawArray(typecode_or_type, size_or_initializer)`, `multiprocessing.Array(typecode_or_type, size_or_initializer, *, lock=True)` | O(z) | O(z) | z = the whole array, zeroed or copied from the sequence. A child given it through `Process()` shares the memory rather than copying it; as a pool task argument, this and every object in this table raises `RuntimeError`. The rows below take one item's or field's size as constant |
 | `multiprocessing.sharedctypes.synchronized(obj, lock=None, ctx=None)` | O(1) | O(1) | The wrapper `Value()` and `Array()` return, put around an existing ctypes object without copying it; the wrapper class for a `Structure` type is built once, costing its field count |
-| `Value.value` | O(w) | O(1) | Under the wrapper's lock; a `c_char` array's `value` is a new bytes object, O(z) |
-| `Array[i]`, `Array[i] = x` | O(w) | O(1) | Under the lock |
-| `Array[i:j]` | O(w + j − i) | O(j − i) | A new list, or bytes for a `'c'` array and str for a `'u'` array, under the lock |
-| `len(Array)` | O(1) | O(1) | Takes no lock |
-| `Value.get_lock()`, `Value.get_obj()`, `Value.acquire()`, `Value.release()` | O(w) | O(1) | The wrapper's lock and raw object; only `acquire()` waits, and `with value:` holds the lock |
+| `multiprocessing.sharedctypes.copy(obj)` | O(z) | O(z) | A new raw object in shared memory. Takes a raw object, such as `Value.get_obj()` returns; a wrapper raises `TypeError` |
+| `Value.value` | O(w) | O(1) | Under the wrapper's lock; for a `c_char` array it is `Array.value`. A structure's wrapper has the structure's fields instead, each access taking the lock |
+| `Array.value`, `Array.raw` | O(w + z) | O(z) | Under the lock. Only a `'c'` array's wrapper has them: a new bytes object, up to the first null byte for `value` and the whole array for `raw` |
+| `Array[i]`, `Array.__getitem__(i)`, `Array[i] = x`, `Array.__setitem__(i, x)` | O(w) | O(1) | Under the lock |
+| `Array[i:j]`, `Array.__getslice__(i, j)` | O(w + j − i) | O(j − i) | j − i = items the slice selects. A new list, or bytes for a `'c'` array and str for a `'u'` array, taking the lock once. Slicing itself calls `__getitem__()` |
+| `Array[i:j] = values`, `Array.__setslice__(i, j, values)` | O(w + j − i) | O(1) | Takes the lock once, and once more per item read if `values` is an `Array` with the same lock. Raises `ValueError` unless there are as many values as the slice selects; one of the wrong type raises `TypeError` with those before it already written. Slice assignment itself calls `__setitem__()` |
+| `for x in Array`, `x in Array` | O(w + z) | O(1) | Calls `__getitem__()` for each item and once more to find the end, taking the lock every time, so another process can write between two items; `in` stops at a match. `Array[:]` takes the lock once |
+| `len(Array)`, `Array.__len__()` | O(1) | O(1) | Takes no lock |
+| `Value.get_lock()`, `Value.get_obj()`, `Value.acquire()`, `Value.release()` | O(w) | O(1) | The wrapper's lock and raw object, and the lock's own methods; only `acquire()` waits. An `Array` has them too |
+| `with value:`, `Value.__enter__()`, `Value.__exit__(exc_type, exc_val, exc_tb)` | O(w) | O(1) | Holds the wrapper's lock for the block; the same for an `Array`. `with value as x` binds what the lock's own `__enter__()` returns, `True` for this module's locks, not the wrapper. With the default `RLock` the block can use the wrapper; with `lock=Lock()`, reading or writing it there deadlocks, so use `get_obj()` |
+| `repr(value)`, `Value.__repr__()` | O(1) | O(1) | Shows the raw object: what a `Value` holds, but only the type and address of an `Array` or a structure. Takes no lock |
+| `pickle.dumps(value)`, `Value.__reduce__()` | O(1) | O(1) | Raises `RuntimeError` when a `Queue` would, as do `copy.copy()` and `copy.deepcopy()`; so does an `Array`. A child is sent the lock and where the memory is, not its contents |
 
 ### SharedMemory
 

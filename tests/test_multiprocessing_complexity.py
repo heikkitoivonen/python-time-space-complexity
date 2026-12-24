@@ -156,7 +156,29 @@ Measurement scope:
   ``synchronized()`` returns a wrapper whose ``get_obj()`` is the object
   passed in, and two calls on one Structure type share a wrapper class with
   a property per field. A Value, an Array, a RawValue and a RawArray passed to
-  ``Pool.apply()`` each raise RuntimeError.
+  ``Pool.apply()`` each raise RuntimeError. ``sharedctypes.copy()`` gives a
+  separate object of the same type and refuses a wrapper with TypeError.
+  A ``'c'`` array's ``value`` and ``raw`` take the lock once each; an ``'i'`` or
+  ``'u'`` array's wrapper has neither. A Structure's wrapper takes it once per
+  field read or written, and one with no ``value`` field has no ``value``.
+* The dunders of the shared-ctypes wrappers, with the counting lock: iterating
+  5 and 50 items takes it 6 and 51 times, ``in`` 3 for the third item and 6 for
+  an absent one, ``list()`` 6, and a slice read, slice assignment,
+  ``__getslice__()`` or ``__setslice__()`` once, a refused assignment included,
+  while assigning a five-item wrapper with that lock to a slice takes it six,
+  a count that does not show the reads nesting inside the assignment's hold;
+  ``repr()`` of a Value, an Array and a Structure takes none, and an
+  Array's is the same after its items change. A write from another
+  thread between two items shows in the rest of an iteration. ``with`` on a
+  Value and an Array binds True, does not enter while another thread holds the
+  lock and releases it after an exception; inside the block a wrapper made with
+  ``Lock()`` is still blocked after 50 ms where one with the default RLock
+  answers. Pickling at every protocol, ``copy.copy()``, ``copy.deepcopy()`` and
+  ``__reduce__()`` raise RuntimeError; pickled as for a ``spawn`` child, arrays of
+  10 and 100,000 items come to the same length within 16 bytes, and a real
+  ``spawn`` child gets a Synchronized and a SynchronizedArray whose lock the
+  parent holds and whose writes the parent sees. SynchronizedString and the
+  wrapper of a Structure define no dunder method of their own.
 * ``SharedMemory``, in a timing test: creating a 16 MiB block costs under
   50 times a 4 KiB one, fastest of seven, against the 4096x a linear cost
   would give. ``buf`` is the same object on every access, a slice of it
@@ -286,6 +308,7 @@ test shows what that does to the next ``set()``.
 from __future__ import annotations
 
 import builtins
+import contextlib
 import copy
 import ctypes
 import errno
@@ -293,10 +316,12 @@ import gc
 import math
 import multiprocessing
 import multiprocessing.connection
+import multiprocessing.context
 import multiprocessing.dummy
 import multiprocessing.managers
 import multiprocessing.pool
 import multiprocessing.queues
+import multiprocessing.reduction
 import multiprocessing.shared_memory
 import multiprocessing.sharedctypes
 import multiprocessing.synchronize
@@ -529,6 +554,14 @@ def write_shared(value: Any, array: Any, raw: Any) -> None:
         array[index] = index * 10
     for index in range(len(raw)):
         raw[index] = index + 1
+
+
+def report_shared_then_write(conn: Any, value: Any, array: Any) -> None:
+    """Report the wrappers' types and whether their locks are free, then write to both."""
+    conn.send([(type(item).__name__, item.acquire(False)) for item in (value, array)])
+    value.get_obj().value = 42
+    array.get_obj()[1] = 7
+    conn.close()
 
 
 def produce(target: Any, items: Any) -> None:
@@ -2533,6 +2566,278 @@ class TestSharedCtypesRows:
         assert all(isinstance(vars(type(first))[name], property) for name in ("x", "y"))
         first.x = 5
         assert first.get_obj().x == 5
+
+    def test_a_structure_wrapper_takes_the_lock_per_field_access(self) -> None:
+        lock = CountingLock()
+        pair: Any = multiprocessing.Value(SharedPair, 1, 2, lock=cast("Any", lock))
+
+        assert (pair.x, lock.acquires) == (1, 1)
+        assert (pair.y, lock.acquires) == (2, 2)
+        pair.x = 5
+        assert (lock.acquires, lock.releases) == (3, 3)
+        assert not hasattr(pair, "value")
+
+    def test_copy_takes_a_raw_object_and_shares_nothing_with_it(self) -> None:
+        array: Any = multiprocessing.Array("i", [1, 2, 3])
+
+        copied = multiprocessing.sharedctypes.copy(array.get_obj())
+        copied[0] = 9
+
+        assert type(copied) is type(array.get_obj())
+        assert (copied[:], array[:]) == ([9, 2, 3], [1, 2, 3])
+        with pytest.raises(TypeError):
+            multiprocessing.sharedctypes.copy(array)
+
+    def test_only_a_char_array_has_value_and_raw(self) -> None:
+        lock = CountingLock()
+        text: Any = multiprocessing.Array("c", 6, lock=cast("Any", lock))
+        text[:3] = b"a\0b"
+        lock.acquires = 0
+
+        assert (text.value, lock.acquires) == (b"a", 1)
+        assert (text.raw, lock.acquires) == (b"a\0b\0\0\0", 2)
+        assert text.raw is not text.raw
+        for typecode in ("i", "u"):
+            other = multiprocessing.Array(typecode, 3)
+            assert not hasattr(other, "value") and not hasattr(other, "raw")
+
+
+class SharedPair(ctypes.Structure):
+    """A Structure for the wrapper class ``synchronized()`` builds."""
+
+    _fields_ = [("x", ctypes.c_int), ("y", ctypes.c_int)]
+
+
+class SpawningPopen:
+    """Stands in for the child being started, handing over descriptors unduplicated."""
+
+    def duplicate_for_child(self, handle: int) -> int:
+        return handle
+
+    def DupFd(self, descriptor: int) -> int:
+        return descriptor
+
+
+class TestSharedCtypesDunders:
+    """The dunder methods of the wrappers Value(), Array() and synchronized() return."""
+
+    def counted_array(self, items: int) -> tuple[Any, CountingLock]:
+        lock = CountingLock()
+        return multiprocessing.Array("i", range(items), lock=cast("Any", lock)), lock
+
+    def test_only_two_classes_define_dunder_methods(self) -> None:
+        """What lets the audit's entries for Value and Array stand for every wrapper."""
+        shared = multiprocessing.sharedctypes
+        text: Any = multiprocessing.Array("c", 1)
+        pair: Any = multiprocessing.Value(SharedPair)
+        assert type(text) is cast("Any", shared).SynchronizedString
+        assert type(pair).__bases__ == (cast("Any", shared).SynchronizedBase,)
+
+        for wrapper in (text, pair, multiprocessing.Value("i")):
+            own = {
+                name
+                for name, value in vars(type(wrapper)).items()
+                if name.startswith("__")
+                and name.endswith("__")
+                and (callable(value) or isinstance(value, (classmethod, staticmethod)))
+            }
+            assert own == set()
+
+    @pytest.mark.parametrize("items", [5, 50])
+    def test_iterating_takes_the_lock_once_per_item_and_once_at_the_end(self, items: int) -> None:
+        array, lock = self.counted_array(items)
+
+        assert [item for item in array] == list(range(items))  # noqa: C416 - list() asks len()
+        assert (lock.acquires, lock.releases) == (items + 1, items + 1)
+        lock.acquires = 0
+        assert list(array) == list(range(items))
+        assert lock.acquires == items + 1
+        lock.acquires = 0
+        assert -1 not in array
+        assert lock.acquires == items + 1
+        lock.acquires = 0
+        assert 2 in array
+        assert lock.acquires == 3
+
+    def test_a_write_between_two_items_shows_in_the_rest(self) -> None:
+        array: Any = multiprocessing.Array("i", 3)
+
+        items = iter(array)
+        assert next(items) == 0
+        in_thread(lambda: array.__setitem__(2, 9))
+
+        assert list(items) == [0, 9]
+
+    def test_a_slice_is_read_or_assigned_under_one_hold(self) -> None:
+        array, lock = self.counted_array(5)
+
+        def acquires(function: Callable[[], object]) -> int:
+            lock.acquires = 0
+            function()
+            return lock.acquires
+
+        assert acquires(lambda: array[1:4]) == 1
+        assert acquires(lambda: array.__getslice__(1, 4)) == 1
+        assert array.__getslice__(1, 4) == array[1:4] == [1, 2, 3]
+        assert acquires(lambda: array.__setitem__(slice(1, 3), [8, 9])) == 1
+        assert array[:] == [0, 8, 9, 3, 4]
+        assert acquires(lambda: array.__setslice__(0, 2, [5, 6])) == 1
+        assert array[:] == [5, 6, 9, 3, 4]
+        assert acquires(lambda: array.__setitem__(slice(1, -1), [1, 2, 3])) == 1
+        assert acquires(lambda: array.__setitem__(slice(3, 100), [7, 8])) == 1
+        assert array[:] == [5, 1, 2, 7, 8]
+
+        other = multiprocessing.Array("i", 5, lock=cast("Any", lock))
+        for values in (array, other):
+            assert acquires(lambda v=values: array.__setitem__(slice(None), v)) == 6
+
+    def test_slicing_goes_through_getitem_and_setitem(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        array, _ = self.counted_array(3)
+
+        def refuse(*args: object) -> None:
+            raise AssertionError("slice syntax called a slice method")
+
+        for name in ("__getslice__", "__setslice__"):
+            monkeypatch.setattr(cast("Any", type(array)), name, refuse)
+        array[0:2] = [7, 8]
+
+        assert array[0:3] == [7, 8, 2]
+
+    def test_a_refused_slice_assignment_may_have_written_some_items(self) -> None:
+        array, lock = self.counted_array(4)
+
+        for values in ([1], [1, 2, 3], iter([1, 2])):  # an iterator has no length to match
+            with pytest.raises(ValueError, match="same size"):
+                array[0:2] = values
+        assert (lock.acquires, lock.releases) == (3, 3)
+        assert array[:] == [0, 1, 2, 3]
+        assert (lock.acquires, lock.releases) == (4, 4)
+        with pytest.raises(TypeError):
+            array[0:3] = [8, "x", 9]
+        assert (lock.acquires, lock.releases) == (5, 5)
+
+        assert array[:] == [8, 1, 2, 3]
+
+    def test_with_holds_the_lock_and_binds_true(self) -> None:
+        for wrapper in (multiprocessing.Value("i", 5), multiprocessing.Array("i", 3)):
+            shared: Any = wrapper
+            entered: list[object] = []
+
+            def enter(target: Any = shared, seen: list[object] = entered) -> None:
+                with target as bound:
+                    seen.append(bound)
+
+            waiter = threading.Thread(target=enter, daemon=True)
+            with pytest.raises(KeyError), shared:
+                waiter.start()
+                waiter.join(SHORT)
+                assert waiter.is_alive() and not entered, "entered while the lock was held"
+                raise KeyError
+            join_threads([waiter])
+            assert len(entered) == 1 and entered[0] is True
+
+    def test_a_wrapper_with_a_plain_lock_deadlocks_inside_its_own_block(self) -> None:
+        plain: Any = multiprocessing.Array("i", 3, lock=cast("Any", multiprocessing.Lock()))
+        recursive: Any = multiprocessing.Array("i", 3)
+        entered = threading.Event()
+
+        def use() -> None:
+            # Leaving fails once the test has released the lock this block holds.
+            with contextlib.suppress(ValueError), plain:
+                entered.set()
+                _ = plain[0]
+
+        with recursive:
+            assert recursive[0] == 0
+
+        stuck = spawn_thread(use)
+        assert entered.wait(WAIT)
+        try:
+            stuck.join(SHORT)
+            assert stuck.is_alive(), "indexing took a plain lock its own block held"
+            assert in_thread(lambda: plain.get_obj()[0]) == 0
+        finally:
+            plain.release()  # any thread may release a Lock, so the access goes through
+            join_threads([stuck])
+
+    def test_repr_shows_a_number_or_an_address_without_the_lock(self) -> None:
+        c_int = ctypes.c_int.__name__  # c_long where the two are one size, as on Windows
+        value: Any = multiprocessing.Value("i", 5)
+        array: Any = multiprocessing.Array("i", 10)
+        pair: Any = multiprocessing.Value(SharedPair)
+
+        with value, array, pair:
+            assert in_thread(lambda: repr(value)) == f"<Synchronized wrapper for {c_int}(5)>"
+            shown = in_thread(lambda: repr(array))
+            shown_pair = in_thread(lambda: repr(pair))
+        assert isinstance(shown, str) and isinstance(shown_pair, str)
+        assert re.fullmatch(
+            rf"<SynchronizedArray wrapper for <\S*{c_int}_Array_10 object at 0x[0-9A-Fa-f]+>>",
+            shown,
+        )
+        assert re.fullmatch(
+            r"<SynchronizedSharedPair wrapper for <\S*SharedPair object at 0x[0-9A-Fa-f]+>>",
+            shown_pair,
+        )
+        array[:] = [10**9] * 10
+        assert repr(array) == shown
+
+    def test_pickling_and_copying_are_refused_outside_a_process_start(self) -> None:
+        wrappers: list[Any] = [
+            multiprocessing.Value("i"),
+            multiprocessing.Array("i", 3),
+            multiprocessing.Array("c", 3),
+            multiprocessing.Value(SharedPair),
+        ]
+        for wrapper in wrappers:
+            refused: list[Callable[[], object]] = [
+                wrapper.__reduce__,
+                lambda target=wrapper: copy.copy(target),
+                lambda target=wrapper: copy.deepcopy(target),
+            ]
+            for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+                refused.append(
+                    lambda target=wrapper, protocol=protocol: pickle.dumps(target, protocol)
+                )
+            for function in refused:
+                with pytest.raises(RuntimeError, match="^Synchronized.* through inheritance"):
+                    function()
+
+    def test_a_childs_pickle_is_the_same_size_for_any_array(self) -> None:
+        context = multiprocessing.get_context("spawn")
+        arrays: list[Any] = [context.Array("i", items) for items in (10, 100_000)]
+
+        multiprocessing.context.set_spawning_popen(cast("Any", SpawningPopen()))
+        try:
+            sizes = [len(multiprocessing.reduction.ForkingPickler.dumps(array)) for array in arrays]
+        finally:
+            multiprocessing.context.set_spawning_popen(None)
+
+        assert abs(sizes[1] - sizes[0]) < 16, sizes
+
+    def test_a_spawned_child_gets_the_same_memory_and_lock(self) -> None:
+        context = multiprocessing.get_context("spawn")
+        value: Any = context.Value("i", 1)
+        array: Any = context.Array("i", 3)
+        parent_end, child_end = context.Pipe()
+        child: Any = context.Process(
+            target=report_shared_then_write, args=(child_end, value, array)
+        )
+
+        with value, array:
+            child.start()
+            child_end.close()
+            try:
+                assert parent_end.poll(WAIT * 3)
+                assert parent_end.recv() == [("Synchronized", False), ("SynchronizedArray", False)]
+            finally:
+                join_process(child)
+                parent_end.close()
+
+        assert child.exitcode == 0
+        assert (value.value, array[:]) == (42, [0, 7, 0])
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="looks blocks up in /dev/shm")

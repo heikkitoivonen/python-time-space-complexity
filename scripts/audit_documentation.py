@@ -278,6 +278,9 @@ RETURNED_TYPES = {
     "dbm.sqlite3.sqlite3": ("dbm.sqlite3._Database", "sqlite3"),
     "hashlib.hash": ("_hashlib.HASH", "hash"),
     "hashlib.shake": ("_hashlib.HASHXOF", "shake"),
+    # A 'c' array's SynchronizedString, and the class synchronized() builds for a Structure,
+    # define no dunder these two lack.
+    "multiprocessing.Array": ("multiprocessing.sharedctypes.SynchronizedArray", "Array"),
     "multiprocessing.Barrier": ("multiprocessing.synchronize.Barrier", "Barrier"),
     "multiprocessing.BoundedSemaphore": (
         "multiprocessing.synchronize.BoundedSemaphore",
@@ -291,6 +294,7 @@ RETURNED_TYPES = {
     "multiprocessing.RLock": ("multiprocessing.synchronize.RLock", "RLock"),
     "multiprocessing.Semaphore": ("multiprocessing.synchronize.Semaphore", "Semaphore"),
     "multiprocessing.SimpleQueue": ("multiprocessing.queues.SimpleQueue", "SimpleQueue"),
+    "multiprocessing.Value": ("multiprocessing.sharedctypes.Synchronized", "Value"),
     "os.scandir": ("posix.ScandirIterator", "scandir"),
     "select.poll": ("select.poll", "poll"),
     "webbrowser.controller": ("webbrowser.BaseBrowser", "controller"),
