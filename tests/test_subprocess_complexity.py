@@ -157,6 +157,7 @@ its ``repr()``, a second ``KeyboardInterrupt``, and the ``user``, ``group``, ``u
 ``cwd`` arguments.
 """
 
+import contextlib
 import gc
 import inspect
 import os
@@ -352,13 +353,17 @@ def traced_peak(func: Callable[[], Any]) -> int:
 
 @pytest.fixture
 def reaper() -> Iterator[list[subprocess.Popen[Any]]]:
-    """Kills and waits for every process a test leaves running."""
+    """Kills and waits for every process a test leaves running, and closes its pipes."""
     processes: list[subprocess.Popen[Any]] = []
     yield processes
     for process in processes:
         if process.poll() is None:
             process.kill()
         process.wait(WAIT)
+        for pipe in (process.stdin, process.stdout, process.stderr):
+            if pipe is not None:
+                with contextlib.suppress(BrokenPipeError):  # unsent input has no reader now
+                    pipe.close()
 
 
 class TestEveryPublicNameIsDocumented:

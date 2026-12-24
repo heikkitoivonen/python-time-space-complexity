@@ -77,6 +77,7 @@ Not settled here:
 
 from __future__ import annotations
 
+import gc
 import linecache
 import pathlib
 import re
@@ -225,6 +226,7 @@ class TestVaryingTextFillsTheRegistry:
     """Each distinct text is a new key: shown every time, one entry each."""
 
     def test_a_hundred_texts_add_a_hundred_entries(self) -> None:
+        gc.collect()  # a file another test left open warns when it is collected
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("default")
             emit("warm")  # the version marker is written by the first warning
