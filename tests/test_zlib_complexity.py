@@ -26,10 +26,23 @@ Measurement scope:
   while allowing backend-specific fixed state. Streaming 200 chunks of
   65,536 random bytes, each sliced afresh from the source, through one
   object and discarding the output, peaks under 2,000,000 bytes against
-  13,107,200 compressed. `Compress.copy()`, and
-  `Decompress.copy()` after 1,000,000 bytes of output, each peak under
-  1,000,000 bytes, and a decompressor copied halfway through a stream and the
-  original each finish it.
+  13,107,200 compressed.
+* Each spelling of a copy - `copy()`, `copy.copy()`, `copy.deepcopy()`,
+  `__copy__()` and `__deepcopy__()` - peaks under 1,000,000 bytes for a
+  compressor given 1,000,000 bytes, a decompressor that returned as many, and
+  decompressors holding 4,000,000 bytes in `unused_data` or in
+  `unconsumed_tail`, which the copy shares by identity. Copying either object
+  peaks under 1,000,000 bytes with a 4,000,000-byte `zdict`. In timing tests,
+  copying a compressor given 16,000,000 bytes costs under 4x one given
+  1,000,000 (O(n) predicts 16x), and copying a decompressor that holds
+  64,000,000 bytes of `unused_data` costs under 6x one that holds 1,000,000
+  (O(n) predicts 64x). A decompressor copied halfway through a stream and the
+  original each finish it, as do both of two compressors.
+* A compressor is copied after `Z_SYNC_FLUSH` and refused with `ValueError`
+  after `Z_FINISH`. A decompressor is copied at `eof` and after a `flush()`
+  that leaves the stream unfinished, and refused after a `flush()` at `eof` or
+  one that reaches it. Pickling either object raises `TypeError` at the default
+  protocol; protocols 0 and 1 raise `pickle.PicklingError` and are not claimed.
 * `Compress.flush()` returns under 300,000 bytes after 1,000,000 and after
   16,000,000 bytes of input, both for random bytes and for word text.
 * `Decompress.decompress(bomb, 65_536)` on the 20,000,000-byte bomb returns
@@ -108,8 +121,10 @@ Not settled here:
 
 from __future__ import annotations
 
+import copy
 import gzip
 import pathlib
+import pickle
 import random
 import re
 import subprocess
@@ -133,6 +148,18 @@ COMBINE_MAX_LENGTH = (1 << (8 * OFF_T_BYTES - 1)) - 1
 
 CHECKSUMS = pytest.mark.parametrize(
     ("checksum", "start"), [(zlib.crc32, 0), (zlib.adler32, 1)], ids=["crc32", "adler32"]
+)
+
+COPIES = pytest.mark.parametrize(
+    "duplicate",
+    [
+        lambda obj: obj.copy(),
+        copy.copy,
+        copy.deepcopy,
+        lambda obj: type(obj).__copy__(obj),
+        lambda obj: type(obj).__deepcopy__(obj, {}),
+    ],
+    ids=["copy", "copy.copy", "copy.deepcopy", "__copy__", "__deepcopy__"],
 )
 
 
@@ -263,7 +290,7 @@ class TestDecompressHoldsTheWholeOutput:
 
 
 class TestObjectsHoldAFixedState:
-    """`compressobj()`, `decompressobj()` and `copy()`: O(1) space."""
+    """`compressobj()` and streaming through it: O(1) space beyond each call's output."""
 
     @pytest.mark.serial
     def test_compressobj_allocates_a_fixed_state_set_by_its_parameters(self) -> None:
@@ -297,27 +324,136 @@ class TestObjectsHoldAFixedState:
 
         assert peak < 2_000_000, f"compressing 200 x 64 KiB peaked at {peak} B"
 
+
+@COPIES
+class TestCopiesDuplicateOnlyTheState:
+    """`copy()`, `__copy__()` and `__deepcopy__()`: O(1), until the stream's state is released."""
+
     @pytest.mark.serial
-    def test_copies_duplicate_only_the_state(self) -> None:
+    def test_a_copy_allocates_only_the_state(self, duplicate: Callable[[Any], Any]) -> None:
         compressor = zlib.compressobj()
         compressor.compress(word_text(1_000_000))
         decompressor = zlib.decompressobj()
         assert len(decompressor.decompress(zlib.compress(word_text(1_000_000)))) == 1_000_000
 
-        assert peak_bytes(compressor.copy) < 1_000_000
-        assert peak_bytes(decompressor.copy) < 1_000_000
+        assert peak_bytes(lambda: duplicate(compressor)) < 1_000_000
+        assert peak_bytes(lambda: duplicate(decompressor)) < 1_000_000
 
-    def test_a_midstream_copy_continues_independently(self) -> None:
+    @pytest.mark.serial
+    @pytest.mark.parametrize(
+        ("attribute", "max_length"), [("unused_data", 0), ("unconsumed_tail", 1)]
+    )
+    def test_leftover_input_is_shared(
+        self, duplicate: Callable[[Any], Any], attribute: str, max_length: int
+    ) -> None:
+        decompressor = zlib.decompressobj()
+        decompressor.decompress(zlib.compress(b"body") + b"x" * 4_000_000, max_length)
+        held = getattr(decompressor, attribute)
+        assert len(held) >= 4_000_000
+
+        assert getattr(duplicate(decompressor), attribute) is held
+        assert peak_bytes(lambda: duplicate(decompressor)) < 1_000_000
+
+    @pytest.mark.timing
+    def test_copying_a_compressor_does_not_follow_its_input(
+        self, duplicate: Callable[[Any], Any]
+    ) -> None:
+        costs = []
+        for size in (1_000_000, 16_000_000):
+            compressor = zlib.compressobj(level=1)
+            compressor.compress(word_text(size))
+            costs.append(best_ns(lambda c=compressor: [duplicate(c) for _ in range(50)]))
+
+        assert costs[1] < 4 * costs[0], f"16x the input cost x{costs[1] / costs[0]:.1f}"
+
+    @pytest.mark.timing
+    def test_copying_a_decompressor_does_not_follow_its_leftover_input(
+        self, duplicate: Callable[[Any], Any]
+    ) -> None:
+        costs = []
+        for size in (1_000_000, 64_000_000):
+            decompressor = zlib.decompressobj()
+            decompressor.decompress(zlib.compress(b"body") + b"x" * size)
+            assert len(decompressor.unused_data) == size
+            costs.append(best_ns(lambda d=decompressor: [duplicate(d) for _ in range(50)]))
+
+        assert costs[1] < 6 * costs[0], f"64x the leftover cost x{costs[1] / costs[0]:.1f}"
+
+    @pytest.mark.serial
+    def test_a_copy_does_not_duplicate_the_dictionary(
+        self, duplicate: Callable[[Any], Any]
+    ) -> None:
+        zdict = b"x" * 4_000_000
+
+        for obj in (zlib.compressobj(zdict=zdict), zlib.decompressobj(zdict=zdict)):
+            assert peak_bytes(lambda o=obj: duplicate(o)) < 1_000_000
+
+    def test_a_midstream_copy_continues_independently(
+        self, duplicate: Callable[[Any], Any]
+    ) -> None:
         payload = word_text(1_000_000)
+        compressor = zlib.compressobj()
+        start = compressor.compress(payload)
+        fork = duplicate(compressor)
+        one = start + compressor.compress(b"one") + compressor.flush()
+        two = start + fork.compress(b"two") + fork.flush()
+        assert zlib.decompress(one) == payload + b"one"
+        assert zlib.decompress(two) == payload + b"two"
+
         compressed = zlib.compress(payload)
         half = len(compressed) // 2
         decompressor = zlib.decompressobj()
         head = decompressor.decompress(compressed[:half])
-        branch = decompressor.copy()
+        branch = duplicate(decompressor)
 
         assert head + decompressor.decompress(compressed[half:]) == payload
         assert head + branch.decompress(compressed[half:]) == payload
         assert decompressor.eof and branch.eof
+
+    def test_a_finished_compressor_is_refused(self, duplicate: Callable[[Any], Any]) -> None:
+        compressor = zlib.compressobj()
+        compressor.compress(b"body")
+        compressor.flush(zlib.Z_SYNC_FLUSH)
+        duplicate(compressor)
+
+        compressor.flush(zlib.Z_FINISH)
+        with pytest.raises(ValueError, match="Inconsistent stream state"):
+            duplicate(compressor)
+
+    def test_a_decompressor_is_refused_once_flush_ends_the_stream(
+        self, duplicate: Callable[[Any], Any]
+    ) -> None:
+        stream = zlib.compress(b"body" * 100)
+        at_eof = zlib.decompressobj()
+        at_eof.decompress(stream)
+        assert at_eof.eof
+        assert duplicate(at_eof).eof
+        at_eof.flush()
+
+        reaches_eof = zlib.decompressobj()
+        reaches_eof.decompress(stream, 1)
+        assert not reaches_eof.eof
+        reaches_eof.flush()
+        assert reaches_eof.eof
+
+        unfinished = zlib.decompressobj()
+        unfinished.decompress(stream[:8])
+        unfinished.flush()
+        assert not unfinished.eof
+        duplicate(unfinished)
+
+        for ended in (at_eof, reaches_eof):
+            with pytest.raises(ValueError, match="Inconsistent stream state"):
+                duplicate(ended)
+
+
+class TestPicklingIsRefused:
+    """`pickle.dumps()` of a compression or decompression object raises."""
+
+    @pytest.mark.parametrize("create", [zlib.compressobj, zlib.decompressobj])
+    def test_the_default_protocol_raises_type_error(self, create: Callable[[], Any]) -> None:
+        with pytest.raises(TypeError, match="cannot pickle"):
+            pickle.dumps(create())
 
 
 class TestCompressFlushEmitsOnlyTheState:

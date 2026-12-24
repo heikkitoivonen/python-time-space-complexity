@@ -34,7 +34,8 @@ is why the decompression rows are priced in both.
 |-----------|------|-------|-------|
 | `Compress.compress(data)` | O(n) | O(n) | Returns whatever output is ready, often `b''`; the rest stays in the fixed state |
 | `Compress.flush(mode=Z_FINISH)` | O(1) | O(1) | Emits what the state holds, however much was compressed before; `Z_FINISH` ends the stream |
-| `Compress.copy()`, `copy.copy()`, `copy.deepcopy()` | O(1) | O(1) | Duplicates the fixed state |
+| `Compress.copy()`, `copy.copy(compressor)`, `Compress.__copy__()`, `copy.deepcopy(compressor)`, `Compress.__deepcopy__(memo)` | O(1) | O(1) | Duplicates the fixed state; raises `ValueError` once `flush(Z_FINISH)` has ended the stream |
+| `pickle.dumps(compressor)` | O(1) | O(1) | Raises `TypeError` at the default protocol: a compression object can be copied but not pickled |
 
 ### Decompress
 
@@ -42,7 +43,8 @@ is why the decompression rows are priced in both.
 |-----------|------|-------|-------|
 | `Decompress.decompress(data, max_length=0)` | O(n + m + u) | O(n + m + u) | `m` is at most `max_length` when that is positive; input left over at the cap is copied into `unconsumed_tail`; after `eof`, input is appended to a copy of `unused_data`; the call that first needs `zdict` adds O(z) |
 | `Decompress.flush([length])` | O(t + m) | O(t + m) | Decompresses all of `unconsumed_tail` with no cap - `length` is only the initial buffer |
-| `Decompress.copy()`, `copy.copy()`, `copy.deepcopy()` | O(1) | O(1) | Duplicates the fixed state |
+| `Decompress.copy()`, `copy.copy(decompressor)`, `Decompress.__copy__()`, `copy.deepcopy(decompressor)`, `Decompress.__deepcopy__(memo)` | O(1) | O(1) | Duplicates the fixed state and shares `unconsumed_tail` and `unused_data`; works at `eof`, but raises `ValueError` after a `flush()` that is called there or reaches it |
+| `pickle.dumps(decompressor)` | O(1) | O(1) | Raises `TypeError` at the default protocol: a decompression object can be copied but not pickled |
 | `Decompress.unconsumed_tail` | O(1) | O(1) | Input a capped call did not reach; pass it back in to continue |
 | `Decompress.unused_data` | O(1) | O(1) | Bytes found after the end of the compressed stream, including every later call's input |
 | `Decompress.eof` | O(1) | O(1) | `True` once the end of the stream has been reached |
