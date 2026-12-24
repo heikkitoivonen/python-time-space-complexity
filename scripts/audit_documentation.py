@@ -604,6 +604,7 @@ DUNDER_MODULES = {
     "zipfile",
     "zipimport",
     "zlib",
+    "zoneinfo",
     "builtins",
 }
 # A class's own row prices its construction, and __annotate__ is annotation metadata.

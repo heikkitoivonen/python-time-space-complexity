@@ -45,7 +45,23 @@ Measurement scope:
   eight survives while referenced and is collected when not; `clear_cache()`
   drops all keys or only the ones given; a pickle round trip is the cached
   object, and the pickle carries the key; a `no_cache()` zone unpickles to a
-  new object; a `from_file()` zone with or without a key raises `PicklingError`.
+  new object; a `from_file()` zone with or without a key raises `PicklingError`
+  from `__reduce__()`, `__reduce_ex__()` and `pickle.dumps()` at every protocol,
+  `copy.copy()` and `copy.deepcopy()`.
+* Pickling and copying, on a one-transition synthetic zone behind ten empty
+  search-path entries: a cached zone copies and unpickles to itself with no
+  `os.path.isfile` probe; once dropped from the cache, and always for a
+  `no_cache()` zone, each copy or unpickling costs the eleven probes of a load.
+  `__reduce__()` returns the stored key object. The pickles of New York and UTC
+  differ in length by exactly the difference of their keys, whatever `t` is.
+* `str()` is the stored key object. `repr()` quotes a key of 2,000, 20,000 and
+  200,000 characters, or embeds a file's `repr()` of those lengths, in a string
+  longer by a constant; each x10 step in the traced peak is asserted between x5 and
+  x20. `from_file()` calls the file's `__repr__()` once and `repr(zone)` never
+  does.
+* A subclass: its zone is not `ZoneInfo`'s, nor its own subclass's, for one key;
+  it is cached while referenced and collected when not, where `ZoneInfo` keeps
+  its own alive; clearing the subclass's cache leaves `ZoneInfo`'s alone.
 * `available_timezones()` opens a file for every key under the system `TZPATH`
   roots outside `right/` and `posix/`, on each call, and returns a new, equal
   set. Over two temporary roots sharing
@@ -70,8 +86,14 @@ Not settled here:
   evicted zone is not priced.
 * `available_timezones()` is observed by the files it opens, not timed in f,
   and its O(f + z) space is read from `os.walk` and the returned set.
-* The strong cache exists only for `ZoneInfo` itself in the C type; a
-  subclass gets the weak cache alone. Subclasses are not tested.
+* The strong cache exists only for `ZoneInfo` itself in the C type, which the
+  page prices; the Python implementation gives each subclass one too.
+* `pickle.loads()` rebuilding a key of k characters is read from the pickle
+  format, not measured: the keys in a real database are all short.
+* A subclass's `repr()` prefix is not pinned: whether it is module-qualified
+  depends on the version.
+* A zone with a `key` that is not a string is not tested, nor a file object
+  whose `__repr__()` does more work than the length of its result.
 * Every lookup compared or counted uses `fold=0`, and ambiguous and
   nonexistent times in real zones are not sampled.
 * Windows reads no Windows time zone data: the `TZPATH` assertion runs only
@@ -87,6 +109,7 @@ Not settled here:
 from __future__ import annotations
 
 import builtins
+import copy
 import gc
 import importlib
 import importlib.resources
@@ -444,6 +467,220 @@ class TestTheCacheReturnsTheSameObject:
         ZoneInfo.clear_cache()
         assert ZoneInfo(FEW) is not tokyo
         assert ZoneInfo(MANY) is not many
+
+
+class ReprFile(io.BytesIO):
+    """A one-transition TZif file whose `repr()` has `length` characters."""
+
+    def __init__(self, length: int) -> None:
+        super().__init__(synthetic_tzif(1))
+        self.length = length
+        self.repr_calls = 0
+
+    def __repr__(self) -> str:
+        self.repr_calls += 1
+        return "f" * self.length
+
+
+class TestTextIsTheKeyOrTheFilesRepr:
+    """Rows: `ZoneInfo.key` and `str(zone)` hand back the stored key, O(1);
+    `repr(zone)` quotes it, O(k); without a key both embed the `repr()` of the
+    file, O(r), which `from_file()` took and kept."""
+
+    SIZES = (2_000, 20_000, 200_000)
+
+    def test_str_and_attribute_access_return_the_stored_key(self) -> None:
+        named = ZoneInfo.from_file(io.BytesIO(synthetic_tzif(1)), key="Named/" + "x" * 2_000)
+        for zone in (ZoneInfo(MANY), ZoneInfo.no_cache(MANY), named):
+            assert str(zone) is zone.key
+            assert ZoneInfo.__str__(zone) is zone.key
+            assert ZoneInfo.__getattribute__(zone, "key") is zone.key
+
+    def test_repr_quotes_the_key(self) -> None:
+        assert repr(ZoneInfo(MANY)) == f"zoneinfo.ZoneInfo(key={MANY!r})"
+        assert ZoneInfo.__repr__(ZoneInfo.no_cache(MANY)) == repr(ZoneInfo(MANY))
+        file_obj = ReprFile(2_000)
+        named = ZoneInfo.from_file(file_obj, key="A/B")
+        assert file_obj.repr_calls == 1
+        assert repr(named) == "zoneinfo.ZoneInfo(key='A/B')"
+        assert file_obj.repr_calls == 1
+        for size in self.SIZES:
+            key = "k" * size
+            zone = ZoneInfo.from_file(io.BytesIO(synthetic_tzif(1)), key=key)
+            assert repr(zone) == f"zoneinfo.ZoneInfo(key='{key}')"
+
+    @pytest.mark.parametrize("length", SIZES)
+    def test_a_keyless_zone_embeds_the_repr_taken_when_it_was_read(self, length: int) -> None:
+        file_obj = ReprFile(length)
+        zone = ZoneInfo.from_file(file_obj)
+        assert file_obj.repr_calls == 1
+
+        text = repr(zone)
+
+        assert text == f"zoneinfo.ZoneInfo.from_file({'f' * length})"
+        assert str(zone) == text
+        assert file_obj.repr_calls == 1
+
+    @pytest.mark.parametrize("source", ["key", "file"])
+    def test_repr_allocates_in_proportion_to_what_it_embeds(self, source: str) -> None:
+        def zone(size: int) -> ZoneInfo:
+            if source == "key":
+                return ZoneInfo.from_file(io.BytesIO(synthetic_tzif(1)), key="k" * size)
+            return ZoneInfo.from_file(ReprFile(size))
+
+        zones = [zone(size) for size in self.SIZES]
+        peaks = [peak_bytes(lambda zone=zone: repr(zone)) for zone in zones]
+        steps = [peaks[i + 1] / peaks[i] for i in range(len(peaks) - 1)]
+
+        assert all(5 < step < 20 for step in steps), f"{source}: peaks {peaks} for {self.SIZES}"
+
+
+class TestPicklingAndCopyingResolveTheKeyAgain:
+    """Rows: `__reduce__()` is O(1) and `pickle.dumps()` O(k), without the
+    transition data; `pickle.loads()`, `copy.copy()` and `copy.deepcopy()` are a
+    cache hit for a zone the cache holds, a load for any other, and an error
+    for a `from_file()` zone.
+
+    A load is told from a hit by its probes of an eleven-entry search path."""
+
+    KEY = "Synthetic/Zone"
+    LOAD = 11
+    DUPLICATES: tuple[Callable[[Any], Any], ...] = (
+        copy.copy,
+        copy.deepcopy,
+        lambda zone: pickle.loads(pickle.dumps(zone)),
+    )
+
+    @pytest.fixture
+    def probes(
+        self,
+        tmp_path: pathlib.Path,
+        monkeypatch: pytest.MonkeyPatch,
+        restore_tzpath: None,
+    ) -> Any:
+        """The search-path probes made so far, on a path whose last entry has `KEY`."""
+        root = tmp_path / "root"
+        (root / "Synthetic").mkdir(parents=True)
+        (root / "Synthetic" / "Zone").write_bytes(synthetic_tzif(1))
+        empty = [str(tmp_path / f"empty{i}") for i in range(self.LOAD - 1)]
+        zoneinfo.reset_tzpath([*empty, str(root)])
+        ZoneInfo.clear_cache(only_keys=[self.KEY])
+        made: list[str] = []
+        real_isfile = os.path.isfile
+
+        def record(path: Any) -> bool:
+            made.append(os.fspath(path))
+            return real_isfile(path)
+
+        monkeypatch.setattr(os.path, "isfile", record)
+        yield made
+        ZoneInfo.clear_cache(only_keys=[self.KEY])
+
+    def test_reduce_returns_the_key_and_whether_the_cache_made_the_zone(self) -> None:
+        for zone, from_cache in ((ZoneInfo(MANY), True), (ZoneInfo.no_cache(MANY), False)):
+            _, arguments = ZoneInfo.__reduce__(zone)
+            assert arguments[0] is zone.key
+            assert arguments[1:] == (from_cache,)
+
+    def test_a_pickle_grows_with_the_key_and_not_the_transitions(self) -> None:
+        assert transitions(MANY) > 100 > transitions(FIXED) == 0
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            many = pickle.dumps(ZoneInfo(MANY), protocol)
+            fixed = pickle.dumps(ZoneInfo(FIXED), protocol)
+            assert len(many) - len(fixed) == len(MANY) - len(FIXED), protocol
+
+    @pytest.mark.parametrize("duplicate", DUPLICATES, ids=["copy", "deepcopy", "pickle"])
+    def test_a_cached_zone_is_its_own_copy(
+        self, duplicate: Callable[[Any], Any], probes: list[str]
+    ) -> None:
+        zone = ZoneInfo(self.KEY)
+        assert len(probes) == self.LOAD
+        probes.clear()
+
+        assert duplicate(zone) is zone
+        assert probes == []
+
+    @pytest.mark.parametrize("duplicate", DUPLICATES, ids=["copy", "deepcopy", "pickle"])
+    def test_a_zone_dropped_from_the_cache_loads_and_caches_a_new_one(
+        self, duplicate: Callable[[Any], Any], probes: list[str]
+    ) -> None:
+        zone = ZoneInfo(self.KEY)
+        ZoneInfo.clear_cache(only_keys=[self.KEY])
+        probes.clear()
+
+        restored = duplicate(zone)
+
+        assert restored is not zone
+        assert len(probes) == self.LOAD
+        assert ZoneInfo(self.KEY) is restored
+        assert duplicate(zone) is restored
+        assert len(probes) == self.LOAD
+
+    @pytest.mark.parametrize("duplicate", DUPLICATES, ids=["copy", "deepcopy", "pickle"])
+    def test_a_no_cache_zone_loads_for_every_copy(
+        self, duplicate: Callable[[Any], Any], probes: list[str]
+    ) -> None:
+        cached = ZoneInfo(self.KEY)
+        zone = ZoneInfo.no_cache(self.KEY)
+        probes.clear()
+
+        first = duplicate(zone)
+        assert len(probes) == self.LOAD
+        second = duplicate(zone)
+        assert len(probes) == 2 * self.LOAD
+
+        assert len({id(z) for z in (cached, zone, first, second)}) == 4
+        assert ZoneInfo(self.KEY) is cached
+
+    @pytest.mark.parametrize("key", [None, MANY])
+    def test_a_from_file_zone_refuses(self, key: str | None) -> None:
+        zone = ZoneInfo.from_file(io.BytesIO(synthetic_tzif(1)), key=key)
+        attempts: list[Callable[[], Any]] = [
+            zone.__reduce__,
+            lambda: copy.copy(zone),
+            lambda: copy.deepcopy(zone),
+        ]
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            attempts.append(lambda p=protocol: zone.__reduce_ex__(p))
+            attempts.append(lambda p=protocol: pickle.dumps(zone, p))
+        for attempt in attempts:
+            with pytest.raises(pickle.PicklingError, match="Cannot pickle a ZoneInfo file"):
+                attempt()
+
+
+class TestASubclassHasItsOwnCache:
+    """Row: `ZoneInfo.__init_subclass__()` gives the subclass an empty cache of
+    its own, which holds its zones weakly and keeps none of them alive."""
+
+    def test_neither_class_sees_the_others_zones(self) -> None:
+        class Zone(ZoneInfo):
+            pass
+
+        class Narrower(Zone):
+            pass
+
+        base, zone, narrower = ZoneInfo(MANY), Zone(MANY), Narrower(MANY)
+
+        assert (type(base), type(zone), type(narrower)) == (ZoneInfo, Zone, Narrower)
+        assert Zone(MANY) is zone
+        assert Narrower(MANY) is narrower
+        assert copy.copy(zone) is zone
+        Zone.clear_cache()
+        assert Zone(MANY) is not zone
+        assert ZoneInfo(MANY) is base
+        assert Narrower(MANY) is narrower
+
+    def test_a_subclass_keeps_no_zone_alive(self) -> None:
+        class Zone(ZoneInfo):
+            pass
+
+        ZoneInfo.clear_cache()
+        base = weakref.ref(ZoneInfo(MANY))
+        zone = weakref.ref(Zone(MANY))
+        gc.collect()
+
+        assert base() is not None
+        assert zone() is None
 
 
 class TestLookupsBisectTheTransitions:
