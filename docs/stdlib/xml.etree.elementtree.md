@@ -13,11 +13,12 @@ name it is conventionally imported under.
 `n` is the characters in a document or in the output being written, counting internal entities
 after expansion. `e` is the elements in the tree or subtree an operation walks, `b` the attributes
 on those elements, and `d` the depth of that tree. `k` is the children of the element a method is
-called on, `a` the attributes of one element, and `c` the characters one call carries: a chunk
-passed to `feed()`, a text run, a name. `q` is the distinct tag and attribute names a serializer
-meets. Attribute lookups and path predicates treat hashing and comparing a name or an attribute
-value as O(1). A parsed text run can be held as its pieces until it is first read, which the
-`Element.text` row prices; the other rows assume it has been read.
+called on, `m` the elements one call adds to it and `w` the children a slice selects. `a` is the
+attributes of one element, and `c` the characters one call carries: a chunk passed to `feed()`, a
+text run, a name. `q` is the distinct tag and attribute names a serializer meets. Attribute lookups
+and path predicates treat hashing and comparing a name or an attribute value as O(1). A parsed text
+run can be held as its pieces until it is first read, which the `Element.text` row prices; the other
+rows assume it has been read.
 
 ## Complexity Reference
 
@@ -29,7 +30,7 @@ value as O(1). A parsed text run can be held as its pieces until it is first rea
 | `ET.fromstringlist(sequence, parser=None)` | O(n) | O(n) | Feeds the fragments in order; n counts all of them |
 | `ET.parse(source, parser=None)` | O(n) | O(n) | Returns an `ElementTree`; `source` is a path or an open file, read in chunks |
 | `ET.XMLID(text, parser=None)` | O(n) | O(n) | Parses, then walks the tree once to map each `id` attribute to its element |
-| `ET.iterparse(source, events=None, parser=None)` | O(1) to create, O(n) to exhaust | O(n) unless you remove finished elements | Reads nothing until the first `next()`, then 16 KiB at a time. Every element stays attached to the tree it builds; the iterator's `root` is set once it is exhausted, and it has `close()` on Python 3.13+ |
+| `ET.iterparse(source, events=None, parser=None)` | O(1) to create, O(n) to exhaust | O(n) unless you remove finished elements | Reads nothing until the first `next()`, then 16 KiB at a time. Every element stays attached to the tree it builds; the iterator's `root` is set once it is exhausted, and it has `close()` on Python 3.13+. Given a path, an iterator dropped without `close()` emits `ResourceWarning` on Python 3.15+, exhausted or not |
 | `ET.ParseError` | O(1) | O(1) | A `SyntaxError` subclass raised for malformed input |
 | `ParseError.code`, `ParseError.position` | O(1) | O(1) | Expat's error number and the `(line, column)` of the fault |
 
@@ -72,20 +73,31 @@ value as O(1). A parsed text run can be held as its pieces until it is first rea
 |-----------|------|-------|-------|
 | `ET.Element(tag, attrib={}, **extra)` | O(a) | O(a) | Copies `attrib`, so the dict you pass is not the element's |
 | `ET.SubElement(parent, tag, attrib={}, **extra)` | O(a) amortized | O(a) | Creates the element and appends it |
-| `Element.tag` | O(1) | O(1) | |
+| `Element.tag`, `Element.__getattribute__(name)` | O(1) | O(1) | An attribute lookup; reading `text` or `tail` adds what the next row prices |
 | `Element.text`, `Element.tail` | O(1), or O(c) on the first read | O(1), or O(c) on the first read | `None` when there is none; text parsed in several pieces is kept as the pieces and joined on its first read |
 | `Element.attrib` | O(1) | O(1) | The element's own dict, not a copy |
 | `Element.get(key, default=None)`, `Element.set(key, value)` | O(1) | O(1) | |
 | `Element.keys()`, `Element.items()` | O(a) | O(a) | A new list on every call |
-| `len(elem)`, `elem[index]`, `elem[index] = child` | O(1) | O(1) | The children are an array |
+| `len(elem)`, `Element.__len__()` | O(1) | O(1) | The number of children, not of descendants |
+| `bool(elem)`, `Element.__bool__()` | O(1) | O(1) | True when there are children, whatever the text or attributes. `Element.__bool__()` is Python 3.12+ and warns with `DeprecationWarning`; earlier versions use `len()` |
+| `elem[index]`, `Element.__getitem__(index)`, `elem[index] = child`, `Element.__setitem__(index, child)` | O(1) | O(1) | The children are an array; assigning anything but an element raises `TypeError` |
+| `elem[i:j]`, `Element.__getitem__(slice)` | O(w) | O(w) | A list of the children, not an `Element` |
+| `elem[i:j] = elements`, `Element.__setitem__(slice, elements)` | O(k + m), or O(m) when m = w | O(m + w) amortized | The children after the slice shift only when their number changes. A slice with a step other than 1 takes exactly w elements, or raises `ValueError` |
+| `del elem[index]`, `del elem[i:j]`, `Element.__delitem__(key)` | O(k) | O(1), or O(w) for a slice | Shifts the children after the first one deleted, in one pass even for a slice with a step; deleting the last child is O(1) |
+| `for child in elem`, `reversed(elem)` | O(1) per child | O(1) | `Element` has no `__iter__`: a forward loop indexes from 0 until `IndexError`, so removing the current child skips the next one |
+| `child in elem` | O(k) | O(1) | `Element` defines no `__contains__` or `__eq__`: it compares each child in turn, and an element equals only itself |
 | `Element.append(subelement)` | O(1) amortized | O(1) | |
-| `Element.extend(elements)` | O(m) amortized | O(m) | m = elements added; an iterable other than a list or tuple is copied into a list first |
-| `Element.insert(index, subelement)`, `del elem[index]` | O(k) | O(1) | Shift the children after `index` |
+| `Element.extend(elements)` | O(m) amortized | O(m) | An iterable other than a list or tuple is copied into a list first |
+| `Element.insert(index, subelement)` | O(k) | O(1) | Shifts the children from `index` on |
 | `Element.remove(subelement)` | O(k) | O(1) | Finds the child that is `subelement` - elements compare by identity - then shifts the rest; raises `ValueError` if it is not a child |
 | `Element.clear()` | O(k + a) | O(1) | Drops the children, attributes, text and tail; the element itself stays in its parent |
 | `Element.makeelement(tag, attrib)` | O(a) | O(a) | A new element of the same type, not attached to anything |
-| `copy.copy(elem)` | O(k) | O(k) | The copy shares its children and its attribute dict with the original |
-| `copy.deepcopy(elem)` | O(e + b) | O(e + b) | Copies every element and attribute dict of the subtree; the strings are shared |
+| `copy.copy(elem)`, `Element.__copy__()` | O(k) | O(k) | The copy shares its children with the original, and its attribute dict too unless that is empty |
+| `copy.deepcopy(elem)`, `Element.__deepcopy__(memo)` | O(e + b) | O(e + b) | Copies every element and attribute dict of the subtree, recursing once per level; the strings are shared |
+| `Element.__getstate__()` | O(k) | O(k) | What `pickle` stores for one element: a dict of its tag, text, tail, attribute dict and a new list of its children. Pickling needs protocol 2 or later |
+| `Element.__setstate__(state)` | O(k + m) | O(m) | Restores what `__getstate__()` returned: the m children in it replace the element's own, and its attribute dict is kept, not copied. Raises `TypeError` if `state` is not a dict or has no tag |
+| `sys.getsizeof(elem)`, `Element.__sizeof__()` | O(1) | O(1) | Counts the element and its array of child slots, spare ones included; not the children, attributes or text |
+| `repr(elem)`, `Element.__repr__()` | O(c) | O(c) | Shows the tag and the address, not the children |
 | `Element.iter(tag=None)` | O(1) to create, O(e) to exhaust | O(d) | A lazy walk in document order that holds one entry per open level; `tag` filters, and `"*"` means every element |
 | `Element.itertext()` | O(1) to create, O(e + n) to exhaust | O(d + c) | Yields the non-empty `text` and `tail` strings of the subtree in document order, joining any still in pieces as it reaches them |
 | `Element.find(path, namespaces=None)` | As the path, stopping at the first match | As the path | See *Path expressions* |
@@ -141,15 +153,25 @@ elements beneath the element the search was called on.
 | `C14NWriterTarget.comment(text)`, `C14NWriterTarget.pi(target, data)` | O(c) | O(c) | Comments are written only with `with_comments` |
 | `C14NWriterTarget.start_ns(prefix, uri)` | O(1) amortized | O(1) | |
 
+### QName
+
+| Operation | Time | Space | Notes |
+|-----------|------|-------|-------|
+| `ET.QName(text_or_uri, tag=None)` | O(1), or O(c) with a `tag` | O(1), or O(c) with a `tag` | Keeps the string it is given, or builds `{uri}tag`, and compares and hashes as that string |
+| `str(qname)`, `QName.__str__()` | O(1) | O(1) | Returns the stored string itself |
+| `repr(qname)`, `QName.__repr__()` | O(c) | O(c) | |
+| `hash(qname)`, `QName.__hash__()` | O(c), then O(1) | O(1) | The string's own hash, which the string keeps; a `QName` and its string find each other's dict entries |
+| `qname == other`, `QName.__eq__(other)` | O(c) | O(1) | One string comparison; `other` is a `QName` or a plain string, on either side |
+| `qname < other`, `QName.__lt__(other)`, `QName.__le__(other)`, `QName.__gt__(other)`, `QName.__ge__(other)` | O(c) | O(1) | As `==`, except that ordering against an unrelated type such as `int` raises `TypeError` |
+
 ### Other functions and constants
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `ET.Comment(text=None)` | O(1) | O(1) | An element whose tag is the `Comment` function; written as `<!--text-->` |
 | `ET.ProcessingInstruction(target, text=None)`, `ET.PI(target, text=None)` | O(c) | O(c) | Joins `target` and `text` into the element's text |
-| `ET.QName(text_or_uri, tag=None)` | O(c) | O(c) | Builds `{uri}tag`, and compares and hashes as that string |
 | `ET.iselement(element)` | O(1) | O(1) | True for any object with a `tag` attribute |
-| `ET.VERSION` | O(1) | O(1) | The ElementTree API version string |
+| `ET.VERSION` | O(1) | O(1) | The ElementTree API version string; deprecated in Python 3.15 |
 
 ### ElementInclude
 
@@ -330,6 +352,46 @@ item.attrib['n'] = 'y'  # O(1) - attrib is the element's own dict
 assert item.get('n') == 'y'
 ```
 
+### Children as a Sequence
+
+Indexing an element returns a child, and slicing it returns a plain list of children. To drop
+many children, assign the ones to keep: that is O(k) overall, where `remove()` is O(k) each time.
+
+```python
+import xml.etree.ElementTree as ET
+
+root = ET.fromstring('<r><a/><skip/><skip/><b/></r>')
+
+assert root[-1].tag == 'b'  # O(1)
+assert isinstance(root[1:3], list)  # O(w)
+assert root[0] in root
+assert ET.Element('a') not in root  # O(k) - an element equals only itself
+
+root[:] = [child for child in root if child.tag != 'skip']  # O(k)
+assert [child.tag for child in root] == ['a', 'b']
+```
+
+### Copying a Subtree
+
+A shallow copy is a second parent for the same children. Only a deep copy is independent of the
+original, and it costs the whole subtree.
+
+```python
+import copy
+import xml.etree.ElementTree as ET
+
+root = ET.fromstring("<r a='1'><item>text</item></r>")
+
+shallow = copy.copy(root)  # O(k)
+assert shallow[0] is root[0]
+shallow.set('a', '2')
+assert root.get('a') == '2'  # the attribute dict is shared too
+
+deep = copy.deepcopy(root)  # O(e + b)
+deep[0].text = 'changed'
+assert root[0].text == 'text'
+```
+
 ## Serializing a Tree
 
 ### Strings and Files
@@ -377,6 +439,10 @@ except RecursionError:
 else:
     raise AssertionError('a tree deeper than the recursion limit was serialized')
 ```
+
+`copy.deepcopy()` recurses once per level too, but it does so in C for elements that only their
+parent refers to, so it can copy such a tree past that limit. A tree too deep for the C stack raises
+`RecursionError` on Python 3.15+, 3.14.5+ and 3.13.14+; earlier releases can crash.
 
 ### Namespaces and Canonical XML
 
@@ -548,6 +614,7 @@ assert ET.tostring(root, encoding='unicode') == (
 - Write large output with `ElementTree.write()` to a file rather than `tostring()`
 - Compare `find()` results with `None`
 - Append children rather than inserting them at the front
+- Drop many children with one `elem[:] = kept` rather than a `remove()` each
 
 ❌ **Avoid**:
 
@@ -561,8 +628,12 @@ assert ET.tostring(root, encoding='unicode') == (
 
 ## Version Notes
 
+- **Python 3.15+**: An `iterparse()` iterator given a path and dropped without `close()` emits
+  `ResourceWarning`
 - **Python 3.14.7+, 3.13.15+, 3.12.14+, 3.11.16+, 3.10.21+**: Positional predicates scan each
   parent's children once per candidate tag, O(e + k·g), rather than once per candidate, O(e + k²)
+- **Python 3.14.5+, 3.13.14+**: `copy.deepcopy()` raises `RecursionError` for a tree too deep for the
+  C stack instead of crashing
 - **Python 3.13+**: `iterparse()` iterators have `close()`
 - **Python 3.13+, 3.12.3+, 3.11.9+, 3.10.14+**: Added `XMLParser.flush()` and
   `XMLPullParser.flush()`
