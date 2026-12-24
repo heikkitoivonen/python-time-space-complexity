@@ -542,6 +542,19 @@ class TestConstructionAndSetting:
 
         assert parser.get("s", "a") is value
 
+    def test_only_a_raw_parser_accepts_an_integer_section_name(self) -> None:
+        with pytest.raises(TypeError):
+            configparser.ConfigParser().add_section(1)  # type: ignore[arg-type]
+
+        parser = configparser.RawConfigParser()
+        parser.add_section(1)  # type: ignore[arg-type]
+
+        assert parser.sections() == [1]
+        with pytest.raises(configparser.DuplicateSectionError):
+            parser.add_section(1)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            parser.add_section("DEFAULT")
+
     def test_add_and_remove(self) -> None:
         parser = configparser.ConfigParser()
         parser.add_section("s")

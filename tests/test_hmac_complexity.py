@@ -119,7 +119,7 @@ DIGESTMODS = pytest.mark.parametrize(
 )
 
 
-def best_ns(func: Callable[[], Any], repeats: int = 7) -> float:
+def best_ns(func: Callable[[], Any], repeats: int) -> float:
     """Fastest of `repeats` runs, in nanoseconds."""
     best: float | None = None
     for _ in range(repeats):
@@ -129,6 +129,17 @@ def best_ns(func: Callable[[], Any], repeats: int = 7) -> float:
         best = elapsed if best is None else min(best, elapsed)
     assert best is not None
     return float(best)
+
+
+def cost_ratio(func: Callable[[], Any], baseline: Callable[[], Any], rounds: int = 15) -> float:
+    """Fastest run of `func` over the fastest of `baseline`, taking turns.
+
+    Alternating puts a slow spell of the machine on both sides, where timing one
+    after the other can put all of it on a call that lasts microseconds. Each
+    turn is a burst, so a call does not run only on the cache the other left.
+    """
+    pairs = [(best_ns(func, 3), best_ns(baseline, 3)) for _ in range(rounds)]
+    return min(pair[0] for pair in pairs) / min(pair[1] for pair in pairs)
 
 
 def peak_bytes(func: Callable[[], Any]) -> int:
@@ -167,8 +178,8 @@ class TestConstructionKeysOnce:
     def test_the_key_costs_its_length(self, digestmod: Any) -> None:
         small, large = b"k" * 10_000, b"k" * 1_000_000
 
-        ratio = best_ns(lambda: hmac.new(large, None, digestmod)) / best_ns(
-            lambda: hmac.new(small, None, digestmod)
+        ratio = cost_ratio(
+            lambda: hmac.new(large, None, digestmod), lambda: hmac.new(small, None, digestmod)
         )
 
         assert 20 < ratio < 500, f"100x the key cost {ratio:.1f}x"
@@ -178,8 +189,8 @@ class TestConstructionKeysOnce:
     def test_the_message_costs_its_length(self, digestmod: Any) -> None:
         small, large = b"m" * 10_000, b"m" * 1_000_000
 
-        ratio = best_ns(lambda: hmac.new(b"k", large, digestmod)) / best_ns(
-            lambda: hmac.new(b"k", small, digestmod)
+        ratio = cost_ratio(
+            lambda: hmac.new(b"k", large, digestmod), lambda: hmac.new(b"k", small, digestmod)
         )
 
         assert 20 < ratio < 500, f"100x the message cost {ratio:.1f}x"
@@ -232,11 +243,11 @@ class TestOneShotDigest:
     def test_the_key_and_the_message_each_cost_their_length(self, digestmod: Any) -> None:
         small, large = b"x" * 10_000, b"x" * 1_000_000
 
-        key_ratio = best_ns(lambda: hmac.digest(large, b"m", digestmod)) / best_ns(
-            lambda: hmac.digest(small, b"m", digestmod)
+        key_ratio = cost_ratio(
+            lambda: hmac.digest(large, b"m", digestmod), lambda: hmac.digest(small, b"m", digestmod)
         )
-        msg_ratio = best_ns(lambda: hmac.digest(b"k", large, digestmod)) / best_ns(
-            lambda: hmac.digest(b"k", small, digestmod)
+        msg_ratio = cost_ratio(
+            lambda: hmac.digest(b"k", large, digestmod), lambda: hmac.digest(b"k", small, digestmod)
         )
 
         assert 20 < key_ratio < 500, f"100x the key cost {key_ratio:.1f}x"
@@ -269,7 +280,7 @@ class TestUpdateAbsorbsOnce:
         h = hmac.new(b"k", None, digestmod)
         small, large = b"m" * 10_000, b"m" * 1_000_000
 
-        ratio = best_ns(lambda: h.update(large)) / best_ns(lambda: h.update(small))
+        ratio = cost_ratio(lambda: h.update(large), lambda: h.update(small))
 
         assert 20 < ratio < 500, f"100x the bytes cost {ratio:.1f}x"
 
@@ -292,7 +303,7 @@ class TestUpdateAbsorbsOnce:
             for chunk in chunks:
                 h.update(chunk)
 
-        ratio = best_ns(chunked) / best_ns(lambda: hmac.new(b"k", data, "sha256"))
+        ratio = cost_ratio(chunked, lambda: hmac.new(b"k", data, "sha256"))
 
         assert ratio < 2, f"64 KiB chunks cost {ratio:.2f}x one call"
 
@@ -327,7 +338,7 @@ class TestDigestIsASnapshot:
     def test_the_cost_ignores_what_was_absorbed(self, digestmod: Any, method: str) -> None:
         small, large = _small_and_large(digestmod)
 
-        ratio = best_ns(getattr(large, method)) / best_ns(getattr(small, method))
+        ratio = cost_ratio(getattr(large, method), getattr(small, method))
 
         assert ratio < 3, f"{method}() after 10 MB cost {ratio:.2f}x one after 10 bytes"
 
@@ -362,7 +373,7 @@ class TestCopyClonesTheKeyedState:
     def test_the_cost_ignores_what_was_absorbed(self, digestmod: Any) -> None:
         small, large = _small_and_large(digestmod)
 
-        ratio = best_ns(large.copy) / best_ns(small.copy)
+        ratio = cost_ratio(large.copy, small.copy)
 
         assert ratio < 3, f"copy() after 10 MB cost {ratio:.2f}x one after 10 bytes"
 
@@ -380,7 +391,7 @@ class TestCopyClonesTheKeyedState:
         key = b"k" * 1_000_000
         keyed = hmac.new(key, None, digestmod)
 
-        ratio = best_ns(lambda: hmac.new(key, None, digestmod)) / best_ns(keyed.copy)
+        ratio = cost_ratio(lambda: hmac.new(key, None, digestmod), keyed.copy)
 
         # From 3.15 an OpenSSL 3 HMAC copies the key along with the state.
         floor = 2 if OPENSSL3_HMAC_KEEPS_KEY and isinstance(digestmod, str) else 10
@@ -395,7 +406,7 @@ class TestCopyClonesTheKeyedState:
         short = hmac.new(b"k" * 1_000_000, None, digestmod)
         long = hmac.new(b"k" * 10_000_000, None, digestmod)
 
-        ratio = best_ns(getattr(long, operation)) / best_ns(getattr(short, operation))
+        ratio = cost_ratio(getattr(long, operation), getattr(short, operation))
 
         if OPENSSL3_HMAC_KEEPS_KEY and isinstance(digestmod, str):
             assert ratio > 5, f"{operation}() with 10x the key cost only {ratio:.1f}x"
@@ -481,10 +492,11 @@ class TestCompareDigestHasNoEarlyExit:
         small_a, small_b = pair(10_000)
         large_a, large_b = pair(10_000_000)
 
-        ratio = best_ns(lambda: hmac.compare_digest(large_a, large_b)) / best_ns(
-            lambda: hmac.compare_digest(small_a, small_b)
+        ratio = cost_ratio(
+            lambda: hmac.compare_digest(large_a, large_b),
+            lambda: hmac.compare_digest(small_a, small_b),
         )
-        eq_ratio = best_ns(lambda: large_a == large_b) / best_ns(lambda: small_a == small_b)
+        eq_ratio = cost_ratio(lambda: large_a == large_b, lambda: small_a == small_b)
 
         assert 100 < ratio < 10_000, f"1000x the length cost compare_digest {ratio:.1f}x"
         assert eq_ratio < 10, f"== cost {eq_ratio:.1f}x, so the control did not exit early"
@@ -496,10 +508,10 @@ class TestCompareDigestHasNoEarlyExit:
         first = b"b" + b"a" * (size - 1)
         last = b"a" * (size - 1) + b"b"
 
-        ratio = best_ns(lambda: hmac.compare_digest(base, last)) / best_ns(
-            lambda: hmac.compare_digest(base, first)
+        ratio = cost_ratio(
+            lambda: hmac.compare_digest(base, last), lambda: hmac.compare_digest(base, first)
         )
-        eq_ratio = best_ns(lambda: base == last) / best_ns(lambda: base == first)
+        eq_ratio = cost_ratio(lambda: base == last, lambda: base == first)
 
         assert 0.5 < ratio < 2, f"a last-byte difference cost {ratio:.2f}x a first-byte one"
         assert eq_ratio > 100, f"== cost only {eq_ratio:.1f}x, so the control did not exit early"
@@ -508,8 +520,8 @@ class TestCompareDigestHasNoEarlyExit:
     def test_the_second_argument_sets_the_cost(self) -> None:
         big = b"a" * 10_000_000
 
-        ratio = best_ns(lambda: hmac.compare_digest(b"x", big)) / best_ns(
-            lambda: hmac.compare_digest(big, b"x")
+        ratio = cost_ratio(
+            lambda: hmac.compare_digest(b"x", big), lambda: hmac.compare_digest(big, b"x")
         )
 
         assert ratio > 100, f"a 10 MB second argument cost only {ratio:.1f}x a 10 MB first"
@@ -519,8 +531,8 @@ class TestCompareDigestHasNoEarlyExit:
         big = b"a" * 10_000_000
         short = big[:-1]
 
-        ratio = best_ns(lambda: hmac.compare_digest(short, big)) / best_ns(
-            lambda: hmac.compare_digest(big, big)
+        ratio = cost_ratio(
+            lambda: hmac.compare_digest(short, big), lambda: hmac.compare_digest(big, big)
         )
 
         assert 0.5 < ratio < 2, f"a length mismatch cost {ratio:.2f}x an equal comparison"

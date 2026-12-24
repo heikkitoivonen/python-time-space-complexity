@@ -704,6 +704,8 @@ class TestWindowAllocation:
 
     @pytest.mark.timing
     def test_allocating_a_window_tracks_the_cell_count(self) -> None:
+        rows = 400  # newwin() cannot exceed the screen, so a tall one spreads its pair
+
         def measure(stdscr: Any) -> dict[str, float]:
             import curses
 
@@ -716,22 +718,29 @@ class TestWindowAllocation:
             result = {
                 "pad_small": _best(build(curses.newpad, 64, 64)),
                 "pad_large": _best(build(curses.newpad, 1024, 1024)),
-                # newwin cannot exceed the screen, so its pair is smaller.
-                "win_small": _best(build(curses.newwin, 2, 8)),
-                "win_large": _best(build(curses.newwin, ROWS - 1, COLS - 1)),
             }
+            # Bursts that take turns: a slow spell of the machine reaches both sizes,
+            # and neither runs only on the cache the other left.
+            turns = [
+                (
+                    _best(build(curses.newwin, 2, 8), 3),
+                    _best(build(curses.newwin, rows - 1, COLS - 1), 3),
+                )
+                for _ in range(15)
+            ]
+            result["win_small"] = min(small for small, _ in turns)
+            result["win_large"] = min(large for _, large in turns)
             assert kept
             return result
 
-        (got, _) = _screen(measure)
+        (got, _) = _screen(measure, rows=rows)
 
         pad = got["pad_large"] / got["pad_small"]
         window = got["win_large"] / got["win_small"]
         assert pad > 32, f"256x the cells made newpad only x{pad:.1f}"
-        # 39x120 cells against 2x8. The screen caps how far this pair can be
-        # spread, and a 16-cell window is mostly fixed cost, so the ratio here
-        # only has to exclude a constant; the pad pair above carries the bound.
-        assert window > 3, f"292x the cells made newwin only x{window:.1f}"
+        # 399x119 cells against 2x8. A 16-cell window is mostly fixed cost, so the
+        # ratio here only has to exclude a constant; the pad pair above carries the bound.
+        assert window > 16, f"2,967x the cells made newwin only x{window:.1f}"
 
     @pytest.mark.timing
     def test_a_derived_window_does_not_pay_for_its_columns(self) -> None:

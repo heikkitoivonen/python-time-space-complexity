@@ -39,7 +39,7 @@ that binds one getter per registered converter; the three built-in converters ma
 | `ConfigParser.items()` | O(1) | O(1) | A view of `(name, SectionProxy)` pairs, DEFAULT first; iterating it is O(s) |
 | `ConfigParser.defaults()` | O(1) | O(1) | DEFAULT's dictionary itself, not a copy |
 | `ConfigParser.set(section, option, value=None)` | O(v) | O(v) | Checks the interpolation syntax and that the value is a string; a value with nothing to expand is scanned, not copied. `RawConfigParser.set()` is O(1) and stores any value |
-| `ConfigParser.add_section(section)` | O(1) | O(1) | `DuplicateSectionError` if it exists, `ValueError` for DEFAULT |
+| `ConfigParser.add_section(section)`, `RawConfigParser.add_section(section)` | O(1) | O(1) | `DuplicateSectionError` if it exists, `ValueError` for DEFAULT. On a `RawConfigParser` the name need not be a string |
 | `ConfigParser.remove_option(section, option)` | O(1) | O(1) | Returns whether the option existed |
 | `ConfigParser.remove_section(section)` | O(1) | O(1) | Returns whether the section existed |
 | `ConfigParser.popitem()` | O(1 + p) | O(1) | p = sections removed from ahead of the first one left, which the scan for it still passes, so emptying a parser with repeated `popitem()` calls is quadratic. Before 3.14.11 and 3.15.3 it lists every section first, a pass over the whole section table, and O(s) space. DEFAULT is never removed |
