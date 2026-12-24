@@ -37,7 +37,8 @@ whose samples are stored big-endian and returned as stored, on every host.
 | `Aifc_read.getparams()` | O(1) | O(1) | A named tuple of the six values above |
 | `Aifc_read.getmarkers()` | O(1) | O(1) | The list built when the file was opened, not a copy, or `None` when there are no markers |
 | `Aifc_read.getmark(id)` | O(m) | O(1) | Scans the markers in order; raises `aifc.Error` if none has that id |
-| `Aifc_read.close()` | O(1) | O(1) | Closes the file, including one passed in as a file object |
+| `with audio:`, `Aifc_read.__enter__()` | O(1) | O(1) | Returns the reader itself |
+| `Aifc_read.close()`, `Aifc_read.__exit__(*args)` | O(1) | O(1) | Closes the file, including one passed in as a file object. Leaving a `with` block calls `close()` and does not suppress an exception |
 
 ### Aifc_write
 
@@ -56,7 +57,9 @@ whose samples are stored big-endian and returned as stored, on every host.
 | `Aifc_write.getnchannels()`, `Aifc_write.getsampwidth()`, `Aifc_write.getframerate()` | O(1) | O(1) | Raise `aifc.Error` until set |
 | `Aifc_write.getcomptype()`, `Aifc_write.getcompname()` | O(1) | O(1) | `b'NONE'` and `b'not compressed'` until `setcomptype()` |
 | `Aifc_write.getparams()` | O(1) | O(1) | Raises `aifc.Error` until channels, sample width and frame rate are set |
-| `Aifc_write.close()` | O(m) | O(1) | Writes the header if no frames were, then the markers, and patches the header if its count is wrong or there are markers; closes the file, including one passed in as a file object |
+| `with out:`, `Aifc_write.__enter__()` | O(1) | O(1) | Returns the writer itself and writes nothing |
+| `Aifc_write.close()`, `Aifc_write.__exit__(*args)` | O(m) | O(1) | Writes the header if no frames were, then the markers, and patches the header if its count is wrong or there are markers; closes the file, including one passed in as a file object, even when writing the header or markers raises. It raises `aifc.Error` while a required parameter is unset. Leaving a `with` block calls `close()` and does not suppress an exception, but an error from that `close()` replaces it |
+| `Aifc_write.__del__()` | O(m) | O(1) | A writer collected while still open calls `close()`; an error from that `close()` is not raised. A writer that has begun compressing is in a reference cycle until closed, so it waits for the garbage collector, which can first close a file object that nothing else refers to and leave the output incomplete |
 
 ## Reading AIFF Files
 
