@@ -1210,7 +1210,6 @@ class TestObjectProtocol:
 
 @pytest.mark.parametrize("dunder", sorted(audit.audited_dunders(set)))
 def test_the_page_covers_each_dunder_only_through_its_own_mention(dunder: str) -> None:
-    assert "builtins" in audit.DUNDER_MODULES
     name = f"builtins.set.{dunder}"
     text = PAGE.read_text(encoding="utf-8")
     removed = text.replace(f"`set.{dunder}(", "`removed(")

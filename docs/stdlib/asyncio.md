@@ -368,6 +368,7 @@ constant-time wait is not.
 | `asyncio.create_subprocess_shell(cmd)` | O(v) + the spawn | O(v) | v is the command string and the environment; a shell is spawned to parse `cmd` |
 | `loop.subprocess_exec(protocol_factory, program, *args, ...)`, `loop.subprocess_shell(protocol_factory, cmd, ...)` | O(v) + the spawn | O(v) | The transport-and-protocol calls the two functions above are built on. Before spawning, they raise `ValueError` for a true `text` or `universal_newlines`, an `encoding` or `errors` other than `None`, or a nonzero `bufsize`: pipes carry bytes only |
 | `Process.pid`, `Process.returncode` | O(1) | O(1) | Stored values; `returncode` is `None` until exit |
+| `repr(process)`, `Process.__repr__()` | O(1) | O(1) | The class name and the pid |
 | `Process.stdin`, `Process.stdout`, `Process.stderr` | O(1) | O(1) | The stream objects, or `None` for a pipe that was not requested |
 | `Process.wait()` | O(1) + the child | O(1) | Waits for exit. Deadlocks if the child fills a pipe nobody is draining |
 | `Process.communicate(input=None)` | O(b) | O(b) | Writes `input`, drains both output pipes concurrently, and returns them whole |

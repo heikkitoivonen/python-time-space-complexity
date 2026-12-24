@@ -546,7 +546,6 @@ class TestEveryDunderHasItsOwnMention:
             "__ror__",
         }
 
-        assert "builtins" in audit.DUNDER_MODULES
         assert audit.audited_dunders(sentinel) == expected
 
     @pytest.mark.parametrize("dunder", sorted(audit.audited_dunders(sentinel)))

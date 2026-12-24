@@ -118,7 +118,7 @@ Measurement scope:
   before it; both halves are asserted. A cancelled handle keeps its callback
   in its repr only in debug mode. Debug mode, which the page's bounds
   exclude, is asserted to store a stack per handle and a repr on cancel. A
-  `Server` repr shows each of its three descriptors.
+  `Server` repr shows each of its three descriptors, and a `Process` its pid.
 * The `__del__` rows are called directly. A future's exception left
   unretrieved calls the loop's exception handler once, and not at all after
   `result()`, `exception()` or a `cancel()` that returned `False`; a pending task calls it, a cancelled one does
@@ -2800,6 +2800,17 @@ class TestReprs:
         before, inside = asyncio.run(main())
         assert "when=" not in before
         assert "when=" in inside
+
+    def test_a_process_shows_its_pid(self) -> None:
+        class Transport:
+            def get_pid(self) -> int:
+                return 4321
+
+        class Protocol:
+            stdin = stdout = stderr = None
+
+        process: Any = asyncio.subprocess.Process
+        assert repr(process(Transport(), Protocol(), None)) == "<Process 4321>"
 
     def test_a_loop_shows_three_flags(self) -> None:
         loop = asyncio.new_event_loop()

@@ -466,7 +466,6 @@ class TestEveryDunderHasItsOwnMention:
         else:
             expected.add("__setstate__")
 
-        assert "builtins" in audit.DUNDER_MODULES
         assert audit.audited_dunders(map) == expected
 
     @pytest.mark.parametrize("dunder", sorted(audit.audited_dunders(map)))

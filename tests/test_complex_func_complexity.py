@@ -616,7 +616,6 @@ NAMED_BARE = {"__complex__"}
 
 @pytest.mark.parametrize("dunder", DUNDERS)
 def test_the_page_covers_each_dunder_only_through_its_own_mention(dunder: str) -> None:
-    assert "builtins" in audit.DUNDER_MODULES
     name = f"builtins.complex.{dunder}"
     text = PAGE.read_text(encoding="utf-8")
     removed = text.replace(f"`complex.{dunder}(", "`removed(")

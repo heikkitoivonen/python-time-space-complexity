@@ -331,13 +331,10 @@ coverage.
 
 ### Dunder Methods
 
-The audit gates class dunder methods only for the modules, and the single
-classes, in `DUNDER_MODULES` in `scripts/audit_documentation.py`. The manifests
-carry no dunders, so it finds them at runtime. Converting a page means adding its module to that set in
-the same change and resolving the misses the scoped audit then reports.
-`builtins` is in the set, so every builtin type and exception class is gated.
-A single class can be named on its own, as `module.Class`, to convert one page
-of a module at a time.
+A page documents its classes' dunder methods like any other API, and the audit
+reports a missing one like any other miss. Only the discovery differs: the
+manifests carry no dunders, so the audit reads them from each documented class
+at runtime. A new module needs no registration.
 
 A dunder counts when the class defines it, or resolves it to a definition
 outside `builtins` - one it inherits from a stdlib base. What `object`,
@@ -351,12 +348,16 @@ nothing.
 A module that hands out objects it never binds, as `csv.reader()` and
 `csv.writer()` do, needs a `RETURNED_TYPES` entry: the inventory's spelling
 (`csv.csvreader`), the binding of the type (`_csv.Reader`), and the owner name
-the page uses (`reader`). A type reached through an attribute needs an entry
+the page uses (`reader`). Where nothing binds the type at all, give the qualified
+name it reports for itself (`zlib.Compress`), which finds it among the loaded
+classes that derive directly from `object`. A type reached through an attribute needs an entry
 per inventory path, even when the paths resolve to one type:
 `csv.csvreader.dialect` and `csv.csvwriter.dialect` are both `_csv.Dialect`.
-Without one, the inventory's names for that type are
-listed under documented-but-unresolved rather than as misses, and the gate
-stays green over them, so read that list before trusting a pass.
+Without one, the gate stays green over the type: the audit names it under
+"documented types not inspected" and checks neither its methods nor its
+dunders, so read that list before trusting a pass. An abstract interface
+(`xml.dom.Node`'s family) or another platform's type (`select.kqueue`) belongs
+there; a type this interpreter hands out does not.
 
 Name a dunder in the row that already prices its operation, or give it a row of
 its own. An inherited dunder may be named under the non-builtin class that

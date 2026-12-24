@@ -485,7 +485,6 @@ class TestEveryDunderHasItsOwnMention:
         if sys.version_info < (3, 14):
             expected.add("__getattribute__")
 
-        assert {"builtins", "builtins.zip"} & audit.DUNDER_MODULES
         assert audit.audited_dunders(zip) == expected
 
     @pytest.mark.parametrize("dunder", sorted(audit.audited_dunders(zip)))

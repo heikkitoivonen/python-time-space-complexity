@@ -762,7 +762,6 @@ class TestEveryDunderHasItsOwnMention:
         if sys.version_info < (3, 14):
             expected.add("__getattribute__")
 
-        assert "builtins" in audit.DUNDER_MODULES
         assert audit.audited_dunders(range) == expected
 
     @pytest.mark.parametrize("dunder", sorted(audit.audited_dunders(range)))

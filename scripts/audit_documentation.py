@@ -228,391 +228,13 @@ SPECIAL_BUILTINS = {"__import__"}
 # Importing these runs a program (antigravity opens a web browser, idlelib.idle starts
 # IDLE), so their names are read from source instead.
 PROGRAM_MODULES = {"antigravity", "idlelib.idle"}
-# Modules whose classes' dunder methods are audited API; builtins covers every builtin type and
-# exception class. A single class can be named on its own, as module.Class. build_api_manifest.py
-# leaves every dunder out of the manifests, so these are found at runtime instead; see
-# audited_dunders().
-DUNDER_MODULES = {
-    "__future__",
-    "abc",
-    "aifc",
-    "annotationlib",
-    "antigravity",
-    "argparse",
-    "array",
-    "ast",
-    "asynchat",
-    "asyncio",
-    "asyncore",
-    "atexit",
-    "audioop",
-    "base64",
-    "bdb",
-    "binascii",
-    "binhex",
-    "bisect",
-    "bz2",
-    "cProfile",
-    "calendar",
-    "cgi",
-    "cgitb",
-    "chunk",
-    "cmath",
-    "cmd",
-    "code",
-    "codecs",
-    "codeop",
-    "collections.ChainMap",
-    "collections.Counter",
-    "collections.OrderedDict",
-    "collections.UserDict",
-    "collections.UserList",
-    "collections.UserString",
-    "collections.abc",
-    "collections.defaultdict",
-    "collections.deque",
-    "colorsys",
-    "compileall",
-    "compression",
-    "compression.zstd",
-    "concurrent",
-    "concurrent.futures",
-    "concurrent.interpreters",
-    "configparser",
-    "contextlib",
-    "contextvars",
-    "copy",
-    "copyreg",
-    "crypt",
-    "csv",
-    "ctypes",
-    "ctypes.wintypes",
-    "curses",
-    "curses.ascii",
-    "curses.has_key",
-    "curses.panel",
-    "curses.textpad",
-    "dataclasses",
-    "datetime",
-    "dbm",
-    "dbm.dumb",
-    "dbm.gnu",
-    "dbm.ndbm",
-    "dbm.sqlite3",
-    "decimal",
-    "difflib",
-    "dis",
-    "distutils",
-    "distutils.cmd",
-    "distutils.command.build_py",
-    "doctest",
-    "email",
-    "email.base64mime",
-    "email.charset",
-    "email.contentmanager",
-    "email.encoders",
-    "email.errors",
-    "email.feedparser",
-    "email.generator",
-    "email.header",
-    "email.headerregistry",
-    "email.iterators",
-    "email.message",
-    "email.mime",
-    "email.mime.application",
-    "email.mime.audio",
-    "email.mime.base",
-    "email.mime.image",
-    "email.mime.message",
-    "email.mime.multipart",
-    "email.mime.nonmultipart",
-    "email.mime.text",
-    "email.parser",
-    "email.policy",
-    "email.quoprimime",
-    "email.utils",
-    "encodings",
-    "ensurepip",
-    "enum",
-    "errno",
-    "faulthandler",
-    "fcntl",
-    "filecmp",
-    "fileinput",
-    "fnmatch",
-    "fractions",
-    "ftplib",
-    "functools",
-    "gc",
-    "genericpath",
-    "getopt",
-    "getpass",
-    "gettext",
-    "glob",
-    "graphlib",
-    "grp",
-    "gzip",
-    "hashlib",
-    "heapq",
-    "hmac",
-    "html",
-    "html.entities",
-    "html.parser",
-    "http",
-    "http.client",
-    "http.cookiejar",
-    "http.cookies",
-    "http.server",
-    "idlelib",
-    "imaplib",
-    "imghdr",
-    "imp",
-    "importlib",
-    "importlib.abc",
-    "importlib.machinery",
-    "importlib.metadata",
-    "importlib.metadata.diagnose",
-    "importlib.readers",
-    "importlib.resources",
-    "importlib.resources.abc",
-    "importlib.resources.readers",
-    "importlib.resources.simple",
-    "importlib.simple",
-    "importlib.util",
-    "inspect",
-    "io",
-    "ipaddress",
-    "itertools",
-    "json",
-    "json.decoder",
-    "json.encoder",
-    "json.scanner",
-    "json.tool",
-    "keyword",
-    "lib2to3",
-    "linecache",
-    "locale",
-    "logging",
-    "logging.config",
-    "logging.handlers",
-    "lzma",
-    "mailbox",
-    "mailcap",
-    "marshal",
-    "math",
-    "math.integer",
-    "mimetypes",
-    "mmap",
-    "modulefinder",
-    "multiprocessing",
-    "multiprocessing.connection",
-    "multiprocessing.context",
-    "multiprocessing.dummy",
-    "multiprocessing.dummy.connection",
-    "multiprocessing.forkserver",
-    "multiprocessing.heap",
-    "multiprocessing.managers",
-    "multiprocessing.pool",
-    "multiprocessing.popen_fork",
-    "multiprocessing.popen_forkserver",
-    "multiprocessing.popen_spawn_posix",
-    "multiprocessing.process",
-    "multiprocessing.queues",
-    "multiprocessing.reduction",
-    "multiprocessing.resource_sharer",
-    "multiprocessing.resource_tracker",
-    "multiprocessing.shared_memory",
-    "multiprocessing.sharedctypes",
-    "multiprocessing.spawn",
-    "multiprocessing.synchronize",
-    "multiprocessing.util",
-    "netrc",
-    "nntplib",
-    "ntpath",
-    "nturl2path",
-    "numbers",
-    "opcode",
-    "operator",
-    "optparse",
-    "os",
-    "os.path",
-    "ossaudiodev",
-    "pathlib",
-    "pathlib.types",
-    "pdb",
-    "pickle",
-    "pickletools",
-    "pipes",
-    "pkgutil",
-    "platform",
-    "plistlib",
-    "poplib",
-    "posix",
-    "posixpath",
-    "pprint",
-    "profile",
-    "profiling",
-    "profiling.sampling",
-    "profiling.tracing",
-    "pstats",
-    "pty",
-    "pwd",
-    "py_compile",
-    "pyclbr",
-    "pydoc",
-    "pydoc_data",
-    "pydoc_data.module_docs",
-    "pydoc_data.topics",
-    "pyexpat",
-    "queue",
-    "quopri",
-    "random",
-    "re",
-    "readline",
-    "reprlib",
-    "resource",
-    "rlcompleter",
-    "runpy",
-    "sched",
-    "secrets",
-    "select",
-    "selectors",
-    "shelve",
-    "shlex",
-    "shutil",
-    "signal",
-    "site",
-    "smtpd",
-    "smtplib",
-    "sndhdr",
-    "socket",
-    "socketserver",
-    "spwd",
-    "sqlite3",
-    "sqlite3.dbapi2",
-    "sqlite3.dump",
-    "sre_compile",
-    "sre_constants",
-    "sre_parse",
-    "ssl",
-    "stat",
-    "statistics",
-    "string",
-    "string.templatelib",
-    "stringprep",
-    "struct",
-    "subprocess",
-    "sunau",
-    "symtable",
-    "sys",
-    "sys.monitoring",
-    "sysconfig",
-    "syslog",
-    "tabnanny",
-    "tarfile",
-    "telnetlib",
-    "tempfile",
-    "termios",
-    "textwrap",
-    "this",
-    "threading",
-    "time",
-    "timeit",
-    "tkinter",
-    "tkinter.colorchooser",
-    "tkinter.commondialog",
-    "tkinter.constants",
-    "tkinter.dialog",
-    "tkinter.dnd",
-    "tkinter.filedialog",
-    "tkinter.font",
-    "tkinter.messagebox",
-    "tkinter.scrolledtext",
-    "tkinter.simpledialog",
-    "tkinter.tix",
-    "tkinter.ttk",
-    "token",
-    "tokenize",
-    "tomllib",
-    "trace",
-    "traceback",
-    "tracemalloc",
-    "tty",
-    "turtle",
-    "turtledemo",
-    "types",
-    "typing",
-    "unicodedata",
-    "unittest",
-    "unittest.async_case",
-    "unittest.case",
-    "unittest.loader",
-    "unittest.main",
-    "unittest.mock",
-    "unittest.result",
-    "unittest.runner",
-    "unittest.signals",
-    "unittest.suite",
-    "unittest.util",
-    "urllib",
-    "urllib.error",
-    "urllib.parse",
-    "urllib.request",
-    "urllib.response",
-    "urllib.robotparser",
-    "uu",
-    "uuid",
-    "venv",
-    "warnings",
-    "wave",
-    "weakref",
-    "webbrowser",
-    "wsgiref",
-    "wsgiref.handlers",
-    "wsgiref.headers",
-    "wsgiref.simple_server",
-    "wsgiref.types",
-    "wsgiref.util",
-    "wsgiref.validate",
-    "xdrlib",
-    "xml",
-    "xml.dom",
-    "xml.dom.NodeFilter",
-    "xml.dom.domreg",
-    "xml.dom.expatbuilder",
-    "xml.dom.minicompat",
-    "xml.dom.minidom",
-    "xml.dom.pulldom",
-    "xml.dom.xmlbuilder",
-    "xml.etree",
-    "xml.etree.ElementInclude",
-    "xml.etree.ElementPath",
-    "xml.etree.ElementTree",
-    "xml.etree.cElementTree",
-    "xml.parsers",
-    "xml.parsers.expat",
-    "xml.parsers.expat.errors",
-    "xml.parsers.expat.model",
-    "xml.sax",
-    "xml.sax.expatreader",
-    "xml.sax.handler",
-    "xml.sax.saxutils",
-    "xml.sax.xmlreader",
-    "xmlrpc",
-    "xmlrpc.client",
-    "xmlrpc.server",
-    "zipapp",
-    "zipfile",
-    "zipimport",
-    "zlib",
-    "zoneinfo",
-    "builtins",
-}
 # A class's own row prices its construction, and __annotate__ is annotation metadata.
 UNAUDITED_DUNDERS = {"__init__", "__new__", "__annotate__", "__annotate_func__"}
 # Types a module hands out without binding them, keyed by the spelling the official
-# inventory gives them, with the type's binding and the owner name a page may use instead
-# (a page writes `reader.line_num` for the inventory's csvreader.line_num).
+# inventory gives them, with the type's binding - or, when nothing binds it at all, the
+# qualified name it gives itself - and the owner name a page may use instead (a page writes
+# `reader.line_num` for the inventory's csvreader.line_num). uninspected_types() lists the
+# documented types that need an entry, and those whose entry finds nothing on this build.
 RETURNED_TYPES = {
     "csv.csvreader": ("_csv.Reader", "reader"),
     "csv.csvwriter": ("_csv.Writer", "writer"),
@@ -621,6 +243,8 @@ RETURNED_TYPES = {
     "__future__._Feature": ("__future__._Feature", "_Feature"),
     "argparse._SubParsersAction": ("argparse._SubParsersAction", "_SubParsersAction"),
     "asyncio.loop": ("asyncio.SelectorEventLoop", "loop"),
+    # The inventory's name for the class a namedtuple() call returns; any bound one will do.
+    "collections.somenamedtuple": ("difflib.Match", "Point"),
     "contextlib._GeneratorContextManager": (
         "contextlib._GeneratorContextManager",
         "_GeneratorContextManager",
@@ -634,6 +258,45 @@ RETURNED_TYPES = {
     "itertools.tee": ("itertools._tee", "tee"),
     "itertools._grouper": ("itertools._grouper", "group"),
     "threading.RLock": ("_thread.RLock", "RLock"),
+    "threading.Lock": ("_thread.LockType", "Lock"),
+    # One inventory name for two classes. Aifc_read defines no dunder the writer does not; its
+    # own methods stay documented but unresolved.
+    "aifc.aifc": ("aifc.Aifc_write", "Aifc_write"),
+    "ctypes._CFuncPtr": ("_ctypes.CFuncPtr", "_CFuncPtr"),
+    "ctypes._FuncPtr": ("_ctypes.CFuncPtr", "_CFuncPtr"),
+    "ctypes._Pointer": ("_ctypes._Pointer", "_Pointer"),
+    "ctypes._SimpleCData": ("_ctypes._SimpleCData", "_SimpleCData"),
+    "curses.panel.Panel": ("_curses_panel.panel", "Panel"),
+    "ossaudiodev.oss_audio_device": ("ossaudiodev.oss_audio_device", "oss_audio_device"),
+    "ossaudiodev.oss_mixer_device": ("ossaudiodev.oss_mixer_device", "oss_mixer_device"),
+    "sunau.AU_read": ("sunau.Au_read", "Au_read"),
+    "sunau.AU_write": ("sunau.Au_write", "Au_write"),
+    "unittest.mock.call": ("unittest.mock._Call", "call"),
+    "dbm.dumb.dumbdbm": ("dbm.dumb._Database", "dumbdbm"),
+    "dbm.gnu.gdbm": ("_gdbm.gdbm", "gdbm"),
+    "dbm.ndbm.ndbm": ("_dbm.dbm", "ndbm"),
+    "dbm.sqlite3.sqlite3": ("dbm.sqlite3._Database", "sqlite3"),
+    "hashlib.hash": ("_hashlib.HASH", "hash"),
+    "hashlib.shake": ("_hashlib.HASHXOF", "shake"),
+    "multiprocessing.Barrier": ("multiprocessing.synchronize.Barrier", "Barrier"),
+    "multiprocessing.BoundedSemaphore": (
+        "multiprocessing.synchronize.BoundedSemaphore",
+        "BoundedSemaphore",
+    ),
+    "multiprocessing.Condition": ("multiprocessing.synchronize.Condition", "Condition"),
+    "multiprocessing.Event": ("multiprocessing.synchronize.Event", "Event"),
+    "multiprocessing.JoinableQueue": ("multiprocessing.queues.JoinableQueue", "JoinableQueue"),
+    "multiprocessing.Lock": ("multiprocessing.synchronize.Lock", "Lock"),
+    "multiprocessing.Queue": ("multiprocessing.queues.Queue", "Queue"),
+    "multiprocessing.RLock": ("multiprocessing.synchronize.RLock", "RLock"),
+    "multiprocessing.Semaphore": ("multiprocessing.synchronize.Semaphore", "Semaphore"),
+    "multiprocessing.SimpleQueue": ("multiprocessing.queues.SimpleQueue", "SimpleQueue"),
+    "os.scandir": ("posix.ScandirIterator", "scandir"),
+    "select.poll": ("select.poll", "poll"),
+    "webbrowser.controller": ("webbrowser.BaseBrowser", "controller"),
+    "xml.parsers.expat.xmlparser": ("pyexpat.xmlparser", "xmlparser"),
+    "zlib.Compress": ("zlib.Compress", "Compress"),
+    "zlib.Decompress": ("zlib.Decompress", "Decompress"),
 }
 # POSIX start methods read os.WNOHANG at import, so on Windows they raise
 # AttributeError rather than ImportError; they are unavailable there, not broken.
@@ -660,6 +323,7 @@ CLASS_PAGES = {
     "collections.Counter": "counter",
     "collections.OrderedDict": "ordereddict",
     "collections.namedtuple": "namedtuple",
+    "collections.somenamedtuple": "namedtuple",
     # A submodule whose page name is not its dotted module name.
     "concurrent.futures": "concurrent_futures",
     "xml.parsers.expat": "pyexpat",
@@ -1065,18 +729,32 @@ def audited_dunders(cls: type) -> set[str]:
     }
 
 
-def returned_types(module: str) -> list[tuple[str, type]]:
+def loaded_type(path: str) -> type | None:
+    """Find a type no module binds, such as zlib.Compress, by the name it gives itself."""
+    for cls in type.__subclasses__(object):
+        if f"{cls.__module__}.{cls.__qualname__}" == path:
+            return cls
+    return None
+
+
+def returned_types(module: str, apis: dict[str, Any]) -> list[tuple[str, type]]:
     """Resolve a module's RETURNED_TYPES bindings without calling the factories."""
     found = []
     for name, (path, _) in RETURNED_TYPES.items():
-        if not name.startswith(module + "."):
+        # The innermost documented module owns the type; without a manifest, the outermost.
+        owner = name.rpartition(".")[0]
+        while "." in owner and apis.get(owner, {}).get("kind") != "module":
+            owner = owner.rpartition(".")[0]
+        if owner != module:
             continue
         source, _, binding = path.rpartition(".")
         try:
             value = getattr(importlib.import_module(source), binding, None)
         except ImportError:
             continue
-        if inspect.isclass(value):
+        if not inspect.isclass(value):
+            value = loaded_type(path)
+        if value is not None:
             found.append((name, value))
     return found
 
@@ -1113,13 +791,12 @@ def inspect_public_api(
     Public means a non-underscore binding from dir() or __all__; a single-underscore name
     in __all__ counts only when the official inventory documents it under the module's
     own __name__. Re-exported names are included, even when they may be implementation
-    imports. Constants are excluded, and so are class dunder members outside
-    DUNDER_MODULES; __import__ remains included as a builtin API. In a DUNDER_MODULES
-    module, the classes the inventory documents under its name, and its RETURNED_TYPES,
-    contribute their audited_dunders(), marked ``dunder``; so does a documented class
-    named in DUNDER_MODULES itself, as module.Class. A ``__main__`` binding is never
-    resolved: that would run the program. No API functions or constructors are called;
-    descriptors are inspected statically.
+    imports. Constants are excluded; __import__ remains included as a builtin API. The
+    classes the inventory documents under the module's name, and its RETURNED_TYPES,
+    contribute their audited_dunders(), marked ``dunder``; a class it does not document
+    is listed for review without them. A ``__main__`` binding is never resolved: that
+    would run the program. No API functions or constructors are called; descriptors are
+    inspected statically.
     """
     items: list[dict[str, Any]] = []
     errors: list[str] = []
@@ -1139,6 +816,7 @@ def inspect_public_api(
         )
         record["exported"] = not ancestors and name.removeprefix(module.__name__ + ".") in exports
         record["dunder"] = dunder
+        record["routine"] = inspect.isroutine(obj)
         items.append(record)
         if not inspect.isclass(obj):
             items.extend(singleton_members(name, obj, enabled=not ancestors))
@@ -1147,10 +825,8 @@ def inspect_public_api(
             visit_members(name, obj, ancestors)
 
     def visit_members(name: str, cls: type, ancestors: tuple[type, ...]) -> None:
-        audited = (module.__name__ in DUNDER_MODULES or name in DUNDER_MODULES) and (
-            name in apis or name in RETURNED_TYPES
-        )
-        for member, dunder in member_names(cls, hints, audited):
+        documented = name in apis or name in RETURNED_TYPES
+        for member, dunder in member_names(cls, hints, documented):
             value = inspect.getattr_static(cls, member, None)
             visit(f"{name}.{member}", value, (*ancestors, cls), dunder)
 
@@ -1161,7 +837,8 @@ def inspect_public_api(
         except Exception as exc:
             message = f"{module.__name__}.{name}: {type(exc).__name__}: {exc}"
             (unavailable if isinstance(exc, ImportError) else errors).append(message)
-    for name, cls in returned_types(module.__name__):
+    returned = returned_types(module.__name__, apis)
+    for name, cls in returned:
         visit_members(name, cls, ())
     return {
         "items": items,
@@ -1169,6 +846,7 @@ def inspect_public_api(
         "unavailable": unavailable,
         "available": True,
         "excluded_names": excluded_names,
+        "returned_types": [name for name, _ in returned],
     }
 
 
@@ -1542,6 +1220,40 @@ def unresolved_documented(
     return result
 
 
+def uninspected_types(
+    apis: dict[str, Any],
+    unresolved: list[dict[str, str]],
+    routines: dict[str, bool],
+    returned: set[str],
+) -> list[str]:
+    """Documented types the audit saw no class for, so nothing checked their dunders.
+
+    ``routines`` maps each name found at runtime to whether it is a function or method. A
+    documented class or owner that is one is a factory, whose type needs a RETURNED_TYPES entry;
+    a registered type this build lacks is listed as well. One bound to anything else is taken
+    for an inspected class or an alias, such as typing.List, so a factory inspect.isroutine()
+    does not recognize is not listed.
+    ``returned`` is the RETURNED_TYPES entries that resolved, with or without members.
+    """
+    inspected = {name.rsplit(".", 1)[0] for name in routines}
+    types = {
+        name
+        for name, routine in routines.items()
+        if routine and apis.get(name, {}).get("kind") == "class"
+    }
+    for item in unresolved:
+        name = item["name"]
+        if apis[name]["kind"] in {"method", "attribute"}:
+            name = name.rsplit(".", 1)[0]
+        elif apis[name]["kind"] != "class":
+            continue
+        if routines.get(name, True):
+            types.add(name)
+    return sorted(
+        name for name in types - inspected - returned if apis.get(name, {}).get("kind") != "module"
+    )
+
+
 def audited_modules(
     modules: list[str] | None, public_apis: dict[str, Any]
 ) -> tuple[list[str], list[str]]:
@@ -1592,6 +1304,10 @@ def generate_api_report(
             groups.setdefault(identity, []).append({**item, "module": module})
     review: list[dict[str, Any]] = []
     seen_names = {name for result in results.values() for name in result.get("excluded_names", [])}
+    routines = {
+        item["name"]: item.get("routine", False) for items in groups.values() for item in items
+    }
+    returned = {name for result in results.values() for name in result.get("returned_types", [])}
     for identity, occurrences in sorted(groups.items()):
         unique = {item["name"]: item for item in occurrences}
         seen_names.update(unique)
@@ -1640,7 +1356,7 @@ def generate_api_report(
             "covered": covered,
             "source": public_apis[primary["name"]]["source"]
             if primary["name"] in public_apis
-            else "runtime dunder in DUNDER_MODULES",
+            else "runtime dunder method of a documented class",
         }
         pages[key]["items"].append(record)
         if not covered:
@@ -1650,23 +1366,25 @@ def generate_api_report(
         page["missing"].sort(key=lambda item: item["name"])
         page["defects"] = len(page["missing"])
     ranked = sorted(pages.values(), key=lambda page: (-page["defects"], page["file"]))
+    unresolved = unresolved_documented(public_apis, seen_names, set(results))
     return {
         "python": sys.version,
         "executable": sys.executable,
         "platform": sys.platform,
         "scope": "Actionable gaps are missing names from the versioned official Python API inventory, "
+        "and missing dunder methods, found at runtime, of the classes it documents and the types "
+        "in RETURNED_TYPES, "
         "deduplicated across verified aliases and inheritance. Unclassified runtime discoveries "
         "are reported separately and do not affect rankings; __all__ supplies review evidence only. "
         "Only explicitly documented instance fields are inventoried. Coverage means a name mention, "
-        "not a validated complexity claim. Class dunder methods count only in "
-        f"{', '.join(sorted(DUNDER_MODULES))}, found at runtime. Constants, other class dunder "
-        "members, single-underscore modules such as _thread, and __main__ entry points, are "
-        "excluded. antigravity and "
+        "not a validated complexity claim. Constants, single-underscore modules such as _thread, "
+        "and __main__ entry points, are excluded. antigravity and "
         "idlelib.idle are read from source, not imported. Modules that fail to import on this platform and "
         "unresolved documented APIs are reported separately; no constructors are executed.",
         "manifest": {key: value for key, value in manifest.items() if key != "apis"},
         "needs_classification": sorted(review, key=lambda item: item["name"]),
-        "unresolved_documented": unresolved_documented(public_apis, seen_names, set(results)),
+        "unresolved_documented": unresolved,
+        "uninspected_types": uninspected_types(public_apis, unresolved, routines, returned),
         "modules_inspected": len(results),
         "excluded": excluded,
         "inspection_errors": errors,
@@ -1699,6 +1417,9 @@ def print_api_report(report: dict[str, Any], include_review: bool = False) -> No
         print(f"\n{page['defects']:5d}  {page['file']} ({status})")
         for item in page["missing"]:
             print(f"  - {item['name']} [{item['kind']}]")
+    print("\nDOCUMENTED TYPES NOT INSPECTED (methods and dunders unchecked, not a gate failure)")
+    for name in report.get("uninspected_types", []):
+        print(f"  - {name}")
     if include_review:
         print_classification_report(report)
     else:
@@ -1747,6 +1468,9 @@ def page_api_report(root: Path, report: dict[str, Any], page: str) -> dict[str, 
         for item in report[key]:
             if item.get("file", target_page(item["name"])) == page:
                 selected[key].append(item)
+    selected["uninspected_types"] = [
+        name for name in report.get("uninspected_types", []) if target_page(name) == page
+    ]
     selected["total_names"] = sum(len(item["items"]) for item in selected["pages"])
     selected["missing_names"] = sum(item["defects"] for item in selected["pages"])
     selected["alias_paths"] = sum(

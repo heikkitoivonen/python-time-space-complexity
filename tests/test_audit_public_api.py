@@ -2,6 +2,7 @@
 
 import sys
 import threading
+import typing
 from enum import Enum
 from pathlib import Path
 from types import ModuleType
@@ -20,6 +21,10 @@ def public_manifest(names: dict[str, str]) -> dict:
             for name, kind in names.items()
         },
     }
+
+
+class Memberless:
+    pass
 
 
 class Parent:
@@ -275,11 +280,10 @@ def test_builtin_descriptors_do_not_break_inventory(module: str) -> None:
     dunders = {
         name for name in names if name.count(".") >= 2 and name.rsplit(".", 1)[-1].startswith("__")
     }
-    # A module in DUNDER_MODULES contributes its classes' dunders; otherwise only the classes
-    # named there on their own do.
+    # Only the classes the inventory documents, and the RETURNED_TYPES, contribute dunders.
     assert dunders == {item["name"] for item in result["items"] if item.get("dunder")}
     owners = {name.rsplit(".", 1)[0] for name in dunders}
-    assert module in audit.DUNDER_MODULES or owners <= audit.DUNDER_MODULES
+    assert owners <= audit.load_public_manifest()["apis"].keys() | audit.RETURNED_TYPES.keys()
     if module == "builtins":
         assert "builtins.type.mro" in names
         assert "builtins.bytearray.__iter__" in dunders
@@ -797,7 +801,7 @@ def test_official_json_inventory_limits_the_actionable_list(
     expected = {name for name in manifest["apis"] if name == "json" or name.startswith("json.")}
     actionable = {item["name"] for page in report["pages"] for item in page["missing"]}
     assert len(expected) == 19
-    # The dunders of a DUNDER_MODULES module are actionable without being in the inventory.
+    # A documented class's dunders are actionable without being in the inventory.
     assert actionable - expected == {"json.JSONDecodeError.__reduce__"}
     assert expected <= actionable
     assert "json.JSONDecoder.raw_decode" in actionable
@@ -1120,33 +1124,28 @@ def test_audited_dunders_are_methods_from_classes_outside_builtins() -> None:
     assert audit.audited_dunders(IterMixin) == {"__iter__"}
 
 
-def test_dunders_are_inventoried_only_in_dunder_modules_for_documented_classes(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_dunders_are_inventoried_for_documented_classes_only() -> None:
     module = ModuleType("probe")
     vars(module).update(Documented=Unhashable, Undocumented=Hashable)
     apis = public_manifest({"probe.Documented": "class"})["apis"]
 
-    def dunders() -> set[str]:
-        items = audit.inspect_public_api(module, apis)["items"]
-        flagged = {item["name"] for item in items if item.get("dunder")}
-        assert flagged == {item["name"] for item in items if "__" in item["name"]}
-        return flagged
+    items = audit.inspect_public_api(module, apis)["items"]
 
-    assert dunders() == set()
-    monkeypatch.setattr(audit, "DUNDER_MODULES", {"probe"})
-    assert dunders() == {
+    dunders = {item["name"] for item in items if item.get("dunder")}
+    assert dunders == {item["name"] for item in items if "__" in item["name"]}
+    assert dunders == {
         "probe.Documented.__class_getitem__",
         "probe.Documented.__eq__",
         "probe.Documented.__iter__",
     }
+    assert "probe.Undocumented.field" not in {item["name"] for item in items}
+    assert "probe.Undocumented" in {item["name"] for item in items}
 
 
 def test_returned_types_are_visited_under_their_inventory_spelling(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(audit, "RETURNED_TYPES", {"probe.made": (f"{__name__}.Hashable", "thing")})
-    monkeypatch.setattr(audit, "DUNDER_MODULES", {"probe"})
 
     items = audit.inspect_public_api(ModuleType("probe"), {})["items"]
 
@@ -1172,17 +1171,197 @@ def test_a_shared_heading_does_not_lend_one_class_the_dunders_of_another() -> No
         assert audit.documents_name(text, "probe", f"probe.{owner}.release")
 
 
-def test_the_lock_a_factory_function_returns_has_its_dunders_audited() -> None:
+def test_the_locks_a_factory_function_returns_have_their_dunders_audited() -> None:
     assert not isinstance(threading.RLock, type), "RLock is a class: drop its RETURNED_TYPES entry"
-    assert audit.returned_types("threading") == [("threading.RLock", type(threading.RLock()))]
+    # Lock is a factory function too before 3.13, where _thread.LockType binds its type.
+    assert dict(audit.returned_types("threading", {})) == {
+        "threading.RLock": type(threading.RLock()),
+        "threading.Lock": type(threading.Lock()),
+    }
 
     items = audit.inspect_public_api(threading)["items"]
     dunders = {item["name"] for item in items if item["dunder"]}
 
-    names = {f"threading.RLock.{name}" for name in ("__enter__", "__exit__", "__repr__")}
+    names = {
+        f"threading.{lock}.{name}"
+        for lock in ("Lock", "RLock")
+        for name in ("__enter__", "__exit__", "__repr__")
+    }
     assert names <= dunders
     page = (Path(__file__).parent.parent / "docs" / "stdlib" / "threading.md").read_text("utf-8")
     assert all(audit.mentions(page, name.removeprefix("threading.")) for name in names)
+
+
+def test_a_type_nothing_binds_is_found_by_the_name_it_gives_itself() -> None:
+    import zlib
+
+    assert not hasattr(zlib, "Compress")
+    assert audit.loaded_type("zlib.Compress") is type(zlib.compressobj())
+    assert audit.loaded_type("zlib.NoSuchType") is None
+
+    items = audit.inspect_module("zlib")[1]["items"]
+    names = {item["name"]: item.get("dunder", False) for item in items}
+    assert names["zlib.Compress.flush"] is False
+    assert names["zlib.Compress.__copy__"] is True
+
+
+def test_a_new_module_needs_no_registration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stdlib = tmp_path / "docs" / "stdlib"
+    stdlib.mkdir(parents=True)
+    manifest = public_manifest(
+        {
+            "newlib": "module",
+            "newlib.Ring": "class",
+            "newlib.Ring.push": "method",
+            "newlib.Handle.close": "method",
+            "newlib.Maker": "class",
+        }
+    )
+
+    class Ring:
+        def push(self, item: object) -> None: ...
+
+        def __len__(self) -> int:
+            return 0
+
+        def __matmul__(self, other: object) -> object:
+            return self
+
+    def inspect(name: str) -> tuple[str, dict]:
+        module = ModuleType(name)
+        vars(module).update(Ring=Ring, Maker=lambda: None)
+        return name, audit.inspect_public_api(module, manifest["apis"])
+
+    monkeypatch.setattr(audit, "inspect_module", inspect)
+
+    def missing() -> set[str]:
+        report = audit.generate_api_report(tmp_path, ["newlib"], manifest)
+        # Nothing binds Handle, and Maker is a function, so both need a RETURNED_TYPES entry.
+        assert report["uninspected_types"] == ["newlib.Handle", "newlib.Maker"]
+        return {item["name"] for page in report["pages"] for item in page["missing"]}
+
+    dunders = {"newlib.Ring.__len__", "newlib.Ring.__matmul__"}
+    assert missing() == dunders | {"newlib", "newlib.Ring", "newlib.Ring.push", "newlib.Maker"}
+    page = stdlib / "newlib.md"
+    page.write_text("# newlib\n### Ring\n`newlib.Ring()`, `Ring.push(item)`, `newlib.Maker()`\n")
+    assert missing() == dunders
+    page.write_text(page.read_text() + "`Ring.__len__()`, `Ring.__matmul__(other)`\n")
+    assert missing() == set()
+
+
+def test_a_registered_type_without_members_counts_as_inspected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "docs" / "stdlib").mkdir(parents=True)
+    kinds = {
+        "probe": "module",
+        "probe.empty": "class",
+        "probe.absent": "class",
+        "probe.Outer": "class",
+        "probe.Outer.Inner": "class",
+    }
+    manifest = public_manifest(kinds)
+    entries = {
+        "probe.empty": (f"{__name__}.Memberless", "empty"),
+        "probe.absent": (f"{__name__}.NoSuchType", "absent"),
+        "probe.Outer.Inner": (f"{__name__}.Memberless", "Inner"),
+    }
+    monkeypatch.setattr(audit, "RETURNED_TYPES", entries)
+
+    def inspect(name: str) -> tuple[str, dict]:
+        module = ModuleType(name)
+        if name == "probe":
+            vars(module).update(empty=lambda: None, absent=lambda: None)
+        return name, audit.inspect_public_api(module, manifest["apis"])
+
+    monkeypatch.setattr(audit, "inspect_module", inspect)
+    monkeypatch.setattr(audit, "discover_modules", lambda: {"probe"})
+
+    report = audit.generate_api_report(tmp_path, manifest=manifest)
+
+    # Inspecting Inner says nothing about the class it is nested in.
+    assert report["uninspected_types"] == ["probe.Outer", "probe.absent"]
+
+
+def test_uninspected_types_are_the_documented_types_with_no_observed_class() -> None:
+    kinds = {
+        "probe": "module",
+        "probe.Absent": "class",
+        "probe.Returned.close": "method",
+        "probe.Returned.closed": "attribute",
+        "probe.Seen": "class",
+        "probe.Seen.optional": "method",
+        "probe.Empty": "class",
+        "probe.Empty.optional": "method",
+        "probe.Alias": "class",
+        "probe.Alias.optional": "method",
+        "probe.Factory": "class",
+        "probe.opener.close": "method",
+        "probe.function": "function",
+        "probe.data": "attribute",
+        "csv.csvreader.line_num": "attribute",
+        "dbm.gnu.gdbm.sync": "method",
+    }
+    apis = public_manifest(kinds)["apis"]
+    # Name to whether it is a routine: a class, an alias and a factory function each.
+    routines = {
+        "probe.Seen": False,
+        "probe.Seen.present": True,
+        "probe.Empty": False,
+        "probe.Alias": False,
+        "probe.Factory": True,
+        "probe.opener": True,
+        "probe.function": True,
+    }
+    # Both are registered: csvreader was inspected, and gdbm is missing from this build.
+    routines["csv.csvreader.__next__"] = True
+    unresolved = audit.unresolved_documented(apis, set(routines), {"probe", "csv", "dbm"})
+
+    names = audit.uninspected_types(apis, unresolved, routines, set())
+    assert names == [
+        "dbm.gnu.gdbm",
+        "probe.Absent",
+        "probe.Factory",
+        "probe.Returned",
+        "probe.opener",
+    ]
+
+
+def test_a_routine_is_told_from_a_class_and_a_callable_alias() -> None:
+    module = ModuleType("probe")
+    assert callable(typing.Hashable) and not isinstance(typing.Hashable, type)
+    vars(module).update(Seen=Hashable, Alias=typing.Hashable, factory=lambda: None)
+
+    items = audit.inspect_public_api(module, {})["items"]
+
+    routines = {item["name"]: item["routine"] for item in items}
+    assert routines["probe.Seen"] is routines["probe.Alias"] is False
+    assert routines["probe.factory"] is True
+
+
+def test_a_returned_type_belongs_to_its_innermost_documented_module() -> None:
+    apis = audit.load_public_manifest()["apis"]
+
+    assert audit.returned_types("dbm", apis) == []
+    assert [name for name, _ in audit.returned_types("dbm.dumb", apis)] == ["dbm.dumb.dumbdbm"]
+    assert "csv.csvreader.dialect" in dict(audit.returned_types("csv", apis))
+    assert "dbm.dumb.dumbdbm" in dict(audit.returned_types("dbm", {}))
+    assert audit.returned_types("dbm.dumb", {}) == []
+
+
+def test_a_scoped_report_keeps_its_own_uninspected_types(tmp_path: Path) -> None:
+    report = {
+        "pages": [],
+        "needs_classification": [],
+        "unresolved_documented": [],
+        "uninspected_types": ["select.kqueue", "ctypes._CData"],
+    }
+
+    scoped = audit.page_api_report(tmp_path, report, "docs/stdlib/select.md")
+
+    assert scoped["uninspected_types"] == ["select.kqueue"]
 
 
 def test_a_runtime_dunder_is_gated_without_an_inventory_entry(
@@ -1199,7 +1378,6 @@ def test_a_runtime_dunder_is_gated_without_an_inventory_entry(
         return name, audit.inspect_public_api(module, manifest["apis"])
 
     monkeypatch.setattr(audit, "inspect_module", inspect)
-    monkeypatch.setattr(audit, "DUNDER_MODULES", {"probe"})
     manifest = public_manifest({"probe": "module", "probe.Documented": "class"})
 
     report = audit.generate_api_report(tmp_path, ["probe"], manifest)
@@ -1220,7 +1398,6 @@ def test_runtime_dunders_are_not_ranked_without_a_manifest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     (tmp_path / "docs" / "stdlib").mkdir(parents=True)
-    monkeypatch.setattr(audit, "DUNDER_MODULES", {"probe"})
     monkeypatch.setattr(audit, "RETURNED_TYPES", {"probe.made": (f"{__name__}.Hashable", "thing")})
     monkeypatch.setattr(
         audit, "inspect_module", lambda name: (name, audit.inspect_public_api(ModuleType(name), {}))
@@ -1298,15 +1475,22 @@ def test_a_builtin_type_audits_only_the_dunders_it_defines() -> None:
     assert "__add__" not in audit.audited_dunders(bool)
 
 
-def test_a_builtin_type_is_gated_when_named_in_dunder_modules(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(audit, "DUNDER_MODULES", {"builtins.bytearray"})
+def test_every_documented_builtin_type_contributes_its_dunders() -> None:
+    apis = audit.load_public_manifest()["apis"]
     items = audit.inspect_public_api(audit.builtins)["items"]
     dunders = {item["name"] for item in items if item.get("dunder")}
 
-    assert dunders == {f"builtins.bytearray.{name}" for name in audit.audited_dunders(bytearray)}
-    assert not any(name.startswith("builtins.bytes.__") for name in {i["name"] for i in items})
+    documented = {
+        name: cls
+        for name, cls in vars(audit.builtins).items()
+        if isinstance(cls, type) and f"builtins.{name}" in apis
+    }
+    assert {"bytearray", "dict", "list", "str", "type", "BaseException"} <= documented.keys()
+    assert dunders == {
+        f"builtins.{name}.{dunder}"
+        for name, cls in documented.items()
+        for dunder in audit.audited_dunders(cls)
+    }
 
 
 BYTEARRAY_PAGE = Path(__file__).parent.parent / "docs" / "builtins" / "bytearray.md"
@@ -1314,7 +1498,6 @@ BYTEARRAY_PAGE = Path(__file__).parent.parent / "docs" / "builtins" / "bytearray
 
 @pytest.mark.parametrize("dunder", sorted(audit.audited_dunders(bytearray)))
 def test_the_bytearray_page_covers_each_dunder_only_through_its_own_mention(dunder: str) -> None:
-    assert "builtins" in audit.DUNDER_MODULES
     name = f"builtins.bytearray.{dunder}"
     text = BYTEARRAY_PAGE.read_text(encoding="utf-8")
     removed = text.replace(f"`bytearray.{dunder}(", "`removed(")
@@ -1422,7 +1605,6 @@ def test_a_dunder_is_covered_by_its_defining_class_on_its_own_page(
         return name, audit.inspect_public_api(module, manifest["apis"])
 
     monkeypatch.setattr(audit, "inspect_module", inspect)
-    monkeypatch.setattr(audit, "DUNDER_MODULES", {"probe", "other"})
     manifest = public_manifest({"probe": "module", "other": "module", "probe.Child": "class"})
 
     def missing() -> set[str]:

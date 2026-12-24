@@ -64,7 +64,14 @@ minor versions:
 Review the generated diff and run `tests/test_api_manifest.py` and
 `tests/test_audit_public_api.py`. Confirm the audit loads the matching manifest
 on both new support boundaries; a missing manifest leaves classification pending
-and does not establish zero API gaps. Keep historical documentation pages even
+and does not establish zero API gaps.
+
+With the new manifest in place, `make audit` on the new version is the work list
+for its documentation: it reports every undocumented name, the dunder methods of
+new classes and new dunders on existing ones included. Read its "documented
+types not inspected" list too: a type the new version hands out without binding
+it is checked for nothing until it has a `RETURNED_TYPES` entry (see *Dunder
+Methods* in the `documenting-complexity-modules` skill). Keep historical documentation pages even
 when their version's audit manifest is removed.
 
 ## Update CI Boundary Versions

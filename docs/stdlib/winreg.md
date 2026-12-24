@@ -61,9 +61,10 @@ result.
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `PyHKEY.Close()` | O(1) | O(1) | Also run by the `with` statement and when the object is garbage-collected |
+| `PyHKEY.Close()`, `PyHKEY.__exit__()` | O(1) | O(1) | Leaving a `with key:` block closes the handle, and so does collecting the object |
+| `with key:`, `PyHKEY.__enter__()` | O(1) | O(1) | Returns the key itself |
 | `PyHKEY.Detach()` | O(1) | O(1) | Returns the integer handle and stops the object from closing it |
-| `PyHKEY.handle` | O(1) | O(1) | The integer handle, `0` once closed or detached; `int(key)` is the same and `bool(key)` tests it |
+| `PyHKEY.handle`, `int(key)`, `PyHKEY.__int__()`, `bool(key)`, `PyHKEY.__bool__()` | O(1) | O(1) | The integer handle, `0` once closed or detached; `bool()` tests it |
 | `winreg.HKEYType` | O(1) | O(1) | The `PyHKEY` class |
 
 ### Constants and exceptions
