@@ -61,6 +61,21 @@ Measurement scope:
   (3.14+), `_align_` (3.13+), `c_time_t` (3.12+)
   and the complex types (3.14+) are guarded on `sys.version_info` or
   `hasattr`.
+* A call's n term is traced allocation at two sizes 1,000x apart, peaking
+  over the larger size and over 100x the smaller peak: a `c_char_p` and a
+  `c_wchar_p` result of 1,000 and 1,000,000 characters, returned by
+  `strchr()` and `wcschr()`; a `str` of those lengths passed to `wcslen()`
+  without `argtypes`; and an array of those sizes that a `paramflags`
+  prototype over `memset()` creates as its output parameter. A structure of
+  100 and 100,000 bytes passed by value to a callback peaks over 190,000
+  bytes at the larger size, the call's copy and the callback's, and a write
+  to the one received leaves the original alone. A callback given a
+  1,000,000-character buffer as `c_char_p` or `c_wchar_p` builds the string,
+  where `from_param()` of the buffer peaks under 20 KB.
+* `_CFuncPtr.__call__()` returns what the call does. `bool()` is false for a
+  prototype instance built without arguments and true for a callback and a
+  library function; `repr()` is the type name and `id()` of the object; its
+  buffer is `sizeof(c_void_p)` bytes holding the C function's address.
 * `find_library()` is observed, on Linux, to start at least one subprocess
   per call and to start them again on the second call with the same name.
   `dllist()` (3.14+) is asserted to list the C library on Linux.
@@ -101,20 +116,20 @@ Measurement scope:
   round trip of a structure each carry its fields and an instance attribute,
   live at another address, and take a write the original does not see.
   `pickle.dumps()` and `copy.copy()` raise `ValueError` for a pointer,
-  `c_char_p`, `c_wchar_p`, `c_void_p`, `py_object`, a structure with a
+  a function pointer, `c_char_p`, `c_wchar_p`, `c_void_p`, `py_object`, a structure with a
   `c_char_p` field, a union with a `c_void_p` field and an array of
   `c_char_p`. `__setstate__()` on a `c_int` laid over a larger `bytearray`
   keeps the object's address, leaves the four bytes after it zero when given
   four more, keeps an existing attribute and adds the new one; over
   10,000,000 bytes it peaks under 20 KB. `hash()` raises `TypeError` for a
-  simple value, a structure, an array and a pointer; a `c_int` subclass that
+  simple value, a structure, an array, a pointer and a function pointer; a `c_int` subclass that
   defines `__hash__` hashes.
 * `memoryview()` of a simple value, an array, a structure and a union is
   writable, as long as the object, and a write through it is seen at the
   object's address; a view of a 10,000,000-byte array peaks under 20 KB. A
   pointer's view is `sizeof(c_void_p)` bytes holding the target's address.
-  From 3.12, a write through `__buffer__(0)`, on those four and on a
-  pointer, is seen at the object's address; on 3.11, `Structure` has no
+  From 3.12, a write through `__buffer__(0)`, on those four, on a pointer
+  and on a function pointer, is seen at the object's address; on 3.11, `Structure` has no
   `__buffer__` and `memoryview()` still works.
 * `get_errno()` reads the errno a `use_errno=True` call to `close(-1)` left,
   and `set_errno()` returns the previous value.
@@ -133,11 +148,17 @@ Not settled here:
 * That `PyDLL` functions keep the GIL, and `CDLL` functions release it, is
   read from the function flags in Lib/ctypes/__init__.py; no test observes
   the GIL. A `PyDLL` call to `PyErr_SetString` is asserted to raise.
-* The n term of a call for a structure passed or returned by value is read
-  from Modules/_ctypes/callproc.c; only the `str` conversion is measured.
+* The n term of a call for a structure returned by value is read from
+  `GetResult` in Modules/_ctypes/callproc.c. An argument is priced as the
+  value it converts to: `ConvParam` there follows a chain of objects whose
+  `_as_parameter_` is another such object, one step each, and no chain is
+  measured.
 * That a callback costs one Python call per invocation from C is the
   structure of the thunk; the example asserts qsort sorts through it, not how
   many comparisons a particular libc makes.
+* On Windows, a COM method object (a prototype built from a vtable index)
+  has a `repr()` that gives its offset too and is always true
+  (`PyCFuncPtr_repr` and `PyCFuncPtr_bool` in Modules/_ctypes/_ctypes.c).
 * Windows-only rows. The tests for `windll` and `WinDLL` caching,
   `WINFUNCTYPE` caching, `set_last_error`, `WinError` and `FormatError` are
   guarded on `sys.platform == "win32"` and skip on every run this project
@@ -397,6 +418,144 @@ class TestConversionIsPerArgumentPerCall:
 
         with pytest.raises(ctypes.ArgumentError, match="argument 1"):
             function("x")
+
+
+class Small(ctypes.Structure):
+    _fields_ = [("data", ctypes.c_char * 100)]
+
+
+class Large(ctypes.Structure):
+    _fields_ = [("data", ctypes.c_char * 100_000)]
+
+
+class TestACallCopiesWhatItPassesByValue:
+    """`func(*args)` | O(a + n): n is the bytes of a structure passed by value,
+    a string result, or an output parameter the call creates; a callback
+    converts its own arguments the same way."""
+
+    @staticmethod
+    def _assert_grows(small: Callable[[], Any], large: Callable[[], Any], size: int) -> None:
+        small()
+        peaks = [peak_bytes(small), peak_bytes(large)]
+
+        assert peaks[1] > size, f"peaks: {peaks}"
+        assert peaks[1] > 100 * peaks[0], f"1,000x the bytes: {peaks}"
+
+    @POSIX
+    @pytest.mark.parametrize(
+        ("name", "restype", "make"),
+        [
+            ("strchr", ctypes.c_char_p, lambda n: ctypes.create_string_buffer(b"x" * n)),
+            ("wcschr", ctypes.c_wchar_p, lambda n: ctypes.create_unicode_buffer("x" * n)),
+        ],
+    )
+    def test_a_string_result_is_converted(
+        self, name: str, restype: Any, make: Callable[[int], Any]
+    ) -> None:
+        find = libc()[name]
+        find.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        find.restype = restype
+        small, large = make(1_000), make(1_000_000)
+
+        assert find(large, ord("x")) == large.value
+        self._assert_grows(lambda: find(small, ord("x")), lambda: find(large, ord("x")), 1_000_000)
+
+    @POSIX
+    def test_an_untyped_str_argument_is_converted(self) -> None:
+        wcslen = libc()["wcslen"]
+        wcslen.restype = ctypes.c_size_t
+        small, large = "x" * 1_000, "x" * 1_000_000
+
+        assert wcslen(large) == 1_000_000
+        self._assert_grows(lambda: wcslen(small), lambda: wcslen(large), 1_000_000)
+
+    @POSIX
+    def test_an_output_parameter_is_created_by_the_call(self) -> None:
+        def call(size: int) -> Callable[[], Any]:
+            kind = ctypes.c_char * size
+            prototype = ctypes.CFUNCTYPE(
+                ctypes.c_void_p, ctypes.POINTER(kind), ctypes.c_int, ctypes.c_size_t
+            )
+            memset = prototype(("memset", libc()), ((2, "out"), (1, "byte"), (1, "count")))
+            created = memset(ord("z"), 3)
+            assert isinstance(created, kind)
+            assert created.raw[:4] == b"zzz\x00"
+            assert memset(ord("z"), 3) is not created
+            return lambda: memset(ord("z"), 3)
+
+        self._assert_grows(call(1_000), call(1_000_000), 1_000_000)
+
+    @pytest.mark.parametrize(
+        ("kind", "make"),
+        [
+            (ctypes.c_char_p, lambda n: ctypes.create_string_buffer(b"x" * n)),
+            (ctypes.c_wchar_p, lambda n: ctypes.create_unicode_buffer("x" * n)),
+        ],
+    )
+    def test_a_callback_converts_a_string_argument(
+        self, kind: Any, make: Callable[[int], Any]
+    ) -> None:
+        buffer = make(1_000_000)
+        received: list[Any] = []
+        callback = ctypes.CFUNCTYPE(None, kind)(received.append)
+
+        shared = peak_bytes(lambda: kind.from_param(buffer))
+        peak = peak_bytes(lambda: callback(buffer))
+
+        assert received == [buffer.value]
+        assert shared < 20_000, f"from_param(buffer) peaked at {shared}"
+        assert peak > 1_000_000, f"the callback peaked at {peak}"
+
+    def test_the_call_and_the_callback_each_copy_a_structure(self) -> None:
+        peaks = []
+        for kind in (Small, Large):
+            received: list[Any] = []
+            callback = ctypes.CFUNCTYPE(None, kind)(received.append)
+            value = kind(b"abc")
+            callback(value)
+            received.clear()
+            peaks.append(peak_bytes(lambda f=callback, v=value: f(v)))
+            assert received[0].data == b"abc"
+            received[0].data = b"xyz"
+            assert value.data == b"abc"
+
+        assert peaks[1] > 190_000, f"two copies of 100,000 bytes peaked at {peaks[1]}"
+        assert peaks[1] > 100 * peaks[0], f"1,000x the bytes: {peaks}"
+
+
+class TestFunctionPointerDunders:
+    """`_CFuncPtr.__call__`, `__bool__`, `__repr__` and its buffer."""
+
+    def test_call_is_the_call(self) -> None:
+        function = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int)(lambda x: x + 1)
+
+        assert function.__call__(2) == function(2) == 3
+
+    def test_bool_is_a_null_check(self) -> None:
+        prototype = ctypes.CFUNCTYPE(ctypes.c_int)
+
+        assert prototype(lambda: 0)
+        assert not prototype()
+
+    @POSIX
+    def test_a_library_function_is_true(self) -> None:
+        assert libc().labs
+
+    def test_the_repr_gives_the_type_and_the_object_address(self) -> None:
+        function = ctypes.CFUNCTYPE(ctypes.c_int)(lambda: 0)
+        shown = re.fullmatch(r"<CFunctionType object at (?:0x)?([0-9A-Fa-f]+)>", repr(function))
+
+        assert shown is not None, repr(function)
+        assert int(shown[1], 16) == id(function)
+        assert id(function) != ctypes.cast(function, ctypes.c_void_p).value
+
+    def test_the_view_is_the_pointer_not_the_function(self) -> None:
+        function = ctypes.CFUNCTYPE(ctypes.c_int)(lambda: 0)
+        view = memoryview(function)
+
+        address = ctypes.cast(function, ctypes.c_void_p).value
+        assert view.nbytes == ctypes.sizeof(ctypes.c_void_p)
+        assert int.from_bytes(view.tobytes(), sys.byteorder) == address
 
 
 class TestPrototypeCaching:
@@ -1351,6 +1510,7 @@ class HolderUnion(ctypes.Union):
 
 ADDRESS_HOLDERS: list[Callable[[], Any]] = [
     lambda: ctypes.pointer(ctypes.c_int(1)),
+    lambda: ctypes.CFUNCTYPE(ctypes.c_int)(lambda: 0),
     lambda: ctypes.c_char_p(b"abc"),
     lambda: ctypes.c_wchar_p("abc"),
     lambda: ctypes.c_void_p(1),
@@ -1432,7 +1592,13 @@ class TestCopyingAndPickling:
 
     @pytest.mark.parametrize(
         "build",
-        [ctypes.c_int, Point, lambda: (ctypes.c_int * 2)(), lambda: ctypes.pointer(ctypes.c_int())],
+        [
+            ctypes.c_int,
+            Point,
+            lambda: (ctypes.c_int * 2)(),
+            lambda: ctypes.pointer(ctypes.c_int()),
+            lambda: ctypes.CFUNCTYPE(ctypes.c_int)(),
+        ],
     )
     def test_no_instance_is_hashable(self, build: Callable[[], Any]) -> None:
         with pytest.raises(TypeError, match="unhashable"):
@@ -1496,7 +1662,14 @@ class TestBufferExport:
         assert peak < 20_000, f"a view of 10 MB peaked at {peak}"
 
     @pytest.mark.skipif(sys.version_info < (3, 12), reason="added in 3.12")
-    @pytest.mark.parametrize("build", [*BUFFER_EXPORTERS, lambda: ctypes.pointer(ctypes.c_int())])
+    @pytest.mark.parametrize(
+        "build",
+        [
+            *BUFFER_EXPORTERS,
+            lambda: ctypes.pointer(ctypes.c_int()),
+            lambda: ctypes.CFUNCTYPE(ctypes.c_int)(),
+        ],
+    )
     def test_buffer_returns_a_shared_writable_view(self, build: Callable[[], Any]) -> None:
         instance = build()
 

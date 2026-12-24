@@ -11,10 +11,11 @@ structure, slice or NUL-terminated string - and an array's element count is prop
 `f` is the fields in a `Structure` or `Union`'s `_fields_`, `a` is the arguments of one foreign
 call or prototype, and `d` is the shared libraries loaded in the process. Names - of libraries,
 symbols, types and fields - count as O(1). Wherever a `c_char_p` or `c_wchar_p` is read - `.value`,
-a field, an element, `ptr[i]` - its string is converted to `bytes` or `str`, and wherever a `str`
-is stored as `c_wchar_p` it is converted into a new buffer: either is O(n) in that string. The work
-inside the C function a call reaches, and the dynamic loader's work in `dlopen()` and symbol
-lookup, belong to the library and the platform: every bound here is the part `ctypes` adds.
+a field, an element, `ptr[i]`, a call's result, a callback's argument - its string is converted to
+`bytes` or `str`, and wherever a `str` is stored as `c_wchar_p` it is converted into a new buffer:
+either is O(n) in that string. The work inside the C function a call reaches, and the dynamic
+loader's work in `dlopen()` and symbol lookup, belong to the library and the platform: every bound
+here is the part `ctypes` adds.
 
 ## Complexity Reference
 
@@ -42,13 +43,15 @@ lookup, belong to the library and the platform: every bound here is the part `ct
 |-----------|------|-------|-------|
 | `lib.name`, `CDLL.__getattr__()` | O(1) | O(1) | The first access looks the symbol up and caches the function on the library; later ones are an attribute read |
 | `lib['name']`, `CDLL.__getitem__()` | O(1) | O(1) | Looks the symbol up and builds a new function object on every access |
-| Calling a foreign function | O(a + n) | O(a + n) | Converts each argument and the result, plus the C function's own cost. n = the bytes of any structure passed or returned by value, or of a `str` converted for a `c_wchar_p`; scalars and pointers are O(1) each. `CDLL` functions release the GIL while C runs |
+| `func(*args)`, `_CFuncPtr.__call__()` | O(a + n) | O(a + n) | Converts each argument and the result, plus the C function's own cost. n = the bytes of any structure passed or returned by value, of a `str` argument, of a `c_char_p` or `c_wchar_p` result, and of each output parameter the call creates; other scalars and pointers are O(1) each. `CDLL` functions release the GIL while C runs |
 | `_CFuncPtr.argtypes` | O(a) | O(a) | Setting it checks every type; each type's `from_param()` then runs on its argument at every call |
 | `_CFuncPtr.restype` | O(1) | O(1) | Converts the C return value; `None` means `void` |
 | `_CFuncPtr.errcheck` | O(1) | O(1) | Called once per call with the result, the function and the arguments; its own cost is added to every call |
+| `bool(func)`, `_CFuncPtr.__bool__()` | O(1) | O(1) | False for a NULL function pointer |
+| `repr(func)`, `_CFuncPtr.__repr__()` | O(1) | O(1) | The type and the Python object's address, not the C function's name or address |
 | `ctypes.CFUNCTYPE(restype, *argtypes, use_errno=False, use_last_error=False)` | O(a) | O(a) | Cached by result type, argument types and flags: the same signature returns the same class |
 | `ctypes.PYFUNCTYPE(restype, *argtypes)` | O(a) | O(a) | Builds a new class on every call |
-| `prototype(callable)` | O(a) | O(a) | A C function pointer that calls back into Python; each call from C costs one Python call plus O(a) conversion |
+| `prototype(callable)` | O(a) | O(a) | A C function pointer that calls back into Python; each call from C costs one Python call plus O(a + n) conversion, n counting structures passed by value and strings |
 | `ctypes.ArgumentError` | O(1) | O(1) | Raised when an argument cannot be converted |
 
 ### Simple types
@@ -133,8 +136,8 @@ lookup, belong to the library and the platform: every bound here is the part `ct
 | `_CData.in_dll(library, name)` | O(1) | O(1) | Plus a symbol lookup; shares the library's variable |
 | `_CData.from_param(obj)` | O(1) | O(1) | The per-argument conversion `argtypes` runs; O(n) for a `str` passed as `c_wchar_p` |
 | `_CData._b_base_`, `_CData._b_needsfree_`, `_CData._objects` | O(1) | O(1) | The owning object, whether this one owns its memory, and the objects kept alive |
-| `memoryview(obj)`, `_SimpleCData.__buffer__()`, `Array.__buffer__()`, `Structure.__buffer__()`, `Union.__buffer__()`, `_Pointer.__buffer__()` | O(1) | O(1) | A writable view sharing the object's n bytes; a pointer's view covers the pointer itself, not its target. The `__buffer__` methods are Python 3.12+; `memoryview()` works on every version |
-| `copy.copy(obj)`, `pickle.dumps(obj)`, `_CData.__reduce__()` | O(n) | O(n) | Copies the n bytes; an instance `__dict__` goes with them, its entries copied or pickled as any dict's are. Raises `ValueError` for a pointer, `c_char_p`, `c_wchar_p`, `c_void_p` or `py_object`, and for any structure, union or array holding one |
+| `memoryview(obj)`, `_SimpleCData.__buffer__()`, `Array.__buffer__()`, `Structure.__buffer__()`, `Union.__buffer__()`, `_Pointer.__buffer__()`, `_CFuncPtr.__buffer__()` | O(1) | O(1) | A writable view sharing the object's n bytes; the view of a pointer or function pointer covers the pointer itself, not its target. The `__buffer__` methods are Python 3.12+; `memoryview()` works on every version |
+| `copy.copy(obj)`, `pickle.dumps(obj)`, `_CData.__reduce__()` | O(n) | O(n) | Copies the n bytes; an instance `__dict__` goes with them, its entries copied or pickled as any dict's are. Raises `ValueError` for a pointer, function pointer, `c_char_p`, `c_wchar_p`, `c_void_p` or `py_object`, and for any structure, union or array holding one |
 | `_CData.__setstate__(dict, data)` | O(n) | O(1) | Copies `data` over the object's bytes, at most its size, and merges `dict` into its `__dict__`, O(1) per entry |
 | `hash(obj)`, `_CData.__hash__()` | O(1) | O(1) | Raises `TypeError`: C data instances are mutable, so by default they cannot be dict keys or set members |
 | `_CData.__ctypes_from_outparam__()` | O(1) | O(1) | Returns the object itself, which is what a call returns for an output parameter of a structure, array or pointer type |
@@ -238,7 +241,7 @@ else:
 ### Callbacks
 
 A prototype wrapping a Python function gives C a function pointer. Every time C calls it, that is
-a Python call and an O(a) conversion, so a C routine that calls back k times costs k Python calls
+a Python call and an O(a + n) conversion, so a C routine that calls back k times costs k Python calls
 on top of its own work. `CFUNCTYPE()` caches the prototype class, but not the callback: keep a
 reference to the callback for as long as C may call it.
 
