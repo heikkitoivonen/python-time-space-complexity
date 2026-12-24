@@ -538,6 +538,12 @@ DUNDER_MODULES = {
     "tracemalloc",
     "tty",
     "turtle",
+    "urllib",
+    "urllib.error",
+    "urllib.parse",
+    "urllib.request",
+    "urllib.response",
+    "urllib.robotparser",
     "builtins",
 }
 # A class's own row prices its construction, and __annotate__ is annotation metadata.

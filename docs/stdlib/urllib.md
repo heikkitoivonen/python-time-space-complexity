@@ -10,10 +10,10 @@ arrived and leaves the body to be read.
 header value - and `b` is the bytes of a response body that are read. `f` is the fields in a query
 string, `m` the headers on a request, `h` the handlers in an opener, `c` the cookies in a cookie
 jar, `u` the URIs stored in a password manager, `p` the entries in a proxy mapping, `e` the
-environment variables and `k` the temporary files `urlretrieve()` has left. For `robots.txt`, `s`
-is the file's size, `g` its user-agent groups, each priced as naming a few agents, and `r` the rules
-in the group that applies. Looking
-up a header name, a user-agent name or a cache key is priced at O(1). Network and file system waits
+environment variables and `k` the temporary files left by `urlretrieve()`, or by one `URLopener`.
+For `robots.txt`, `s` is the file's size, `g` its user-agent groups, each priced as naming a few
+agents, and `r` the rules in the group that applies. Looking up a header name, a user-agent name or
+a cache key, and the `repr()` of an open stream, are priced at O(1). Network and file system waits
 are outside the bounds and appear as "+ round trip" where an operation makes one.
 
 ## Complexity Reference
@@ -41,6 +41,12 @@ are outside the bounds and appear as "+ round trip" where an operation makes one
 | `SplitResult.geturl()`, and the same method on every result type | O(n) | O(n) | Rebuilds the URL on each call |
 | `SplitResult.hostname`, `SplitResult.port`, `SplitResult.username`, `SplitResult.password` | O(n) | O(n) | n = `netloc` length; worked out again on every access |
 | `SplitResult.encode(encoding='ascii', errors='strict')`, `SplitResultBytes.decode(encoding='ascii', errors='strict')` | O(n) | O(n) | Converts every field |
+| `repr(parts)`, `SplitResult.__repr__()`, `ParseResult.__repr__()`, `DefragResult.__repr__()`, `SplitResultBytes.__repr__()`, `ParseResultBytes.__repr__()`, `DefragResultBytes.__repr__()` | O(n) | O(n) | Every field in full |
+| `parts._replace(**fields)`, `copy.replace(parts, **fields)`, `SplitResult.__replace__(**fields)`, `ParseResult.__replace__(**fields)`, `DefragResult.__replace__(**fields)`, `SplitResultBytes.__replace__(**fields)`, `ParseResultBytes.__replace__(**fields)`, `DefragResultBytes.__replace__(**fields)` | O(1) | O(1) | A new result sharing each field not replaced. `copy.replace()` and `__replace__()` are Python 3.13+ |
+| `copy.copy(parts)`, `SplitResult.__copy__()`, `ParseResult.__copy__()`, `DefragResult.__copy__()`, `copy.deepcopy(parts)`, `SplitResult.__deepcopy__(memo)`, `ParseResult.__deepcopy__(memo)`, `DefragResult.__deepcopy__(memo)`, and the same on the bytes types | O(1) | O(1) | From Python 3.15, which added both methods, the result itself; before, a new result sharing every field |
+| `SplitResult.__getnewargs__()`, `ParseResult.__getnewargs__()`, `DefragResult.__getnewargs__()`, `SplitResultBytes.__getnewargs__()`, `ParseResultBytes.__getnewargs__()`, `DefragResultBytes.__getnewargs__()` | O(1) | O(1) | The fields as a plain tuple, from which `pickle` rebuilds the result |
+| `SplitResult.__getstate__()`, `ParseResult.__getstate__()`, `DefragResult.__getstate__()`, and the same on the bytes types | O(1) | O(1) | Python 3.15+; holds the `missing_as_none=True` setting of the parse, and is `None` without it. On 3.15.0 to 3.15.3 a result built directly, or unpickled without that setting, raises `TypeError` instead, so it cannot be pickled |
+| `SplitResult[str]`, `SplitResult.__class_getitem__(str)`, `SplitResultBytes.__class_getitem__(str)`, `ParseResult.__class_getitem__(str)`, `ParseResultBytes.__class_getitem__(str)` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
 
 ### urllib.request
 
@@ -81,6 +87,7 @@ are outside the bounds and appear as "+ round trip" where an operation makes one
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `urllib.request.BaseHandler`, `BaseHandler.add_parent(director)`, `BaseHandler.close()`, `BaseHandler.parent` | O(1) | O(1) | |
+| `handler < other`, `BaseHandler.__lt__(other)` | O(1) | O(1) | Compares `handler_order`, which is how `add_handler()` places a handler; true when `other` has no `handler_order` |
 | `BaseHandler.default_open(req)`, `BaseHandler.unknown_open(req)`, `BaseHandler.http_error_default(req, fp, code, msg, hdrs)` | O(1) | O(1) | Hooks a subclass may define; `OpenerDirector` calls them, and what they do is the subclass's cost |
 | `urllib.request.HTTPHandler`, `urllib.request.HTTPSHandler`, `urllib.request.FileHandler`, `urllib.request.DataHandler`, `urllib.request.FTPHandler`, `urllib.request.CacheFTPHandler`, `urllib.request.UnknownHandler` | O(1) | O(1) | Construction |
 | `HTTPHandler.http_open(req)`, `HTTPSHandler.https_open(req)` | O(n + m) + round trip | O(n + m) | Sends the request and reads the status line and headers; the body stays unread |
@@ -131,6 +138,7 @@ Python 3.13 and earlier only; both classes were removed in 3.14.
 | `URLopener.retrieve(url, filename=None, reporthook=None, data=None)` | O(n + b) + round trip | O(n) | Copies in fixed-size blocks; a local file with no `filename` returns its own path |
 | `URLopener.open_unknown(fullurl, data=None)` | O(n) | O(n) | Raises `OSError` |
 | `URLopener.version` | O(1) | O(1) | The `User-Agent` value it sends |
+| `URLopener.__del__()`, `FancyURLopener.__del__()` | O(k) | O(1) | Deletes the temporary files its own `retrieve()` left |
 | `FancyURLopener.prompt_user_passwd(host, realm)` | O(1) + user input | O(1) | Prompts on the terminal |
 
 ### addinfourl
@@ -140,15 +148,22 @@ Python 3.13 and earlier only; both classes were removed in 3.14.
 | `urllib.response.addinfourl(fp, headers, url, code=None)` | O(1) | O(1) | Wraps an open stream; nothing is buffered |
 | `addinfourl.url`, `addinfourl.status`, `addinfourl.headers`, `addinfourl.code`, `addinfourl.geturl()`, `addinfourl.getcode()`, `addinfourl.info()` | O(1) | O(1) | The last four are older spellings of the first three |
 | Reading a response: `read(size=-1)`, iterating its lines | O(b) | O(b) | `read(size)` bounds both by `size`; each line is held whole, however long |
-| `urllib.response.addbase`, `urllib.response.addinfo`, `urllib.response.addclosehook` | O(1) | O(1) | Undocumented bases of `addinfourl`; `addclosehook` runs one callback on close |
+| Any attribute the response lacks, `addinfourl.__getattr__(name)` | O(1) | O(1) | Looked up on the wrapped stream, which is where `read` comes from |
+| `iter(response)`, `addinfourl.__iter__()` | O(1) | O(1) | A new generator over the stream's lines, from its current position. The response is not an iterator: `next(response)` raises `TypeError`, unlike on the [`HTTPResponse`](http.md#httpresponse) that opening an `http:` URL returns |
+| `with response:`, `addinfourl.__enter__()`, `addinfourl.__exit__(type, value, traceback)` | O(1) | O(1) | Enters as the response itself, or raises `ValueError` once it is closed; leaving closes the stream and does not read the rest of the body, also when the block raises. Closing an `ftp:` response also waits for the server's final reply |
+| `repr(response)`, `addinfourl.__repr__()` | O(1) | O(1) | Shows the wrapped stream's `repr()`, not the URL, status or body |
+| `urllib.response.addbase`, `urllib.response.addinfo`, `urllib.response.addclosehook` | O(1) | O(1) | Undocumented; `addinfourl` derives from `addbase` and `addinfo`, and `addclosehook` runs one callback on close |
 
 ### URLError, HTTPError and ContentTooShortError
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `urllib.error.URLError(reason)`, `URLError.reason` | O(1) | O(1) | A subclass of `OSError` |
-| `urllib.error.HTTPError(url, code, msg, hdrs, fp)`, `HTTPError.code`, `HTTPError.reason`, `HTTPError.headers`, `HTTPError.url`, `HTTPError.fp` | O(1) | O(1) | Also a response: reading its body is O(b) |
+| `urllib.error.HTTPError(url, code, msg, hdrs, fp)` | O(n) | O(n) | n = the reason, `msg`; O(1) before Python 3.14. Also a response: reading its body is O(b) |
+| `HTTPError.code`, `HTTPError.reason`, `HTTPError.headers`, `HTTPError.url`, `HTTPError.fp` | O(1) | O(1) | |
 | `urllib.error.ContentTooShortError(msg, content)`, `ContentTooShortError.content` | O(1) | O(1) | `urlretrieve()` raises it when fewer bytes arrive than `Content-Length` promised |
+| `str(error)`, `URLError.__str__()`, `HTTPError.__str__()`, `repr(http_error)`, `HTTPError.__repr__()` | O(n) | O(n) | The reason, with the code before it for an `HTTPError`; neither the URL nor the body |
+| `iter(http_error)`, `HTTPError.__iter__()`, `with http_error:`, `HTTPError.__enter__()`, `HTTPError.__exit__(type, value, traceback)`, `HTTPError.__getattr__(name)` | O(1) | O(1) | Inherited from [`addinfourl`](#addinfourl), so a `with` block closes the response |
 
 ### RobotFileParser
 
@@ -161,6 +176,7 @@ Python 3.13 and earlier only; both classes were removed in 3.14.
 | `RobotFileParser.crawl_delay(useragent)`, `RobotFileParser.request_rate(useragent)` | O(g) | O(1) | `None` until the file has been read, or when the group sets no value |
 | `RobotFileParser.site_maps()` | O(1) | O(1) | The stored list itself, or `None` when there is none |
 | `RobotFileParser.mtime()`, `RobotFileParser.modified()` | O(1) | O(1) | When the file was last read or parsed; `modified()` sets it to now |
+| `str(robots)`, `RobotFileParser.__str__()` | O(s) | O(s) | The parsed groups, without comments or `Sitemap` lines; rebuilt on every call |
 
 ## Parsing URLs
 
