@@ -14,8 +14,8 @@ turn the collector off and say so.
 Measurement scope:
 
 * `ref(obj)` without a callback is the same object on every call, and with a
-  callback a new one each call, each adding one to `getweakrefcount()`. A
-  plain `ref()` costs under 3x as much with 100,000 callback references on the
+  callback a new one each call, each adding one to `getweakrefcount()`. One of
+  each together cost under 3x as much with 100,000 callback references on the
   object as with 10. `int`, `str`, `tuple`, `list` and `object()` instances
   raise `TypeError`. `r()` is the referent, then `None` after the referent is
   collected; `__callback__` is the callback or `None`; `weakref.ref` is
@@ -24,10 +24,22 @@ Measurement scope:
   `__hash__` called once over three `hash(r)` calls; a reference whose referent
   died unhashed raises `TypeError`, and one hashed first keeps its hash. `==`
   calls the referents' `__eq__` while both live and is identity once one has
-  been collected.
+  been collected. `<`, `<=`, `>` and `>=` raise `TypeError` for references to
+  objects that define all four. `repr()` of a live reference names the type and
+  address, with the referent's `__repr__` not called, and of a dead one says
+  `dead`.
 * `proxy(obj)` is shared the same way; attribute access, a call and `len()`
   are forwarded; a callable referent gets `CallableProxyType`; both proxy
   types are in `ProxyTypes`; a collected referent raises `ReferenceError`.
+* Every forwarded dunder the page names is driven through the operator or
+  builtin that reaches it, on both proxy types, against a referent that records
+  the call: the method reached is the referent's, once, with the referent as
+  `self`, and a proxy given as the other operand arrives as its referent. The
+  same operation raises `ReferenceError` once the referent is collected. `p +=
+  x` binds the name to the referent. `bytes()` and `reversed()` give the result
+  of the referent's method on a `ProxyType` alone. `repr()` does not call the
+  referent's, `hash()` raises for a hashable referent, and `with`, `round()`
+  and `format()` with a spec raise for a referent that supports all three.
 * `getweakrefcount()` over 100,000 references costs more than 50x what it
   does over 100 (linear predicts 1,000x, a stored count 1x). `getweakrefs()`
   returns a new list of every reference and proxy.
@@ -49,30 +61,54 @@ Measurement scope:
 * `copy()` shares keys and values; `deepcopy()` copies the values of a
   `WeakKeyDictionary` and the keys of a `WeakValueDictionary` and shares the
   other side. `|` returns a new dictionary with both operands' entries.
-  `keyrefs()` and `valuerefs()` return one live reference per entry.
+  `keyrefs()` and `valuerefs()` return one live reference per entry. A `dict`
+  on the left of `|` gives a weak dictionary; `|=` takes pairs and `|` refuses
+  them. `d == other` between 3 and 1,000 entries, either way round, takes every
+  item of both before it answers, and between 1 and 100,000 it peaks above 1 MB.
+  `clear()` costs under 30x as much at 100,000 entries as at 10,000 (linear
+  predicts 10x, a quadratic 100x).
 * Iteration: on 3.14+ the traced peak of taking the first item from each
   container of 100,000 entries exceeds 1 MB; before 3.14 it stays under
   20 KB. Adding or removing an entry inside the loop raises `RuntimeError`
   before 3.14; from 3.14 it does not, and the loop visits exactly the five
-  entries it started with, compared by identity, for all three containers. An entry whose object is collected
-  mid-loop is skipped without an error on every version.
+  entries it started with, compared by identity, for all three containers. An
+  entry whose object is collected mid-loop is skipped without an error on every
+  version, except that `itervaluerefs()` yields its dead reference. A
+  `WeakValueDictionary` lookup after such a death raises `RuntimeError` at the
+  next item before 3.14 and does not from 3.14.
 * `WeakSet`: `s & other` with `other` at 100 items costs under 3x as much for
-  `s` at 100,000 as at 100; `s | other` and `s &= other` cost more than 30x
-  as much over the same step in `s`; `s.issubset(other)` with `s` at 10 costs
-  more than 30x as much for `other` at 100,000 as at 100, with the members of
-  `s` last in `other`; placed first, on 3.12+ it costs under 3x as much, as
-  the walk stops once all are found. `s -= other` over a `WeakSet` of 100,000
-  peaks above 1 MB on 3.14+ and under 20 KB before; over a list of 100,000 it
-  stays under 20 KB on every version.
+  `s` at 100,000 as at 100; `s | other` and `s &= other` cost more than 30x as
+  much over the same step in `s`; `s.issubset(other)` with `s` at 10 costs more
+  than 30x as much for `other` at 100,000 as at 100, with the members of `s`
+  last in `other`; placed first, on 3.12+ it costs under 3x as much, as the
+  walk stops once all are found. `s -= other` over any of the three weak
+  containers at 100,000 entries with 10 elements in `s` peaks above 1 MB on
+  3.14+ and under 20 KB before; over a list of 100,000 it stays under 20 KB on
+  every version. Removing 70,000 of the 100,000 elements of `s`, given as a
+  list, peaks above 1 MB as the set is rebuilt. Each comparison with `other` at
+  100 items costs under 20x as much for `s` at 100,000 as at 100 (a walk of `s`
+  predicts 1,000x), and more than 30x as much for `other` at 100,000 as at 100.
+  `s >= other` over 100,000 items peaks under 20 KB for a list, and for the
+  three weak containers above 1 MB on 3.14+ and under 20 KB before; `s <
+  other`, `s > other` and `s == other` peak above 1 MB over 100,000. `==`
+  against a `set` of the same elements is `False`; a `set` on the left of `|`,
+  `&`, `-` and `^` raises. `copy.copy(s)` shares additions and removals with
+  `s` in both directions, `s.copy()` shares neither, an element that dies after
+  `s` stays in the `copy.copy()`, and pickling fails. An element kept by `s &=
+  other` stays counted by `len(s)` after it dies, and one kept by `s & other`
+  does not. `repr(s)` lists one reference per element without calling an
+  element's `__repr__`.
 * `WeakMethod` returns an equal but new bound method per call, `None` once the
   instance is collected, and calls its callback once; a plain `ref` to a
-  bound method is dead after `gc.collect()`.
+  bound method is dead after `gc.collect()`. Two are equal when instance and
+  function both are, and compare by identity once the instance or the function
+  alone is collected; all methods of one instance have the instance's hash.
 * `finalize` runs once whether triggered by death or a call, returns `None`
   after that, and runs on death with no reference kept to it; one whose
   function is a bound method of its object keeps the object alive through
   `gc.collect()` until it is called. `peek()` and `detach()` return the
-  documented tuple, and at interpreter exit the live ones with `atexit` set
-  run newest first, in a subprocess.
+  documented tuple, `repr()` does not call the object's, and at interpreter
+  exit the live ones with `atexit` set run newest first, in a subprocess.
 * Every fenced Python block runs in its own subprocess, and a mutated
   assertion in one of them is asserted to fail.
 
@@ -89,12 +125,23 @@ Not settled here:
   `PyObject_ClearWeakRefs` builds of the callback references; only the time
   is measured. That an entry's removal on its object's death is O(1) is read
   from the removal callbacks in Lib/weakref.py and Lib/_weakrefset.py.
-* The constructors, `update()`, `|=` and `|` of all three containers, and
-  `-=`, `^=`, `s - other`, `s ^ other`, the comparison operators other than
-  `issubset()`, and `isdisjoint()` are read from Lib/weakref.py,
-  Lib/_weakrefset.py and Objects/setobject.c and asserted only by result,
-  not timed. `issubset()` is varied in m only, and `&`, `|` and `&=` in n
-  only.
+* The constructors, `update()` and `|=` of all three containers, `|` of the
+  dictionaries, and `-=`, `^=`, `s - other`, `s ^ other` and `isdisjoint()` are
+  read from Lib/weakref.py, Lib/_weakrefset.py and Objects/setobject.c and
+  asserted only by result, not timed; the space of `-=` is measured. `&`, `|`
+  and `&=` are varied in n only.
+* Before 3.14 a container queues the entries that die while an iterator over it
+  is open. The operation that later clears the queue pays for the deaths, which
+  the amortized bounds cover; they do not cover `len()` of a
+  `WeakKeyDictionary`, which rescans the queue after each deletion made while
+  that iterator is still open.
+* `copy.deepcopy()` of a `WeakSet` is not on the page: `WeakSet.__reduce__`
+  hands it the elements and the storage both, and it ends with the original
+  elements, whose deaths it is not told of.
+* The names in a `repr()` are O(1) in the cost model: a type's name, and the
+  `__name__` a reference to a function or class adds.
+* The number of arguments given to a finalizer is not varied; it is O(1) in the
+  cost model.
 * When CPython frees an object is interpreter behaviour, not the module's:
   the tests pin it on the interpreter they run on.
 * `weakref.KeyedRef`, the reference type a `WeakValueDictionary` stores, is
@@ -107,14 +154,18 @@ from __future__ import annotations
 
 import copy
 import gc
+import operator
 import pathlib
+import pickle
 import re
 import subprocess
 import sys
 import textwrap
 import time
 import tracemalloc
+import types
 import weakref
+from array import array
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -190,6 +241,16 @@ class Value:
     def __eq__(self, other: object) -> bool:
         Value.compares += 1
         return isinstance(other, Value) and other.key == self.key
+
+
+class Loud:
+    """Fails the test if anything calls its `__repr__`."""
+
+    def method(self) -> None:
+        """Something to bind."""
+
+    def __repr__(self) -> str:
+        raise AssertionError("the referent's __repr__ was called")
 
 
 @pytest.fixture
@@ -320,6 +381,63 @@ class TestHashingAndEquality:
         assert left_ref == left_ref
         assert Value.compares == 1
 
+    @pytest.mark.parametrize("compare", [operator.lt, operator.le, operator.gt, operator.ge])
+    def test_references_have_no_order(self, compare: Callable[[Any, Any], Any]) -> None:
+        class Ordered:
+            def _yes(self, other: object) -> bool:
+                return True
+
+            __lt__ = __le__ = __gt__ = __ge__ = _yes
+
+        left, right = Ordered(), Ordered()
+
+        assert compare(left, right) is True
+        with pytest.raises(TypeError, match="not supported between instances"):
+            compare(weakref.ref(left), weakref.ref(right))
+        with pytest.raises(TypeError, match="not supported between instances"):
+            compare(weakref.WeakMethod(left._yes), weakref.WeakMethod(right._yes))
+
+
+class TestReprsAndAnnotations:
+    """`repr()` of a reference, a proxy and a finalizer names the referent's
+    type and never calls its `__repr__`; subscripting gives an alias."""
+
+    def test_the_referent_is_named_and_not_asked(self) -> None:
+        subject = Loud()
+        holders = [
+            weakref.ref(subject),
+            weakref.proxy(subject),
+            weakref.WeakMethod(subject.method),
+            weakref.finalize(subject, ignore, None),
+        ]
+
+        for holder in holders:
+            assert "Loud" in repr(holder)
+            assert f"{id(subject):x}" in repr(holder)
+
+        del subject
+        gc.collect()
+
+        reference, view, method, finalizer = (repr(holder) for holder in holders)
+        assert "dead" in reference and "dead" in method and "dead" in finalizer
+        assert "Loud" not in view and "weakproxy" in view
+
+    @pytest.mark.parametrize(
+        "generic",
+        [
+            weakref.ref,
+            weakref.WeakMethod,
+            weakref.WeakKeyDictionary,
+            weakref.WeakValueDictionary,
+            weakref.WeakSet,
+        ],
+    )
+    def test_subscripting_gives_a_generic_alias(self, generic: Any) -> None:
+        alias = generic[int]
+
+        assert type(alias) is types.GenericAlias
+        assert alias.__origin__ is generic
+
 
 class Account:
     def __init__(self) -> None:
@@ -368,6 +486,267 @@ class TestProxies:
 
         with pytest.raises(ReferenceError, match="no longer exists"):
             view.balance  # noqa: B018
+
+
+class Recorder:
+    """Records each special method called on it, with `self` and the operands."""
+
+    calls: list[tuple[str, object, tuple[object, ...]]] = []
+
+
+def _recording(name: str, result: Callable[[Any], Any]) -> Callable[..., Any]:
+    def method(self: Any, *operands: object) -> Any:
+        Recorder.calls.append((name, self, operands))
+        return result(self)
+
+    return method
+
+
+ARITHMETIC: dict[str, Callable[[Any, Any], Any]] = {
+    "add": operator.add,
+    "sub": operator.sub,
+    "mul": operator.mul,
+    "matmul": operator.matmul,
+    "truediv": operator.truediv,
+    "floordiv": operator.floordiv,
+    "mod": operator.mod,
+    "divmod": divmod,
+    "pow": pow,
+    "lshift": operator.lshift,
+    "rshift": operator.rshift,
+    "and": operator.and_,
+    "or": operator.or_,
+    "xor": operator.xor,
+}
+COMPARISONS: dict[str, Callable[[Any, Any], Any]] = {
+    f"__{name}__": getattr(operator, name) for name in ("eq", "ne", "lt", "le", "gt", "ge")
+}
+IN_PLACE: dict[str, Callable[[Any, Any], Any]] = {
+    f"__i{name}__": getattr(operator, f"__i{name}__") for name in ARITHMETIC if name != "divmod"
+}
+FORWARD = {f"__{name}__": function for name, function in ARITHMETIC.items()} | COMPARISONS
+REFLECTED: dict[str, Callable[[Any, Any], Any]] = {
+    f"__r{name}__": function for name, function in ARITHMETIC.items()
+}
+
+
+def _delete(name: str) -> Callable[[Any], None]:
+    return lambda view: delattr(view, name)
+
+
+# The dunder reached, what the referent's returns, and the operation that reaches it.
+UNARY: dict[str, tuple[Any, Callable[[Any], Any]]] = {
+    "__str__": ("text", str),
+    "__bool__": (True, bool),
+    "__int__": (2, int),
+    "__float__": (2.0, float),
+    "__index__": (2, operator.index),
+    "__len__": (2, len),
+    "__contains__": (True, lambda view: 1 in view),
+    "__getitem__": (2, lambda view: view[1]),
+    "__setitem__": (None, lambda view: operator.setitem(view, 1, 2)),
+    "__delitem__": (None, lambda view: operator.delitem(view, 1)),
+    "__iter__": (iter(()), iter),
+    "__next__": (2, next),
+    "__neg__": (2, operator.neg),
+    "__pos__": (2, operator.pos),
+    "__invert__": (2, operator.invert),
+    "__abs__": (2, abs),
+    "__getattribute__": (2, lambda view: view.name),
+    "__setattr__": (None, lambda view: setattr(view, "name", 1)),
+    "__delattr__": (None, _delete("name")),
+}
+
+
+def _referent(names: list[str], result: Callable[[Any], Any], call: bool) -> Any:
+    """An instance recording calls to the named dunders, callable or not."""
+    members: dict[str, Any] = {name: _recording(name, result) for name in names}
+    if call:
+        members["__call__"] = _recording("__call__", result)
+    return type("Referent", (), members)()
+
+
+@pytest.fixture(params=[False, True], ids=["ProxyType", "CallableProxyType"])
+def callable_referent(request: pytest.FixtureRequest) -> bool:
+    """Whether the referent can be called, which picks the proxy type."""
+    return bool(request.param)
+
+
+def _calls_made(operation: Callable[[], object]) -> list[tuple[str, object, tuple[object, ...]]]:
+    Recorder.calls = []
+    operation()
+    made, Recorder.calls = Recorder.calls, []
+    return made
+
+
+class TestProxiesForwardOperators:
+    """The forwarded rows: O(1) plus one call of the referent's own method,
+    and `ReferenceError` once the referent is dead."""
+
+    @pytest.mark.parametrize("name", UNARY)
+    def test_one_operand_operations(self, name: str, callable_referent: bool) -> None:
+        result, operation = UNARY[name]
+        referent = _referent([name], lambda self: result, callable_referent)
+        view = weakref.proxy(referent)
+        kind = weakref.CallableProxyType if callable_referent else weakref.ProxyType
+        assert type(view) is kind and name in vars(kind)
+
+        made = _calls_made(lambda: operation(view))
+
+        assert [call[0] for call in made] == [name]
+        assert made[0][1] is referent
+
+        made.clear()
+        del referent
+        gc.collect()
+        with pytest.raises(ReferenceError, match="no longer exists"):
+            operation(view)
+
+    @pytest.mark.parametrize("name", FORWARD | IN_PLACE | REFLECTED)
+    def test_two_operand_operations(self, name: str, callable_referent: bool) -> None:
+        referent = _referent([name], lambda self: True, callable_referent)
+        other = Node()
+        view: Any = weakref.proxy(referent)
+        assert name in vars(type(view))
+        if name in REFLECTED:
+            function = REFLECTED[name]
+            plain = _calls_made(lambda: function(other, view))
+            proxied = _calls_made(lambda: function(weakref.proxy(other), view))
+        else:
+            function = (FORWARD | IN_PLACE)[name]
+            plain = _calls_made(lambda: function(view, other))
+            proxied = _calls_made(lambda: function(view, weakref.proxy(other)))
+
+        for made in (plain, proxied):
+            assert [call[0] for call in made] == [name]
+            assert made[0][1] is referent
+            assert made[0][2][0] is other
+
+        made.clear()
+        plain.clear()
+        proxied.clear()
+        del referent
+        gc.collect()
+        with pytest.raises(ReferenceError, match="no longer exists"):
+            function(other, view) if name in REFLECTED else function(view, other)
+
+    def test_calling(self) -> None:
+        referent = _referent([], lambda self: "called", True)
+        view: Any = weakref.proxy(referent)
+
+        assert _calls_made(lambda: view(1)) == [("__call__", referent, (1,))]
+        plain: Any = weakref.proxy(node := Node())
+        with pytest.raises(TypeError, match="not callable"):
+            plain()
+
+        del referent, node
+        gc.collect()
+        with pytest.raises(ReferenceError):
+            view(1)
+
+    def test_in_place_operators_replace_the_proxy(self) -> None:
+        numbers = array("q", [1])
+        view: Any = weakref.proxy(numbers)
+
+        view += array("q", [2])
+
+        assert view is numbers
+        assert list(numbers) == [1, 2]
+
+    def test_iter_is_the_referents_and_next_needs_an_iterator(self) -> None:
+        iterator = iter([1, 2])
+        referent = _referent(["__iter__"], lambda self: iterator, False)
+        view: Any = weakref.proxy(referent)
+
+        assert _calls_made(lambda: iter(view)) == [("__iter__", referent, ())]
+        assert iter(view) is iterator
+        Recorder.calls = []
+        with pytest.raises(TypeError, match="non-iterator"):
+            next(view)
+
+    def test_bytes_and_reversed_are_on_the_plain_proxy_only(self) -> None:
+        class Both:
+            def __bytes__(self) -> bytes:
+                return b"own"
+
+            def __reversed__(self) -> Iterator[int]:
+                return iter([3])
+
+            def __iter__(self) -> Iterator[int]:
+                return iter([1, 2])
+
+        class BothCallable(Both):
+            def __call__(self) -> None:
+                """Only here to get the other proxy type."""
+
+        plain, called = Both(), BothCallable()
+        plain_view: Any = weakref.proxy(plain)
+        called_view: Any = weakref.proxy(called)
+
+        assert bytes(plain_view) == b"own" and list(reversed(plain_view)) == [3]
+        assert bytes(called) == b"own" and bytes(called_view) == b"\x01\x02"
+        assert list(reversed(called)) == [3]  # type: ignore[call-overload]
+        with pytest.raises(TypeError, match="not reversible"):
+            reversed(called_view)
+
+        del plain
+        gc.collect()
+        for function in (bytes, reversed):
+            with pytest.raises(ReferenceError):
+                function(plain_view)
+
+    def test_bytes_and_reversed_have_no_fallback(self) -> None:
+        numbers = array("b", [1, 2])
+        view: Any = weakref.proxy(numbers)
+
+        assert bytes(numbers) == b"\x01\x02" and list(reversed(numbers)) == [2, 1]
+        with pytest.raises(AttributeError, match="__bytes__"):
+            bytes(view)
+        with pytest.raises(AttributeError, match="__reversed__"):
+            reversed(view)
+
+
+class TestProxiesDoNotForwardEverything:
+    """`hash(p)`, `with p`, `round(p)` and `format(p, spec)` raise `TypeError`
+    for a referent that supports them."""
+
+    def test_the_operations_that_are_refused(self, callable_referent: bool) -> None:
+        class Capable:
+            def __hash__(self) -> int:
+                return 7
+
+            def __enter__(self) -> None:
+                """Enter."""
+
+            def __exit__(self, *details: object) -> None:
+                """Exit."""
+
+            def __round__(self) -> int:
+                return 1
+
+            def __format__(self, spec: str) -> str:
+                return "formatted"
+
+        class CapableCallable(Capable):
+            def __call__(self) -> None:
+                """Only here to get the other proxy type."""
+
+        def enter(subject: Any) -> None:
+            with subject:
+                pass
+
+        referent = CapableCallable() if callable_referent else Capable()
+        view: Any = weakref.proxy(referent)
+        operations: list[Callable[[Any], object]] = [
+            hash,
+            enter,
+            round,
+            lambda subject: format(subject, ">9"),
+        ]
+        for operation in operations:
+            operation(referent)
+            with pytest.raises(TypeError):
+                operation(view)
 
 
 class TestCountingWalksEveryReference:
@@ -707,6 +1086,92 @@ class TestWeakValueDictionary:
         assert dict(merged.items()) == dict(table.items()) == {"a": a, "b": b}
 
 
+def _weak_dictionary(kind: type[Any], objects: list[Node]) -> Any:
+    if kind is weakref.WeakKeyDictionary:
+        return kind((item, 1) for item in objects)
+    return kind(enumerate(objects))
+
+
+@pytest.mark.parametrize("kind", [weakref.WeakKeyDictionary, weakref.WeakValueDictionary])
+class TestBothWeakDictionaries:
+    """The rows the two dictionaries share: `|`, `|=`, `==`, `clear()` and
+    `repr()`."""
+
+    def test_union_from_either_side_wants_a_mapping(self, kind: type[Any]) -> None:
+        a, b = Node(), Node()
+        first, second = _weak_dictionary(kind, [a]), {b: 2}
+        if kind is weakref.WeakValueDictionary:
+            second = {"b": b}  # type: ignore[dict-item]
+
+        for merged in (first | second, second | first):
+            assert type(merged) is kind
+            assert dict(merged.items()) == dict(first.items()) | second
+        for union in (lambda: first | [*second.items()], lambda: [*second.items()] | first):
+            with pytest.raises(TypeError, match="unsupported operand"):
+                union()
+        same = first
+        first |= [*second.items()]
+        assert first is same and len(first) == 2
+
+    def test_equality_with_any_mapping(self, kind: type[Any]) -> None:
+        objects = [Node() for _ in range(3)]
+        table = _weak_dictionary(kind, objects)
+
+        assert table == dict(table.items()) and dict(table.items()) == table
+        assert table == table.copy()
+        assert table != _weak_dictionary(kind, objects[:2])
+        assert table != list(table.items())
+
+    def test_equality_takes_every_item_of_both_sides(self, kind: type[Any]) -> None:
+        taken: list[int] = []
+
+        class Counting(kind):
+            def items(self) -> Iterator[Any]:
+                for item in super().items():
+                    taken.append(id(self))
+                    yield item
+
+        objects = [Node() for _ in range(1_000)]
+        few, many = Counting(), Counting()
+        few.update(_weak_dictionary(kind, objects[:3]))
+        many.update(_weak_dictionary(kind, objects))
+
+        for left, right in ((few, many), (many, few)):
+            taken.clear()
+            assert (left == right) is False
+            assert taken.count(id(few)) == 3 and taken.count(id(many)) == 1_000
+
+    def test_equality_copies_the_larger_side(self, kind: type[Any]) -> None:
+        objects = [Node() for _ in range(100_000)]
+        large, small = _weak_dictionary(kind, objects), _weak_dictionary(kind, objects[:1])
+
+        for left, right in ((large, small), (small, large)):
+            peak = peak_bytes(lambda x=left, y=right: x == y)  # type: ignore[misc]
+
+            assert peak > 1_000_000, f"1 entry against 100,000 peaked at {peak}"
+
+    @pytest.mark.timing
+    def test_clear_is_linear(self, kind: type[Any]) -> None:
+        objects = [Node() for _ in range(100_000)]
+
+        def clear(count: int) -> float:
+            return best_ns_with_setup(
+                lambda: _weak_dictionary(kind, objects[:count]), lambda table: table.clear(), 5
+            )
+
+        small, large = clear(10_000), clear(100_000)
+
+        assert 3 < large / small < 30, f"10x the entries cost x{large / small:.1f} to clear"
+
+    def test_repr_leaves_the_entries_out(self, kind: type[Any]) -> None:
+        table = _weak_dictionary(kind, [Node() for _ in range(3)])
+        kept = _weak_dictionary(kind, objects := [Node() for _ in range(3)])
+
+        assert len(kept) == len(objects)
+        for subject in (table, kept):
+            assert repr(subject) == f"<{kind.__name__} at {id(subject):#x}>"
+
+
 def _containers(objects: list[Node]) -> dict[str, Any]:
     return {
         "WeakKeyDictionary": weakref.WeakKeyDictionary((item, 1) for item in objects),
@@ -817,10 +1282,54 @@ class TestIteration:
             gc.collect()
             assert len(container) == 0, f"{name} kept {len(container)} dead entries"
 
+    def test_itervaluerefs_yields_the_dead_reference(self) -> None:
+        objects = [Node() for _ in range(3)]
+        references = weakref.WeakValueDictionary(enumerate(objects)).itervaluerefs()
+        first = next(references)
+
+        del objects[1]
+        gc.collect()
+
+        assert first() is objects[0]
+        assert [reference() for reference in references] == [None, objects[1]]
+
+    def test_a_value_lookup_after_a_death_mid_loop(self) -> None:
+        objects = [Node() for _ in range(5)]
+        table = weakref.WeakValueDictionary(enumerate(objects))
+        iterator = iter(table)
+        first = next(iterator)
+
+        del objects[-1]
+        gc.collect()
+        assert table.get(first) is objects[0]
+
+        if sys.version_info >= (3, 14):
+            assert list(iterator) == [1, 2, 3]
+        else:
+            with pytest.raises(RuntimeError, match="changed size during iteration"):
+                next(iterator)
+
+
+SET_COMPARISONS: dict[str, Callable[[Any, Any], Any]] = {
+    "<=": operator.le,
+    "<": operator.lt,
+    ">=": operator.ge,
+    ">": operator.gt,
+    "==": operator.eq,
+}
+
+
+def _dictionaries_over(members: list[Node]) -> list[Any]:
+    """Both weak dictionaries with the given objects as keys."""
+    return [
+        weakref.WeakKeyDictionary((member, 1) for member in members),
+        weakref.WeakValueDictionary((member, member) for member in members),
+    ]
+
 
 class TestWeakSet:
-    """`WeakSet`: O(1) membership; `&` walks only `other`; `|`, `&=` and the
-    comparisons are O(n + m)."""
+    """`WeakSet`: O(1) membership; `&` and the comparisons walk only `other`;
+    `|` and `&=` are O(n + m)."""
 
     @staticmethod
     def _set(size: int) -> tuple[list[Node], weakref.WeakSet[Node]]:
@@ -879,6 +1388,114 @@ class TestWeakSet:
         assert update_ratio > 30, f"1,000x the set cost only x{update_ratio:.1f} for &="
 
     @pytest.mark.timing
+    @pytest.mark.parametrize("name", SET_COMPARISONS)
+    def test_comparisons_follow_the_other_operand(self, name: str) -> None:
+        compare = SET_COMPARISONS[name]
+        members, large = self._set(100_000)
+        small = weakref.WeakSet(members[:100])
+
+        both_small = best_ns(lambda: compare(small, small), inner=10)
+        large_subject = best_ns(lambda: compare(large, small), inner=10)
+        both_large = best_ns(lambda: compare(large, large), repeats=5)
+
+        assert large_subject / both_small < 20, (
+            f"1,000x the set cost x{large_subject / both_small:.2f} for {name} against 100 items"
+        )
+        assert both_large / large_subject > 30, (
+            f"1,000x the other operand cost only x{both_large / large_subject:.1f} for {name}"
+        )
+
+    def test_the_space_of_the_comparisons(self) -> None:
+        members, subject = self._set(100_000)
+
+        for name in ("<", ">", "=="):
+            peak = peak_bytes(lambda name=name: SET_COMPARISONS[name](subject, subject))  # type: ignore[misc]
+            assert peak > 1_000_000, f"{name} over 100,000 items peaked at {peak}"
+
+        over_list = peak_bytes(lambda: subject >= members)  # type: ignore[operator]
+
+        assert over_list < 20_000, f">= over a list of 100,000 peaked at {over_list}"
+        for operand in (subject, *_dictionaries_over(members)):
+            assert subject >= operand
+            peak = peak_bytes(lambda x=operand: subject >= x)  # type: ignore[misc]
+            if sys.version_info >= (3, 14):
+                assert peak > 1_000_000, f"a {type(operand).__name__} peaked at {peak}"
+            else:
+                assert peak < 20_000, f"a {type(operand).__name__} peaked at {peak}"
+
+    def test_superset_stops_at_the_first_item_missing(self) -> None:
+        members, subject = self._set(3)
+        rest = iter([members[0], Node(), members[1], members[2]])
+
+        assert not subject.issuperset(rest)
+        assert list(rest) == members[1:]
+
+    def test_equality_is_for_weaksets_only(self) -> None:
+        members, subject = self._set(3)
+
+        assert subject == weakref.WeakSet(members)
+        assert subject != set(members) and set(members) != subject
+        assert subject <= set(members) and subject >= set(members)
+
+    @pytest.mark.parametrize("function", [operator.or_, operator.and_, operator.sub, operator.xor])
+    def test_a_plain_set_goes_on_the_right(self, function: Callable[[Any, Any], Any]) -> None:
+        members, subject = self._set(3)
+
+        assert type(function(subject, set(members))) is weakref.WeakSet
+        with pytest.raises(TypeError, match="unsupported operand"):
+            function(set(members), subject)
+
+    def test_copy_copy_is_not_independent(self) -> None:
+        a, b, c = Node(), Node(), Node()
+        subject = weakref.WeakSet([a, b])
+        independent, shared = subject.copy(), copy.copy(subject)
+
+        shared.add(c)
+        assert c in subject and c not in independent
+        subject.discard(a)
+        assert a not in shared and a in independent
+        assert len(subject) == len(shared) == 2
+
+    def test_intersection_update_keeps_what_dies_after_it(self) -> None:
+        keep, drop = Node(), Node()
+        updated, replaced = weakref.WeakSet([keep, drop]), weakref.WeakSet([keep, drop])
+
+        updated &= [keep, drop]
+        replaced = replaced & [keep, drop]
+        del drop
+        gc.collect()
+
+        assert list(updated) == list(replaced) == [keep]
+        assert len(updated) == 2 and len(replaced) == 1
+
+    def test_copy_copy_keeps_what_dies_after_the_original(self) -> None:
+        keep, drop = Node(), Node()
+        subject = weakref.WeakSet([keep, drop])
+        independent, shared = subject.copy(), copy.copy(subject)
+
+        del subject
+        gc.collect()
+        del drop
+        gc.collect()
+
+        assert len(independent) == 1 and len(shared) == 2
+        assert list(shared) == [keep]
+
+    @pytest.mark.parametrize("size", [0, 3])
+    def test_it_cannot_be_pickled(self, size: int) -> None:
+        subject = weakref.WeakSet(keep := [ignore, anything, best_ns][:size])
+
+        assert len(subject) == len(keep)
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            with pytest.raises((TypeError, AttributeError, pickle.PicklingError)):
+                pickle.dumps(subject, protocol)
+
+    def test_repr_lists_the_references(self) -> None:
+        for count in (2, 200):
+            members = [Loud() for _ in range(count)]
+            assert repr(weakref.WeakSet(members)).count("<weakref at") == count
+
+    @pytest.mark.timing
     def test_issubset_builds_the_other_operand(self) -> None:
         members, subject = self._set(10)
         # Members last: a non-set operand is walked until all of them are found.
@@ -907,24 +1524,26 @@ class TestWeakSet:
         assert ratio < 3, f"members first, 1,000x the other operand cost x{ratio:.1f}"
 
     @pytest.mark.skipif(sys.version_info < (3, 14), reason="the snapshot starts in 3.14")
-    def test_difference_update_copies_a_weakset_operand(self) -> None:
+    def test_difference_update_copies_a_weak_operand(self) -> None:
         members, other = self._set(100_000)
-        subject = weakref.WeakSet(members[:10])
+        for operand in (other, *_dictionaries_over(members)):
+            subject = weakref.WeakSet(members[:10])
 
-        peak = peak_bytes(lambda: subject.difference_update(other))
+            peak = peak_bytes(lambda x=operand, s=subject: s.difference_update(x))  # type: ignore[misc]
 
-        assert len(subject) == 0
-        assert peak > 1_000_000, f"a WeakSet of 100,000 peaked at {peak}"
+            assert len(subject) == 0
+            assert peak > 1_000_000, f"a {type(operand).__name__} of 100,000 peaked at {peak}"
 
     @pytest.mark.skipif(sys.version_info >= (3, 14), reason="3.14+ copies the operand")
-    def test_difference_update_walks_a_weakset_operand_in_place(self) -> None:
+    def test_difference_update_walks_a_weak_operand_in_place(self) -> None:
         members, other = self._set(100_000)
-        subject = weakref.WeakSet(members[:10])
+        for operand in (other, *_dictionaries_over(members)):
+            subject = weakref.WeakSet(members[:10])
 
-        peak = peak_bytes(lambda: subject.difference_update(other))
+            peak = peak_bytes(lambda x=operand, s=subject: s.difference_update(x))  # type: ignore[misc]
 
-        assert len(subject) == 0
-        assert peak < 20_000, f"a WeakSet of 100,000 peaked at {peak}"
+            assert len(subject) == 0
+            assert peak < 20_000, f"a {type(operand).__name__} of 100,000 peaked at {peak}"
 
     def test_difference_update_walks_a_list_in_place(self) -> None:
         members = [Node() for _ in range(100_000)]
@@ -934,6 +1553,15 @@ class TestWeakSet:
 
         assert len(subject) == 0
         assert peak < 20_000, f"a list of 100,000 peaked at {peak}"
+
+    def test_difference_update_can_rebuild_the_set(self) -> None:
+        members, subject = self._set(100_000)
+        doomed = members[:70_000]
+
+        peak = peak_bytes(lambda: subject.difference_update(doomed))
+
+        assert len(subject) == 30_000
+        assert peak > 1_000_000, f"removing 70,000 of 100,000 peaked at {peak}"
 
     def test_the_set_methods(self) -> None:
         a, b, c = Node(), Node(), Node()
@@ -1008,6 +1636,38 @@ class TestWeakMethod:
 
         assert method() is None
         assert calls == [method]
+
+    def test_equality_takes_the_instance_and_the_function(self) -> None:
+        account, twin = Account(), Account()
+        method = weakref.WeakMethod(account.deposit)
+
+        assert method == weakref.WeakMethod(account.deposit)
+        assert method != weakref.WeakMethod(twin.deposit)
+        assert method != weakref.WeakMethod(account.__len__)
+
+    @pytest.mark.parametrize("dying", ["instance", "function"])
+    def test_equality_is_identity_once_either_part_is_dead(self, dying: str) -> None:
+        parts: dict[str, Any] = {"instance": Node(), "function": lambda self: None}
+        bound = types.MethodType(parts["function"], parts["instance"])
+        first, second = weakref.WeakMethod(bound), weakref.WeakMethod(bound)
+        assert first == second and not first != second
+
+        del bound, parts[dying]
+        gc.collect()
+
+        assert first() is None and second() is None
+        assert first != second
+        assert first == first and not first != first
+
+    def test_the_methods_of_one_instance_share_its_hash(self) -> None:
+        value = Value(7)
+        first, second = weakref.WeakMethod(value.__eq__), weakref.WeakMethod(value.__hash__)
+        Value.hashes = 0
+
+        assert hash(first) == hash(second) == hash(7)
+        assert hash(first) == hash(7)
+        assert Value.hashes == 2
+        assert first != second
 
 
 EXIT_ORDER = """

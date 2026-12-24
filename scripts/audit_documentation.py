@@ -564,6 +564,8 @@ DUNDER_MODULES = {
     "venv",
     "warnings",
     "wave",
+    "weakref",
+    "webbrowser",
     "wsgiref",
     "wsgiref.handlers",
     "wsgiref.headers",

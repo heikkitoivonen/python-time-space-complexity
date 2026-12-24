@@ -7,9 +7,9 @@ when the referent dies: once per weak reference to it.
 `w` is the weak references to one referent - plain references, proxies, callback references,
 and one per weak-container entry or finalizer that names it. `n` is the entries in a weak
 container, and `m` is the items in the other operand of an update, comparison or set operation.
-Container bounds are average case, and every bound treats hashing and `==` on referents, keys
-and elements as O(1);
-callbacks and finalizer functions cost whatever they do, on top of the bounds here.
+Container bounds are average case and amortized, and every bound treats hashing and `==` on
+referents, keys, values and elements as O(1), and the arguments given to a finalizer as a fixed few.
+Callbacks and finalizer functions cost whatever they do, on top of the bounds here.
 
 ## Complexity Reference
 
@@ -18,19 +18,42 @@ callbacks and finalizer functions cost whatever they do, on top of the bounds he
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `weakref.ref(obj, callback=None)` | O(1) | O(1) | Without a callback, returns the object's existing plain reference if it has one; with a callback, a new reference every call. `TypeError` for objects that do not support weak references, such as `int`, `str`, `tuple` and `list` instances |
-| Calling a reference, `r()` | O(1) | O(1) | The referent, or `None` once it has been freed |
+| Calling a reference, `r()`, `ref.__call__()` | O(1) | O(1) | The referent, or `None` once it has been freed |
 | `r.__callback__` | O(1) | O(1) | The callback, or `None` |
-| `hash(r)` | O(1) | O(1) | Hashes the referent on the first call and caches the result; `TypeError` if the referent died before the reference was ever hashed |
-| `r1 == r2` | O(1) | O(1) | Compares the referents while both are alive, and the references by identity once either is dead |
+| `hash(r)`, `ref.__hash__()` | O(1) | O(1) | Hashes the referent on the first call and caches the result; `TypeError` if the referent died before the reference was ever hashed |
+| `r1 == r2`, `ref.__eq__()`, `r1 != r2`, `ref.__ne__()` | O(1) | O(1) | Compares the referents while both are alive, and the references by identity once either is dead |
+| `r1 < r2`, `ref.__lt__()`, `ref.__le__()`, `ref.__gt__()`, `ref.__ge__()` | O(1) | O(1) | `TypeError`, even where the referents have an order |
+| `repr(r)`, `ref.__repr__()` | O(1) | O(1) | Names the referent's type and address without calling its `__repr__`; says `dead` once it has been freed |
+| `weakref.ref[int]`, `ref.__class_getitem__()` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
 | `weakref.ReferenceType` | O(1) | O(1) | The reference class; `weakref.ref` is the same object |
 
-### proxy
+### proxy, ProxyType and CallableProxyType
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `weakref.proxy(obj, callback=None)` | O(1) | O(1) | Shared without a callback, the same way `ref` is |
-| An operation through a proxy | O(1) plus the operation | O(1) plus the operation | Forwarded to the referent; `ReferenceError` once it has been freed |
 | `weakref.ProxyType`, `weakref.CallableProxyType`, `weakref.ProxyTypes` | O(1) | O(1) | The proxy types, for `isinstance`; a callable referent gets a `CallableProxyType` |
+| `repr(p)`, `__repr__()` | O(1) | O(1) | Describes the proxy, not the referent, whose `__repr__` is not called; works on a dead proxy |
+| `hash(p)` | O(1) | O(1) | `TypeError`, whatever the referent, so a proxy cannot be a dictionary key or a set element |
+| `with p`, `round(p)`, `format(p, spec)` with a non-empty `spec` | O(1) | O(1) | `TypeError`: the special methods a proxy type does not define, here `__enter__`, `__round__` and `__format__`, are not looked up on the referent |
+
+The operations below are forwarded: each costs O(1) plus the referent's own operation, in time and
+in space, and raises `ReferenceError` once the referent has been freed. Unless a row says
+otherwise, both proxy types define the methods named.
+
+| Operation | Time | Space | Notes |
+|-----------|------|-------|-------|
+| `p.name`, `__getattribute__()`; `p.name = value`, `__setattr__()`; `del p.name`, `__delattr__()` | O(1) plus the operation | O(1) plus the operation | Reads and changes the referent's attributes |
+| `p(...)`, `CallableProxyType.__call__()` | O(1) plus the call | O(1) plus the call | Only `CallableProxyType` has it; calling a `ProxyType` raises `TypeError` |
+| `p == other`, `__eq__()`, `__ne__()`, `__lt__()`, `__le__()`, `__gt__()`, `__ge__()` | O(1) plus the operation | O(1) plus the operation | Compares the referent; an `other` that is a proxy is replaced by its referent too |
+| `str(p)`, `__str__()`; `bool(p)`, `__bool__()`; `int(p)`, `__int__()`; `float(p)`, `__float__()`; `operator.index(p)`, `__index__()` | O(1) plus the operation | O(1) plus the operation | |
+| `len(p)`, `__len__()`; `x in p`, `__contains__()`; `p[key]`, `__getitem__()`; `p[key] = value`, `__setitem__()`; `del p[key]`, `__delitem__()` | O(1) plus the operation | O(1) plus the operation | |
+| `iter(p)`, `__iter__()`; `next(p)`, `__next__()` | O(1) plus the operation | O(1) plus the operation | `iter()` returns the referent's own iterator; `next()` raises `TypeError` unless the referent is an iterator |
+| `bytes(p)`, `ProxyType.__bytes__()`; `reversed(p)`, `ProxyType.__reversed__()` | O(1) plus the operation | O(1) plus the operation | Calls the referent's method of that name, so `AttributeError` for one without it, such as an `array.array`. `CallableProxyType` has neither: `reversed()` raises `TypeError`, and `bytes()` ignores the referent's `__bytes__` |
+| `-p`, `__neg__()`; `+p`, `__pos__()`; `~p`, `__invert__()`; `abs(p)`, `__abs__()` | O(1) plus the operation | O(1) plus the operation | |
+| `p + x` and the other binary operators: `__add__()`, `__sub__()`, `__mul__()`, `__matmul__()`, `__truediv__()`, `__floordiv__()`, `__mod__()`, `__divmod__()`, `__pow__()`, `__lshift__()`, `__rshift__()`, `__and__()`, `__or__()`, `__xor__()` | O(1) plus the operation | O(1) plus the operation | An operand that is a proxy is replaced by its referent |
+| `x + p`, the same with the proxy on the right: `__radd__()`, `__rsub__()`, `__rmul__()`, `__rmatmul__()`, `__rtruediv__()`, `__rfloordiv__()`, `__rmod__()`, `__rdivmod__()`, `__rpow__()`, `__rlshift__()`, `__rrshift__()`, `__rand__()`, `__ror__()`, `__rxor__()` | O(1) plus the operation | O(1) plus the operation | As above |
+| `p += x` and the other in-place operators: `__iadd__()`, `__isub__()`, `__imul__()`, `__imatmul__()`, `__itruediv__()`, `__ifloordiv__()`, `__imod__()`, `__ipow__()`, `__ilshift__()`, `__irshift__()`, `__iand__()`, `__ior__()`, `__ixor__()` | O(1) plus the operation | O(1) plus the operation | Binds `p` to whatever the operation returns: for a mutable referent updated in place, the referent itself, now held strongly |
 
 ### Counting and listing references
 
@@ -45,33 +68,41 @@ callbacks and finalizer functions cost whatever they do, on top of the bounds he
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `weakref.WeakMethod(meth, callback=None)` | O(1) | O(1) | Weak references to the instance and the function, so it lives as long as both do |
-| Calling a `WeakMethod` | O(1) | O(1) | A new bound method each call, or `None` once the instance or function has been freed |
+| Calling a `WeakMethod`, `m()`, `WeakMethod.__call__()` | O(1) | O(1) | A new bound method each call, or `None` once the instance or function has been freed |
+| `m1 == m2`, `WeakMethod.__eq__()`, `m1 != m2`, `WeakMethod.__ne__()` | O(1) | O(1) | Compares both the instances and the functions while all are alive, and the references by identity once either method is dead |
+| `hash(m)`, `WeakMethod.__hash__()` | O(1) | O(1) | The instance's hash, cached as `ref` does, so the methods of one instance all collide in a set or dictionary |
+| `m1 < m2`, `WeakMethod.__lt__()`, `WeakMethod.__le__()`, `WeakMethod.__gt__()`, `WeakMethod.__ge__()`; `repr(m)`, `WeakMethod.__repr__()`; `weakref.WeakMethod[int]`, `WeakMethod.__class_getitem__()` | O(1) | O(1) | Inherited from `ref`: no order, and a `repr()` that names the instance's type |
 
 ### finalize
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `weakref.finalize(obj, func, /, *args, **kwargs)` | O(1) | O(1) | One registry entry, which holds `func`, `args` and `kwargs` strongly until it runs or is detached |
-| Calling a `finalize` | O(1) plus `func` | O(1) | Runs `func` the first time, whether called or triggered by `obj` dying, and returns `None` after that |
+| Calling a `finalize`, `f()`, `finalize.__call__()` | O(1) plus `func` | O(1) | Runs `func` the first time, whether called or triggered by `obj` dying, and returns `None` after that |
 | `finalize.detach()`, `finalize.peek()` | O(1) | O(1) | `(obj, func, args, kwargs)` while alive, else `None`; `detach()` also stops it running |
 | `finalize.alive` | O(1) | O(1) | `False` once it has run or been detached |
 | `finalize.atexit` | O(1) | O(1) | Writable; finalizers still alive at exit with it true run then, newest first |
+| `repr(f)`, `finalize.__repr__()` | O(1) | O(1) | Names the type and address of `obj` without calling its `__repr__`; says `dead` once it has run or been detached |
 
 ### WeakKeyDictionary
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `weakref.WeakKeyDictionary(dict=None)` | O(m) | O(m) | m = items in `dict` |
-| `d[key]`, `d.get(key, default=None)`, `key in d` | O(1) | O(1) | |
-| `d[key] = value`, `d.setdefault(key, default=None)` | O(1) | O(1) | A new entry adds a callback reference to its key, so a key in several of these dictionaries has one reference per dictionary |
-| `del d[key]`, `d.pop(key[, default])`, `d.popitem()` | O(1) | O(1) | |
-| `len(d)` | O(1) | O(1) | |
-| Iterating `d`, `d.keys()`, `d.values()`, `d.items()` | O(n) | O(n) on 3.14+, O(1) before | Python 3.14+ copies the underlying dictionary when iteration starts |
+| `d[key]`, `WeakKeyDictionary.__getitem__()`, `d.get(key, default=None)`, `key in d`, `WeakKeyDictionary.__contains__()` | O(1) | O(1) | |
+| `d[key] = value`, `WeakKeyDictionary.__setitem__()`, `d.setdefault(key, default=None)` | O(1) | O(1) | A new entry adds a callback reference to its key, so a key in several of these dictionaries has one reference per dictionary |
+| `del d[key]`, `WeakKeyDictionary.__delitem__()`, `d.pop(key[, default])`, `d.popitem()` | O(1) | O(1) | |
+| `d.clear()` | O(n) | O(1) | |
+| `len(d)`, `WeakKeyDictionary.__len__()` | O(1) | O(1) | |
+| Iterating `d`, `WeakKeyDictionary.__iter__()`, `d.keys()`, `d.values()`, `d.items()` | O(n) | O(n) on 3.14+, O(1) before | Python 3.14+ copies the underlying dictionary when iteration starts |
 | `d.keyrefs()` | O(n) | O(n) | A list of weak references to the keys |
-| `d.copy()`, `copy.copy(d)` | O(n) | O(n) | Keys and values are shared with `d` |
-| `copy.deepcopy(d)` | O(n) plus copying the values | O(n) plus the copies | Values are deep-copied, keys are not |
-| `d.update(other)`, `d \|= other` | O(m) | O(m) | |
-| `d \| other` | O(n + m) | O(n + m) | |
+| `d.copy()`, `copy.copy(d)`, `WeakKeyDictionary.__copy__()` | O(n) | O(n) | Keys and values are shared with `d` |
+| `copy.deepcopy(d)`, `WeakKeyDictionary.__deepcopy__()` | O(n) plus copying the values | O(n) plus the copies | Values are deep-copied, keys are not |
+| `d.update(other)`, `d \|= other`, `WeakKeyDictionary.__ior__()` | O(m) | O(m) | `other` is a mapping or an iterable of pairs |
+| `d \| other`, `WeakKeyDictionary.__or__()`, `other \| d`, `WeakKeyDictionary.__ror__()` | O(n + m) | O(n + m) | A new `WeakKeyDictionary`, also with a `dict` on the left; `other` must be a mapping |
+| `d == other`, `WeakKeyDictionary.__eq__()` | O(n + m) | O(n + m) | Copies both into plain dictionaries, even when their lengths differ; `other` may be any mapping |
+| `repr(d)`, `WeakKeyDictionary.__repr__()` | O(1) | O(1) | The type and address only, not the entries |
+| `weakref.WeakKeyDictionary[Node, int]`, `WeakKeyDictionary.__class_getitem__()` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
 | An entry's key dying | O(1) | O(1) | Its callback removes the entry |
 
 ### WeakValueDictionary
@@ -79,16 +110,20 @@ callbacks and finalizer functions cost whatever they do, on top of the bounds he
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `weakref.WeakValueDictionary(other=(), /, **kw)` | O(m) | O(m) | m = items in `other` and `kw` |
-| `d[key]`, `d.get(key, default=None)`, `key in d` | O(1) | O(1) | |
-| `d[key] = value`, `d.setdefault(key, default=None)` | O(1) | O(1) | Each entry holds its own callback reference to its value |
-| `del d[key]`, `d.pop(key[, default])`, `d.popitem()` | O(1) | O(1) | |
-| `len(d)` | O(1) | O(1) | |
-| Iterating `d`, `d.keys()`, `d.values()`, `d.items()`, `d.itervaluerefs()` | O(n) | O(n) on 3.14+, O(1) before | Python 3.14+ copies the underlying dictionary when iteration starts |
+| `d[key]`, `WeakValueDictionary.__getitem__()`, `d.get(key, default=None)`, `key in d`, `WeakValueDictionary.__contains__()` | O(1) | O(1) | |
+| `d[key] = value`, `WeakValueDictionary.__setitem__()`, `d.setdefault(key, default=None)` | O(1) | O(1) | Each entry holds its own callback reference to its value |
+| `del d[key]`, `WeakValueDictionary.__delitem__()`, `d.pop(key[, default])`, `d.popitem()` | O(1) | O(1) | |
+| `d.clear()` | O(n) | O(1) | |
+| `len(d)`, `WeakValueDictionary.__len__()` | O(1) | O(1) | |
+| Iterating `d`, `WeakValueDictionary.__iter__()`, `d.keys()`, `d.values()`, `d.items()`, `d.itervaluerefs()` | O(n) | O(n) on 3.14+, O(1) before | Python 3.14+ copies the underlying dictionary when iteration starts |
 | `d.valuerefs()` | O(n) | O(n) | A list of weak references to the values |
-| `d.copy()`, `copy.copy(d)` | O(n) | O(n) | |
-| `copy.deepcopy(d)` | O(n) plus copying the keys | O(n) plus the copies | Keys are deep-copied, values are not |
-| `d.update(other)`, `d \|= other` | O(m) | O(m) | |
-| `d \| other` | O(n + m) | O(n + m) | |
+| `d.copy()`, `copy.copy(d)`, `WeakValueDictionary.__copy__()` | O(n) | O(n) | |
+| `copy.deepcopy(d)`, `WeakValueDictionary.__deepcopy__()` | O(n) plus copying the keys | O(n) plus the copies | Keys are deep-copied, values are not |
+| `d.update(other)`, `d \|= other`, `WeakValueDictionary.__ior__()` | O(m) | O(m) | `other` is a mapping or an iterable of pairs |
+| `d \| other`, `WeakValueDictionary.__or__()`, `other \| d`, `WeakValueDictionary.__ror__()` | O(n + m) | O(n + m) | A new `WeakValueDictionary`, also with a `dict` on the left; `other` must be a mapping |
+| `d == other`, `WeakValueDictionary.__eq__()` | O(n + m) | O(n + m) | Copies both into plain dictionaries, even when their lengths differ; `other` may be any mapping |
+| `repr(d)`, `WeakValueDictionary.__repr__()` | O(1) | O(1) | The type and address only, not the entries |
+| `weakref.WeakValueDictionary[str, Node]`, `WeakValueDictionary.__class_getitem__()` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
 | An entry's value dying | O(1) | O(1) | Its callback removes the entry |
 
 ### WeakSet
@@ -97,18 +132,23 @@ callbacks and finalizer functions cost whatever they do, on top of the bounds he
 |-----------|------|-------|-------|
 | `weakref.WeakSet(data=None)` | O(m) | O(m) | m = items in `data` |
 | `s.add(item)` | O(1) | O(1) | Each element holds its own callback reference |
-| `item in s`, `s.discard(item)`, `s.remove(item)`, `s.pop()` | O(1) | O(1) | |
-| `len(s)` | O(1) | O(1) | |
-| Iterating `s` | O(n) | O(n) on 3.14+, O(1) before | Python 3.14+ copies the underlying set when iteration starts |
+| `item in s`, `WeakSet.__contains__()`, `s.discard(item)`, `s.remove(item)`, `s.pop()` | O(1) | O(1) | |
+| `len(s)`, `WeakSet.__len__()` | O(1) | O(1) | |
+| Iterating `s`, `WeakSet.__iter__()` | O(n) | O(n) on 3.14+, O(1) before | Python 3.14+ copies the underlying set when iteration starts |
 | `s.copy()` | O(n) | O(n) | |
+| `copy.copy(s)`, `WeakSet.__reduce__()` | O(n) | O(n) | Not an independent copy: it shares the storage of `s`, so adding to or removing from either changes both, and elements that die after `s` has gone are not removed. Use `s.copy()`. A `WeakSet` cannot be pickled |
 | `s.clear()` | O(n) | O(1) | |
-| `s.update(other)`, `s \|= other`, `s ^= other`, `s.symmetric_difference_update(other)` | O(m) | O(m) | |
-| `s -= other`, `s.difference_update(other)` | O(m) | O(1); O(m) on 3.14+ when `other` is a `WeakSet` | Iterating a `WeakSet` operand copies it first, as below |
-| `s & other`, `s.intersection(other)`, `s.isdisjoint(other)` | O(m) | O(m) | Walks `other` and tests each item against `s`, so `s` may be as large as it likes |
-| `s &= other`, `s.intersection_update(other)` | O(n + m) | O(m) | Drops every element of `s` not in `other` |
-| `s \| other`, `s - other`, `s ^ other` and their named forms | O(n + m) | O(n + m) | A new `WeakSet` |
-| `s <= other`, `s < other`, `s >= other`, `s > other`, `s == other`, `s.issubset(other)`, `s.issuperset(other)` | O(n + m) | O(m) | |
-| An element dying | O(1) | O(1) | Its callback removes it |
+| `s.update(other)`, `s \|= other`, `WeakSet.__ior__()`, `s ^= other`, `WeakSet.__ixor__()`, `s.symmetric_difference_update(other)` | O(m) | O(m) | |
+| `s -= other`, `WeakSet.__isub__()`, `s.difference_update(other)` | O(m) | O(n); O(n + m) on 3.14+ when `other` is a weak container | Removing elements can rebuild the storage of `s`, and iterating a weak container copies it first |
+| `s & other`, `WeakSet.__and__()`, `s.intersection(other)`, `s.isdisjoint(other)` | O(m) | O(m) | Walks `other` and tests each item against `s`, so `s` may be as large as it likes |
+| `s &= other`, `WeakSet.__iand__()`, `s.intersection_update(other)` | O(n + m) | O(m) | Drops every element of `s` not in `other`. The ones it keeps are no longer removed when they die: iteration skips them, but `len(s)` still counts them. `s = s & other` avoids that |
+| `s \| other`, `WeakSet.__or__()`, `s - other`, `WeakSet.__sub__()`, `s ^ other`, `WeakSet.__xor__()` and their named forms | O(n + m) | O(n + m) | A new `WeakSet`. `other` may be any iterable, but a `set` on the left of these or of `&` raises `TypeError` |
+| `s <= other`, `WeakSet.__le__()`, `s.issubset(other)`, `s < other`, `WeakSet.__lt__()`, `s > other`, `WeakSet.__gt__()` | O(m) | O(m) | A larger `s` costs no more |
+| `s >= other`, `WeakSet.__ge__()`, `s.issuperset(other)` | O(m) | O(1); O(m) on 3.14+ when `other` is a weak container | Tests each item of `other` against `s`, stopping at the first one missing |
+| `s == other`, `WeakSet.__eq__()` | O(m) | O(m) | Never equal to a `set`, even one of the same elements |
+| `repr(s)`, `WeakSet.__repr__()` | O(n) | O(n) | Lists the weak references, without calling the elements' `__repr__` |
+| `weakref.WeakSet[int]`, `WeakSet.__class_getitem__()` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
+| An element dying | O(1) | O(1) | Its callback removes it, except as noted for `copy.copy(s)` and `s &= other` |
 
 ## Weak References
 
@@ -181,7 +221,9 @@ assert seen == [reference]  # the callback ran once, with the dead reference
 
 A proxy stands in for the object itself: attribute access, calls and operators are forwarded,
 each at the cost of the operation behind it. Once the referent is gone, every use that reaches it -
-an attribute, a call, an operator - raises `ReferenceError`.
+an attribute, a call, an operator - raises `ReferenceError`. The disguise is not complete: `repr()`
+describes the proxy, `hash()` fails, and `with` does not work through one. Call a `ref` and use
+the object it returns for those.
 
 ```python
 import gc
@@ -276,11 +318,13 @@ assert len(sizes) == 1  # so the key never dies
 
 ### Iterating a Weak Container
 
-Iteration visits the live entries, and one whose object dies in the middle of it is skipped
-without an error. From Python 3.14, iterating any of the three containers first copies its
-underlying dictionary or set, which costs O(n) memory at the first item; in return, the container
-can be changed inside the loop, which walks the entries it started with. Before 3.14, iteration
-holds O(1) extra memory, and adding or removing an entry inside the loop raises `RuntimeError`.
+Iteration visits the live entries, and one whose object dies in the middle of it is skipped without
+an error; only `itervaluerefs()`, which yields the references, includes the dead one. From Python
+3.14, iterating any of the three containers first copies its underlying dictionary or set, which
+costs O(n) memory at the first item; in return, the container can be changed inside the loop, which
+walks the entries it started with. Before 3.14, iteration holds O(1) extra memory, and adding or
+removing an entry inside the loop makes its next step raise `RuntimeError`; so does looking up a key
+in a `WeakValueDictionary` after one of its values has died.
 
 ```python
 import sys
@@ -438,6 +482,7 @@ assert child.parent() is None
 
 ❌ **Avoid**:
 
+- `p += x` on a proxy to a mutable object - it can leave `p` holding the object strongly
 - Calling `getweakrefcount()` in a loop over a heavily referenced object - each call is O(w)
 - Values in a `WeakKeyDictionary` that refer to their key, or a finalizer function or arguments that refer to its object - that object never dies
 - Relying on an object dying the moment its name is deleted; one in a reference cycle waits for the collector
