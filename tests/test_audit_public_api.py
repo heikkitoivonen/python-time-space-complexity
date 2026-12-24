@@ -1,6 +1,7 @@
 """Public API discovery, name matching, page attribution, and failure reporting."""
 
 import sys
+import threading
 from enum import Enum
 from pathlib import Path
 from types import ModuleType
@@ -1159,6 +1160,19 @@ def test_returned_types_are_visited_under_their_inventory_spelling(
     assert audit.documents_name("`made.__iter__()`", "probe", "probe.made.__iter__")
     assert not audit.documents_name("`other.__iter__()`", "probe", "probe.made.__iter__")
     assert not audit.documents_name("### thing\n`iter(x)`", "probe", "probe.made.__iter__")
+
+
+def test_the_lock_a_factory_function_returns_has_its_dunders_audited() -> None:
+    assert not isinstance(threading.RLock, type), "RLock is a class: drop its RETURNED_TYPES entry"
+    assert audit.returned_types("threading") == [("threading.RLock", type(threading.RLock()))]
+
+    items = audit.inspect_public_api(threading)["items"]
+    dunders = {item["name"] for item in items if item["dunder"]}
+
+    names = {f"threading.RLock.{name}" for name in ("__enter__", "__exit__", "__repr__")}
+    assert names <= dunders
+    page = (Path(__file__).parent.parent / "docs" / "stdlib" / "threading.md").read_text("utf-8")
+    assert all(audit.mentions(page, name.removeprefix("threading.")) for name in names)
 
 
 def test_a_runtime_dunder_is_gated_without_an_inventory_entry(

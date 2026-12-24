@@ -565,6 +565,7 @@ RETURNED_TYPES = {
     "imaplib.IMAP4.Idler": ("imaplib.Idler", "Idler"),
     "itertools.tee": ("itertools._tee", "tee"),
     "itertools._grouper": ("itertools._grouper", "group"),
+    "threading.RLock": ("_thread.RLock", "RLock"),
 }
 # POSIX start methods read os.WNOHANG at import, so on Windows they raise
 # AttributeError rather than ImportError; they are unavailable there, not broken.
