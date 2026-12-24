@@ -436,6 +436,29 @@ class TestPushbackAndSources:
 
             assert list(lexer) == ["before", "included", "after"]
 
+    @pytest.mark.parametrize("posix", [False, True])
+    @pytest.mark.parametrize(
+        ("name", "lost_in"),
+        [("inc", {False, True}), ("inc\n", set()), ("inc ", set()), ('"inc"', {True})],
+    )
+    def test_a_file_name_read_up_to_the_end_of_the_input_loses_the_file(
+        self, tmp_path: pathlib.Path, name: str, lost_in: set[bool], posix: bool
+    ) -> None:
+        (tmp_path / "inc").write_text("included", encoding="utf-8")
+        opened: list[Any] = []
+
+        class Recording(shlex.shlex):
+            def sourcehook(self, newfile: str) -> Any:
+                result: Any = super().sourcehook(newfile)
+                opened.append(result[1])
+                return result
+
+        lexer = Recording(f"source {name}", infile=str(tmp_path / "main.txt"), posix=posix)
+        lexer.source = "source"
+
+        assert list(lexer) == ([] if posix in lost_in else ["included"])
+        assert [stream.closed for stream in opened] == [True]
+
     def test_error_leader_formats_the_file_and_line(self) -> None:
         lexer = shlex.shlex("a\nb", infile="conf.txt")
         lexer.get_token()

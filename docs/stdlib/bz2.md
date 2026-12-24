@@ -58,7 +58,7 @@ the input.
 | `BZ2File.flush()` | O(1) | O(1) | Writes nothing: the last block reaches the file only on `close()` |
 | `with bz2.BZ2File(...) as f`, `BZ2File.__enter__()` | O(1) | O(1) | Returns the file itself; raises `ValueError` once it is closed |
 | `BZ2File.close()`, `BZ2File.__exit__(exc_type, exc_value, traceback)` | O(B) | O(B) | In write mode compresses the last block and ends the stream. Leaving a `with` block calls `close()` and does not suppress an exception |
-| `BZ2File.__del__()` | O(B) | O(B) | A file collected while still open calls `close()`, so a written stream is still ended; an error from that `close()` is not raised |
+| `BZ2File.__del__()` | O(B) | O(B) | A file collected while still open calls `close()`, so a written stream is still ended; an error from that `close()` is not raised. If a reference cycle holds the writer and the only reference to a file object passed to it, that file can be closed first, leaving the stream incomplete |
 | `BZ2File.mode`, `BZ2File.name`, `BZ2File.closed`, `BZ2File.fileno()`, `BZ2File.readable()`, `BZ2File.writable()`, `BZ2File.seekable()` | O(1) | O(1) | `mode` is `'rb'` or `'wb'`; `name` is the underlying file's. `mode` and `name` are Python 3.13+ |
 
 ## Blocks Are the Unit of Work

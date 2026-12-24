@@ -82,6 +82,8 @@ Measurement scope:
 * The count and buffer-size checks are observed to run before conversion:
   values whose `__index__` counts its calls are never converted when `pack()`
   gets too few of them or `pack_into()` gets a buffer too small.
+* `Zf` and `Zd` pack the bytes `F` and `D` do on Python 3.15+ and are rejected
+  before.
 * `F` and `D` round-trip complex values on Python 3.14+ and raise
   `struct.error` before it.
 * Every fenced Python block runs in its own subprocess, and a mutated
@@ -771,7 +773,17 @@ class TestByteOrderChangesTheLayoutNotTheBound:
 
 
 class TestComplexFormats:
-    """Version Notes: `F` and `D` were added in Python 3.14."""
+    """Version Notes: `F` and `D` were added in Python 3.14, `Zf` and `Zd` in 3.15."""
+
+    def test_the_two_letter_formats_are_3_15(self) -> None:
+        for code, old in (("Zf", "F"), ("Zd", "D")):
+            if sys.version_info >= (3, 15):
+                packed = struct.pack(f"<{code}", 1 + 2j)
+                assert packed == struct.pack(f"<{old}", 1 + 2j)
+                assert struct.unpack(f"<{code}", packed) == (1 + 2j,)
+            else:
+                with pytest.raises(struct.error, match="bad char"):
+                    struct.calcsize(f"<{code}")
 
     @pytest.mark.skipif(sys.version_info < (3, 14), reason="F and D arrived in 3.14")
     def test_complex_values_round_trip(self) -> None:

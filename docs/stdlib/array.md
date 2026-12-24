@@ -21,7 +21,7 @@ already there.
 |-----------|------|-------|-------|
 | `array.array(typecode[, initializer])` | O(k) | O(k) | Any iterable of values; `bytes` is taken as machine values |
 | `array.ArrayType` | O(1) | O(1) | Another name for `array.array` |
-| `array.typecodes` | O(1) | O(1) | A string of the type codes this build supports |
+| `array.typecodes` | O(1) | O(1) | The type codes this build supports: a string, or from Python 3.15 a tuple of strings, since `'Zf'` and `'Zd'` have two characters |
 | `array.typecode`, `array.itemsize` | O(1) | O(1) | Fixed for the array's lifetime |
 | `array.buffer_info()` | O(1) | O(1) | `(address, length)` of the buffer |
 | `len(a)`, `array.__len__()` | O(1) | O(1) | |
@@ -360,6 +360,8 @@ assert len(sink.getvalue()) == len(samples) * samples.itemsize
 - **Python 3.12+**: `array.array[int]` is valid in type annotations
 - **Python 3.13+**: Added `clear()` and the `'w'` type code (a 4-byte Unicode character); the
   `'u'` type code emits `DeprecationWarning`
+- **Python 3.15+**: Added the `'e'` (half-precision float), `'Zf'` and `'Zd'` (complex) type codes;
+  `array.typecodes` is a tuple instead of a string
 - **All Python 3**: `tofile()` and `tobytes()` write native byte order; call `byteswap()` for the
   other order
 

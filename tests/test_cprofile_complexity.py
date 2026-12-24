@@ -753,6 +753,26 @@ class TestSwitchingOnAndOff:
 
         assert result == [3, True, 45]
 
+    def test_enter_and_exit_switch_the_profiler_and_let_an_exception_out(self) -> None:
+        result = probe(
+            """
+            profiler = cProfile.Profile()
+            entered = profiler.__enter__()
+            leaf()
+            suppressed = bool(profiler.__exit__(None, None, None))
+            leaf()
+            try:
+                with profiler:
+                    raise KeyError
+            except KeyError:
+                escaped = True
+            leaf()
+            result = [entered is profiler, suppressed, escaped, names(profiler)["leaf"]]
+            """
+        )
+
+        assert result == [True, False, True, 1]
+
     def test_runctx_returns_the_profiler_and_run_uses_main(self) -> None:
         result = probe(
             """

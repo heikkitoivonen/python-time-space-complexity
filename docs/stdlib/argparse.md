@@ -6,18 +6,18 @@ series of small registrations; the work happens in `parse_args()`, which walks t
 and then visits every argument the parser declares, and in help formatting, which renders
 text only when it is asked for.
 
-`n` is the strings on the command line, `k` is the options among them (`-v`, `--out=x`), and `s`
-is the strings that start with `-` without being an exact option spelling (see *Option
-Spellings*); `a` is the arguments added to the parser, counting each option spelling
-(`-v, --verbose` counts twice); `c` is the values in a `choices` container; `g` is the arguments in
-one mutually exclusive group; `d` is the keyword arguments passed, or a namespace's attributes;
-`h` is the characters of help, usage or `repr()` text produced; and `m` is the characters of an error
-message. A parser is assumed to declare a handful of
-positional arguments, of spellings per argument and of aliases per subcommand, and few mutually
-exclusive groups: each group adds O(g²) time and space to every parse, which the parsing rows leave
-out. Help text is assumed to break at spaces: `textwrap`'s cost for one word longer than a line is
-not priced. `type` conversion, the action itself, `choices` membership and comparing two attribute values
-are priced at O(1) - a `choices` list is scanned, where a set is not.
+`n` is the strings on the command line, `k` is the options among them (`-v`, `--out=x`), and `s` is
+the strings that start with `-` without being an exact option spelling (see *Option Spellings*); `a`
+is the arguments added to the parser, counting each option spelling (`-v, --verbose` counts twice);
+`c` is the values in a `choices` container; `g` is the arguments in one mutually exclusive group;
+`d` is the keyword arguments passed, or a namespace's attributes; `h` is the characters of help,
+usage or `repr()` text produced; and `m` is the characters of an error message. A parser is assumed
+to declare a handful of positional arguments, of spellings per argument and of aliases per
+subcommand, and few mutually exclusive groups: each group adds O(g²) time and space to every parse,
+which the parsing rows leave out, as they do the O(1) that each name given to `set_defaults()` adds.
+Help text is assumed to break at spaces: `textwrap`'s cost for one word longer than a line is not
+priced. `type` conversion, the action itself, `choices` membership and comparing two attribute
+values are priced at O(1) - a `choices` list is scanned, where a set is not.
 
 ## Complexity Reference
 
@@ -95,8 +95,9 @@ are priced at O(1) - a `choices` list is scanned, where a set is not.
 
 `parse_args()` starts by visiting every declared argument to put its default on the namespace,
 unless the namespace already has that attribute or the default is `SUPPRESS`, and ends by visiting
-every argument again for `required`, so a parser with many arguments costs O(a) even for an
-empty command line. Pass the list explicitly to parse something other than `sys.argv[1:]`.
+every argument again for `required`, so a parser with many arguments costs O(a) even for an empty
+command line. The names given to `set_defaults()` are visited on every parse as well. Pass the list
+explicitly to parse something other than `sys.argv[1:]`.
 
 ```python
 import argparse

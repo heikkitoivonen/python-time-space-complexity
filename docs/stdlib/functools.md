@@ -106,6 +106,7 @@ one argument, one attribute lookup and one subclass check are treated as O(1).
 | `singledispatchmethod.register(cls, method=None)` | O(t), plus one entry per union member | O(1) per entry | The wrapped generic function's `register()` |
 | Accessing `obj.method`, `singledispatchmethod.__get__(obj, cls)` | O(1) | O(1) | Builds a new callable on every access; before Python 3.14 it is a function carrying a copy of the wrapped function's metadata, O(w + u) |
 | Calling `obj.method(arg, ...)` | O(a + m + f) after the first call per type | O(a + m) | After the access priced above: dispatches on the argument after `self`, binds the implementation and forwards the arguments |
+| Calling `cls.method(obj, arg, ...)` | O(a + m + f) after the first call per type | O(a + m) | From Python 3.15 dispatches on `arg`, as `obj.method(arg, ...)` does, when a plain function is wrapped; earlier versions dispatch on `obj` |
 | `repr(vars(cls)['method'])`, `singledispatchmethod.__repr__()` | O(r) | O(r) | Python 3.14+; names the wrapped function |
 
 ## Memoization
@@ -564,8 +565,8 @@ assert describe(3) == 'int'                    # an exact registration needs no 
 
 ### singledispatchmethod
 
-The method form dispatches on the first argument after `self`, then binds the implementation it
-found. Registering on it registers on the wrapped generic function, with the same cache.
+Through an instance, the method form dispatches on the first argument after `self`, then binds the
+implementation it found. Registering on it registers on the wrapped generic function, with the same cache.
 
 ```python
 from functools import singledispatchmethod
@@ -621,6 +622,7 @@ assert list(map(doubler, range(5))) == [0, 2, 4, 6, 8]  # O(p + q + a + m + f) p
 - **Python 3.12+**: `cached_property` no longer takes a lock around the first computation, so instances computed on different threads no longer serialise on one per-property lock
 - **Python 3.13+**: A `partial` stored as a class attribute stops being a plain attribute: 3.13 warns with `FutureWarning` when it is read through an instance, and 3.14 binds it as a method, passing the instance first
 - **Python 3.14+**: `Placeholder` is added; `reduce()` accepts `initial` as a keyword; reading a `singledispatchmethod` through an instance is O(1) instead of a metadata copy
+- **Python 3.15+**: a `singledispatchmethod` of a plain function called through its class dispatches on the argument after the instance, not on the instance
 - **All Python 3**: `register()` clears the whole dispatch cache, not one type's entry
 
 ## Related Modules

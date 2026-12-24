@@ -900,6 +900,37 @@ class TestCollectingAnOpenGzipFile:
             assert gzip.decompress(target.getvalue()) == b"ten bytes."
             assert reported == []
 
+    @pytest.mark.parametrize("in_a_cycle", [False, True])
+    def test_a_cycle_holding_the_file_beneath_can_lose_the_stream(
+        self, in_a_cycle: bool, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        path = tmp_path / "data.gz"
+        gc.collect()  # earlier tests' finalizers run before the hook is replaced
+        monkeypatch.setattr(sys, "unraisablehook", lambda unraisable: None)
+
+        def write_and_drop() -> None:
+            f = gzip.GzipFile(fileobj=open(path, "wb"), mode="wb")  # noqa: SIM115
+            f.write(b"ten bytes.")
+            if in_a_cycle:
+                cycle: list[object] = [f]
+                cycle.append(cycle)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ResourceWarning)
+            enabled = gc.isenabled()
+            gc.disable()  # an early collection would change the order files are finalized in
+            try:
+                write_and_drop()
+                gc.collect()
+            finally:
+                if enabled:
+                    gc.enable()
+
+        if in_a_cycle:
+            assert path.read_bytes() == b""
+        else:
+            assert gzip.decompress(path.read_bytes()) == b"ten bytes."
+
     def test_an_error_from_the_finalizing_close_is_not_raised(self, reported: list[str]) -> None:
         attempts = 0
 

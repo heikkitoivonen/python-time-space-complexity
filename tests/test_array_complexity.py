@@ -960,6 +960,24 @@ class TestTypeCodes:
 
     MINIMUMS = {"h": 2, "H": 2, "i": 2, "I": 2, "l": 4, "L": 4, "q": 8, "Q": 8}
 
+    def test_the_container_and_the_codes_follow_the_version(self) -> None:
+        added = {"e", "Zf", "Zd"}
+
+        if sys.version_info >= (3, 15):
+            assert type(array.typecodes) is tuple
+            assert added <= set(array.typecodes)
+        else:
+            assert type(array.typecodes) is str
+            assert not added & set(array.typecodes)
+
+    @pytest.mark.skipif(sys.version_info < (3, 15), reason="version: these codes are 3.15+")
+    def test_the_codes_added_in_3_15_hold_halves_and_complex_values(self) -> None:
+        make: Any = array.array
+
+        assert (make("e", [1.5]).tolist(), make("e").itemsize) == ([1.5], 2)
+        assert (make("Zf", [1 + 2j]).tolist(), make("Zf").itemsize) == ([1 + 2j], 8)
+        assert (make("Zd", [1 + 2j]).tolist(), make("Zd").itemsize) == ([1 + 2j], 16)
+
     def test_fixed_and_minimum_sizes(self) -> None:
         assert array.array("b").itemsize == array.array("B").itemsize == 1
         assert array.array("f").itemsize == 4

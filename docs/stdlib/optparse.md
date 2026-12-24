@@ -38,7 +38,7 @@ is taken to carry a fixed few option strings, and a callback's own cost is exclu
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `OptionParser.parse_args(args=None, values=None)` | O(o + d + a²) | O(o + d + a) | Each consumed argument is removed from the front of the remaining list, which is the a² term; an abbreviated long option adds O(L) and a `choice` value O(c). Passing `values` skips the O(o + d) defaults |
+| `OptionParser.parse_args(args=None, values=None)` | O(o + d + a²) | O(o + d + a) | Each consumed argument is removed from the front of the remaining list, which is the a² term; an abbreviated long option adds O(L), or O(L + p log p) when it fits p of them, which are sorted for the error, and a `choice` value O(c). Passing `values` skips the O(o + d) defaults |
 | Arguments left after `--`, or after the first positional with interspersed arguments disabled | O(a) | O(a) | Parsing stops there; the remainder is copied into the returned list, not consumed one at a time |
 | `OptionParser.check_values(values, args)` | O(1) | O(1) | Hook called with the result; returns its arguments unchanged unless overridden |
 | `OptionParser.largs`, `OptionParser.rargs`, `OptionParser.values` | O(1) | O(1) | The parse's live state, for callbacks |
@@ -151,7 +151,8 @@ assert options.v == 1 and args[-1] == '-v'
 ### Abbreviated Long Options
 
 An exact long option costs O(1) dictionary lookups. An abbreviation such as `--verb` is matched against
-every registered long option string, O(L), and a prefix that fits more than one is an error.
+every registered long option string, O(L), and a prefix that fits more than one is an error, whose
+message lists the p strings it fits in sorted order, O(p log p).
 
 ```python
 import optparse

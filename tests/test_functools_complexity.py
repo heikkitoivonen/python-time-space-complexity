@@ -2282,6 +2282,23 @@ class TestSingledispatchmethod:
         assert formatter.render("x") == "'x'"
         assert formatter.render(True) == "+1"
 
+    def test_a_call_through_the_class_dispatches_on_the_argument_from_3_15(self) -> None:
+        class Formatter:
+            @singledispatchmethod
+            def render(self, value: object) -> str:
+                return "default"
+
+            @render.register
+            def _(self, value: int) -> str:
+                return "int"
+
+        through_class: Any = Formatter.render
+        through_class.register(Formatter, lambda self, value: "formatter")
+        expected = "int" if sys.version_info >= (3, 15) else "formatter"
+
+        assert Formatter().render(1) == "int"
+        assert through_class(Formatter(), 1) == expected
+
     def test_register_clears_the_shared_cache(self) -> None:
         class Handler:
             @singledispatchmethod

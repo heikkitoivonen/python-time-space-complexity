@@ -120,8 +120,9 @@ Not settled here:
 * CSS class names and caller-supplied week lists are taken at their normal
   sizes; their lengths are not varied.
 * A `format()` spec for a `Day` or `Month` member is priced as a fixed-size
-  string, and `w` as the length of the result. A large precision with a
-  presentation type whose output can stay short, such as `g`, is not measured.
+  string. `w` is the length of the result or the precision where that is
+  larger: a `g` precision of 1,000,000 peaks over 900,000 bytes for a result
+  under 10 characters. Its time is not measured.
 """
 
 from __future__ import annotations
@@ -139,6 +140,7 @@ import subprocess
 import sys
 import textwrap
 import time
+import tracemalloc
 from collections import Counter
 from collections.abc import Callable, Iterator
 from typing import Any
@@ -162,6 +164,16 @@ def best_ns(func: Callable[[], Any], repeats: int = 7, inner: int = 1) -> float:
         best = elapsed if best is None else min(best, elapsed)
     assert best is not None
     return best
+
+
+def peak_bytes(func: Callable[[], Any]) -> int:
+    """Peak traced allocation while func runs."""
+    tracemalloc.start()
+    try:
+        func()
+        return tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
 
 
 @pytest.fixture
@@ -780,6 +792,13 @@ class TestDayAndMonthDunders:
             for member in cls:
                 assert len(format(member, f">{size}")) == size
                 assert len(format(member, f".{size}f")) == len(str(member.value)) + 1 + size
+
+    def test_a_large_precision_costs_space_for_a_short_result(self) -> None:
+        member = calendar.TUESDAY  # MONDAY is 0, which needs no digits
+
+        assert len(format(member, ".1000000g")) < 10
+        assert peak_bytes(lambda: format(member, ".1000000g")) > 900_000
+        assert peak_bytes(lambda: format(member, ".10g")) < 10_000
 
     def test_dir_is_the_same_sorted_list_for_every_member(self) -> None:
         for cls in self.classes():

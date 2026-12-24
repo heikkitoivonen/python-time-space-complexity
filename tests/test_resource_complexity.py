@@ -1,8 +1,9 @@
 """Tests for docs/stdlib/resource.md.
 
-The page prices every call in the module at O(1) except one: on Linux,
+The page prices every call in the module at O(1) except two, both on Linux:
 `getrusage(RUSAGE_SELF)` sums the counters of every thread in the process, so
-it is O(t) in threads. Timing the call against a growing number of idle
+it is O(t) in threads, and so is the first finite `RLIMIT_CPU` a process is
+given. Timing the call against a growing number of idle
 threads establishes its dependence on t, with the thread-only and
 children-only calls as controls that must stay flat. The linear upper bound
 comes from the kernel's thread walks. Everything else - what a snapshot holds,
@@ -20,6 +21,12 @@ Measurement scope:
   the fixed syscall and Python result-building costs. `RUSAGE_THREAD`,
   `RUSAGE_CHILDREN` and `getrlimit()` each stay under 3x their baseline at
   both thread counts. Linux only, where getrusage walks the thread group.
+* The first finite soft `RLIMIT_CPU`, through `setrlimit()` and `prlimit()`,
+  is timed in fresh processes with 0 and 1,000 idle threads, the best of three
+  each, after one call that leaves the limit infinite. With 1,000 threads it
+  must cost over 8x what it does alone (measured 35x to 45x), while the best
+  of 19 later changes in each process stays under 4x (measured 1x). Linux
+  only, where the limit starts a process CPU timer.
 * `getrusage()` returns a new `struct_rusage` on every call, 16 items long,
   each attribute equal to the item at its documented index; the two times are
   floats and the other fourteen ints.
@@ -67,13 +74,10 @@ Not settled here:
 * `RUSAGE_CHILDREN` is not varied in the number of children reaped; that the
   kernel keeps one running total is read from Linux's kernel/sys.c.
 * `setrlimit()` and `prlimit()` convert one two-item tuple and make one call
-  (Modules/resource.c). Not priced by the page: on Linux, a finite
-  `RLIMIT_CPU` set while the process's CPU timer is idle starts that timer,
-  which reads every thread's CPU time once (kernel/time/posix-cpu-timers.c).
-  That call is not timed here: a
-  single-shot measurement in a fresh process with 2,000 idle threads cost
-  about 5x one with none, against first-call overhead of about 100us, too
-  noisy to assert; later calls are flat.
+  (Modules/resource.c). That a finite `RLIMIT_CPU` starts the process's CPU
+  timer, which reads each thread's CPU time once, is read from Linux's
+  kernel/time/posix-cpu-timers.c, as is the O(t) upper bound. `prlimit()` is
+  timed on the calling process only, not on another one.
 * The macOS unit check assumes a test process under 4 GB; a larger one would
   pass in kilobytes too.
 * `struct_rusage.n_fields`, `n_sequence_fields` and `n_unnamed_fields` are
@@ -222,6 +226,76 @@ class TestRusageSelfWalksEveryThread:
                 f"{name} cost {alone:.0f}ns alone and {measurement[name]:.0f}ns beside "
                 f"{count} threads (x{ratio:.1f}); it should not depend on them"
             )
+
+
+@UNIX_ONLY
+@pytest.mark.timing
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="platform: Linux's kernel starts a process CPU timer for RLIMIT_CPU",
+)
+class TestTheFirstCpuLimitWalksEveryThread:
+    """`setrlimit()` and `prlimit()` | O(1); O(t) for `RLIMIT_CPU`.
+
+    Only the first finite limit starts the timer, so each sample needs a
+    process of its own; later changes in that process are the control.
+    """
+
+    SCRIPT = textwrap.dedent(
+        """
+        import resource, sys, threading, time
+
+        def by_setrlimit(soft):
+            resource.setrlimit(resource.RLIMIT_CPU, (soft, hard))
+
+        def by_prlimit(soft):
+            resource.prlimit(0, resource.RLIMIT_CPU, (soft, hard))
+
+        def cost(soft):
+            start = time.perf_counter_ns()
+            change(soft)
+            return time.perf_counter_ns() - start
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_CPU)
+        assert soft == resource.RLIM_INFINITY
+        change = {"setrlimit": by_setrlimit, "prlimit": by_prlimit}[sys.argv[1]]
+        threading.stack_size(262144)
+        stop = threading.Event()
+        try:
+            for _ in range(int(sys.argv[2])):
+                threading.Thread(target=stop.wait).start()
+            cost(soft)
+            print(cost(100_000), min(cost(100_000 - i) for i in range(1, 20)))
+        finally:
+            stop.set()
+        """
+    )
+
+    def _costs(self, call: str, threads: int) -> tuple[int, int]:
+        samples = []
+        for _ in range(3):
+            completed = subprocess.run(
+                [sys.executable, "-c", self.SCRIPT, call, str(threads)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=120,
+            )
+            assert completed.returncode == 0, completed.stderr
+            first, later = completed.stdout.split()
+            samples.append((int(first), int(later)))
+        firsts, laters = zip(*samples, strict=True)
+        return min(firsts), min(laters)
+
+    @pytest.mark.parametrize("call", ["setrlimit", "prlimit"])
+    def test_only_the_first_limit_grows_with_the_threads(self, call: str) -> None:
+        if resource.getrlimit(resource.RLIMIT_CPU)[0] != resource.RLIM_INFINITY:
+            pytest.skip("missing unlimited-cpu-time: a CPU limit is already in force")
+        alone, later_alone = self._costs(call, 0)
+        crowded, later = self._costs(call, 1_000)
+
+        assert crowded > 8 * alone, f"{alone}ns alone, {crowded}ns beside 1,000 threads"
+        assert later < 4 * later_alone, f"{later_alone}ns alone, {later}ns beside 1,000 threads"
 
 
 @UNIX_ONLY

@@ -706,7 +706,7 @@
     page: docs/stdlib/json.md
     row: >-
       | `json.loads(s, *, cls=None, object_hook=None, parse_float=None, parse_int=None,
-      parse_constant=None, object_pairs_hook=None)` | O(n) | O(n) |
+      parse_constant=None, object_pairs_hook=None, array_hook=None)` | O(n) | O(n) |
 
 - id: copy-copy-list
   stratum: common

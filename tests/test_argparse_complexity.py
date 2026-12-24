@@ -151,6 +151,7 @@ import textwrap
 import time
 import tracemalloc
 import warnings
+from collections import Counter
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -344,6 +345,23 @@ class TestEveryParseVisitsEveryArgument:
 
         assert len(vars(namespace)) == 50
         assert all(value is None for value in vars(namespace).values())
+
+    @pytest.mark.parametrize("count", [10, 1_000])
+    def test_every_parse_visits_each_parser_level_default(self, count: int) -> None:
+        stored: list[str] = []
+
+        class Recording(argparse.Namespace):
+            def __setattr__(self, name: str, value: Any) -> None:
+                stored.append(name)
+                super().__setattr__(name, value)
+
+        parser = argparse.ArgumentParser(add_help=False)
+        parser.set_defaults(**{f"name{index}": index for index in range(count)})
+
+        for _ in range(2):
+            stored.clear()
+            parser.parse_args([], Recording())
+            assert Counter(stored) == Counter(f"name{index}" for index in range(count))
 
     def test_get_default_falls_back_to_parser_level_defaults(self) -> None:
         parser = argparse.ArgumentParser()

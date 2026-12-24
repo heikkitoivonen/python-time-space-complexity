@@ -53,6 +53,7 @@ Not settled here:
 from __future__ import annotations
 import __future__
 
+import ast
 import code
 import codeop
 import pathlib
@@ -196,6 +197,37 @@ class TestCompileTakesThreeOfCompilesArguments:
         compiler: Any = codeop.Compile()
         with pytest.raises(TypeError):
             compiler("x = 1", "<input>", "exec", 0, True)
+
+
+class TestFlagsArguments:
+    """`Compile` takes `flags` from 3.13.1, `compile_command()` from 3.14, where
+    they reach the check for complete input and not the code object."""
+
+    @pytest.mark.skipif(sys.version_info < (3, 13, 1), reason="version: flags are 3.13.1+")
+    def test_compile_applies_them_to_one_call_but_remembers_a_future_feature(self) -> None:
+        compiler: Any = codeop.Compile()
+
+        assert isinstance(compiler("x = 1", "<input>", "exec", ast.PyCF_ONLY_AST), ast.Module)
+        assert not future_flags(compiler("x = 1", "<input>", "exec")) & ANNOTATIONS
+
+        assert future_flags(compiler("x = 1", "<input>", "exec", ANNOTATIONS)) & ANNOTATIONS
+        assert future_flags(compiler("x = 1", "<input>", "exec")) & ANNOTATIONS
+
+    @pytest.mark.skipif(sys.version_info < (3, 14), reason="version: flags are 3.14+")
+    def test_compile_command_passes_them_to_the_check_only(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        seen: list[bool] = []
+
+        def recording(source: Any, filename: Any, symbol: Any, flags: int) -> Any:
+            seen.append(bool(flags & ANNOTATIONS))
+            return compile(source, filename, symbol, flags, dont_inherit=True)
+
+        monkeypatch.setattr(codeop, "compile", recording, raising=False)
+        check: Any = codeop.compile_command
+
+        assert not future_flags(check("x = 1", flags=ANNOTATIONS)) & ANNOTATIONS
+        assert seen == [True, False]
 
 
 class TestFutureStatementsAreRemembered:

@@ -45,19 +45,20 @@ produced before anything can be done with them.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `os.listdir(path)` | O(n) | O(n) | n = entries; every name is materialised |
-| `os.scandir(path)` | O(n) | O(1) | n = entries over a full iteration; one entry is live at a time |
-| `os.walk(path)` | O(n) | O(P) | n = entries visited, from 3.12; P = total length of the paths held at once. Through 3.11 each result is forwarded through one generator frame per level, so a chain of depth `d` costs O(n·d) |
-| `os.fwalk(path)` | O(n) | O(P) | As `os.walk()`, and holds one open directory descriptor per level |
+| `os.scandir(path)` | O(n·L) | O(L) | n = entries over a full iteration, each built with its own [`DirEntry.path`](#direntry), `path` joined to the name; one entry is live at a time. O(n) and O(1) for a descriptor, whose entries hold the name alone |
+| `os.walk(path)` | O(n·L) | O(P) | n = entries visited, from 3.12; L = the longest path reached; P = total length of the paths held at once. Through 3.11 each result is also forwarded through one generator frame per level, so a chain of depth `d` costs O(n·(d + L)) |
+| `os.fwalk(path)` | O(n·L) | O(P) | As `os.walk()`, but scans by descriptor, so it builds a path per directory rather than per entry; holds one open directory descriptor per level |
 
-From 3.12 the traversal is one visit per entry, so the time column is `n`.
+From 3.12 `os.walk()` makes one visit per entry, and each visit builds a path,
+so the time column is `n·L`.
 Through 3.11 it is not: `yield from` hands every result up through one
 suspended frame per level, so walking a chain costs a factor of its depth on
 top. That is the same rewrite that moved the space term, and it moves both.
 
 The shape shows up in the clock even from 3.12, because the kernel resolves a
 deeper path on every call and this page counts a syscall as O(1). At the same
-entry count a deep tree is measurably slower than a wide one, and the bound
-does not say so.
+entry count a deep tree is measurably slower than a wide one, and that part of
+the cost is outside the bound.
 
 Space is a different story, and entry count does not bound it at all: what is
 held is paths, not entries. Which shape costs the most depends on the version.
@@ -582,7 +583,7 @@ a broken link, say — is retried on every call.
 ```python
 import os
 
-# O(n) from 3.12; through 3.11 a deep walk also pays for its depth
+# O(n·L) from 3.12; through 3.11 a deep walk also pays for its depth
 for dirpath, dirnames, filenames in os.walk("."):
     for filename in filenames:
         path = os.path.join(dirpath, filename)  # O(L)

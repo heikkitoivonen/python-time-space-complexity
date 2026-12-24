@@ -14,14 +14,14 @@ the syntax tree and the code object - is O(n), and so is everything here that co
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `codeop.compile_command(source, filename="<input>", symbol="single")` | O(n) | O(n) | A code object for complete input, `None` for incomplete input, `SyntaxError` for invalid input; remembers nothing between calls |
+| `codeop.compile_command(source, filename="<input>", symbol="single", flags=0)` | O(n) | O(n) | A code object for complete input, `None` for incomplete input, `SyntaxError` for invalid input; remembers nothing between calls. `flags`, Python 3.14+, reach only the check for complete input: the code object is compiled without them |
 
 ### Compile
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `codeop.Compile()` | O(1) | O(1) | |
-| `compiler(source, filename, symbol)`, `Compile.__call__()` | O(n) | O(n) | Takes the source, filename and mode arguments of the built-in `compile()`; `__future__` statements it has compiled stay in force for later calls |
+| `compiler(source, filename, symbol, flags=0)`, `Compile.__call__()` | O(n) | O(n) | Takes the source, filename and mode arguments of the built-in `compile()`, and from Python 3.13.1 its `flags`, for that call; `__future__` statements it has compiled stay in force for later calls, as does a `__future__` feature turned on through `flags` |
 
 ### CommandCompiler
 

@@ -265,7 +265,8 @@ assert unframe(message) == b'hello'
 
 - **Python 3.13+**: `repr()` of a `Struct` shows its format, O(m)
 - **Python 3.14+**: Added the `F` and `D` format characters for complex numbers
-- **Python 3.15+**: `Struct.format` returns the stored string instead of building a new one, O(1)
+- **Python 3.15+**: `Struct.format` returns the stored string instead of building a new one, O(1);
+  added the `Zf` and `Zd` format characters for complex numbers, to be preferred over `F` and `D`
 - **All Python 3**: Native mode (`@`, the default) uses the platform's sizes and alignment; the
   standard modes do not
 

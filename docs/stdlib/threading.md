@@ -20,7 +20,7 @@ primitive's waiter queue, which is the O(q) term in the wait rows.
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `Thread(group=None, target=None, name=None, args=(), kwargs=None, *, daemon=None)` | O(1) | O(1) | Nothing runs, and `enumerate()` does not list it, until `start()` |
+| `Thread(group=None, target=None, name=None, args=(), kwargs=None, *, daemon=None, context=None)` | O(1) | O(1) | Nothing runs, and `enumerate()` does not list it, until `start()`. `context`, Python 3.14+, is the `contextvars.Context` the thread runs in; without it the thread starts with an empty one, or a copy of the caller's when `sys.flags.thread_inherit_context` is set |
 | `Thread.start()` | O(u) | O(s) | Returns once the new thread is running and has stored its `ident` |
 | `Thread.run()` | O(f) | O(f) | Calls the target once, or nothing without one; `start()` runs it in the new thread, a direct call in the caller's |
 | `Thread.join(timeout=None)` | O(w) | O(1) | Immediate on a finished thread; a timeout that expires returns with the thread still alive |
@@ -425,7 +425,8 @@ assert not worker.is_alive()
 - **Python 3.12+**: `settrace_all_threads()` and `setprofile_all_threads()` added
 - **Python 3.13+**: the optional free-threaded build runs Python code in parallel without the GIL;
   the default build still runs bytecode in one thread at a time
-- **Python 3.14+**: `RLock.locked()` added; passing arguments to `RLock()` is deprecated
+- **Python 3.14+**: `RLock.locked()` and the `context` argument of `Thread()` added; passing
+  arguments to `RLock()` is deprecated
 - **Python 3.15+**: `serialize_iterator`, `synchronized_iterator` and `concurrent_tee` added;
   passing arguments to `RLock()` raises `TypeError`
 

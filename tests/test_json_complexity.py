@@ -861,6 +861,24 @@ class TestDecodingHooks:
         assert pairs_seen == [[("b", 1), ("a", 2)]]
         assert dict_calls == []
 
+    @pytest.mark.skipif(sys.version_info < (3, 15), reason="version: array_hook is 3.15+")
+    def test_array_hook_receives_each_finished_list_innermost_first(self) -> None:
+        calls: list[Any] = []
+
+        def hook(values: list[Any]) -> tuple[Any, ...]:
+            assert type(values) is list
+            calls.append(list(values))
+            return tuple(values)
+
+        text = '[[1, 2], [], {"a": [3]}]'
+        options: dict[str, Any] = {"array_hook": hook}
+        expected = ((1, 2), (), {"a": (3,)})
+
+        assert json.loads(text, **options) == expected
+        assert calls == [[1, 2], [], [3], [(1, 2), (), {"a": (3,)}]]
+        assert json.load(io.StringIO(text), **options) == expected
+        assert json.JSONDecoder(**options).decode(text) == expected
+
     def test_number_hooks_receive_the_literal_text(self) -> None:
         ints: list[str] = []
         floats: list[str] = []

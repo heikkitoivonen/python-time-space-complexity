@@ -22,7 +22,9 @@ Measurement scope:
   parser: the abbreviation costs more than 50x across that range and the
   exact spelling less than 3x. Ambiguous and unknown prefixes are asserted
   to reach `error()`, and `get_option()`/`has_option()` to reject an
-  abbreviation.
+  abbreviation. An ambiguous one that fits 1,024 options makes over 20x the
+  string comparisons of one that fits 64, and under 64x: sorting p strings is
+  O(p log p), where a scan would be 16x and comparing all pairs 256x.
 * `get_default_values()` and `parse_args()` without `values` call
   `check_value` once per option with a string default, 1,000 times for
   1,000 such options; `parse_args()` given a `Values` converts no default,
@@ -79,6 +81,7 @@ import collections
 import io
 import optparse
 import pathlib
+import random
 import re
 import subprocess
 import sys
@@ -324,6 +327,33 @@ class TestLongOptionLookup:
 
         with pytest.raises(ValueError, match="ambiguous option: --ver"):
             parser.parse_args(["--ver"])
+
+    def test_an_ambiguous_prefix_sorts_the_strings_it_fits(self) -> None:
+        comparisons = 0
+
+        class CountingStr(str):
+            def __lt__(self, other: str) -> bool:
+                nonlocal comparisons
+                comparisons += 1
+                return super().__lt__(other)
+
+        def counted(fits: int) -> int:
+            nonlocal comparisons
+            parser = RaisingParser(add_help_option=False)
+            numbers = list(range(fits))
+            random.Random(0).shuffle(numbers)
+            for number in numbers:
+                parser.add_option(CountingStr(f"--name{number:06d}"), action="store_true")
+            comparisons = 0
+            with pytest.raises(ValueError, match="ambiguous option") as caught:
+                parser.parse_args(["--name"])
+            listed = str(caught.value).partition("(")[2].rstrip("?)").split(", ")
+            assert listed == [f"--name{number:06d}" for number in range(fits)]
+            return comparisons
+
+        ratio = counted(1_024) / counted(64)
+
+        assert 20 < ratio < 64, f"16x the matching options cost x{ratio:.1f} comparisons"
 
     def test_an_unknown_option_is_an_error(self) -> None:
         with pytest.raises(ValueError, match="no such option: --nope"):

@@ -11,7 +11,12 @@ does.
 
 The bounds that carry more than one term:
 
-* os.walk is O(n) in time from 3.12 and O(P) in space. Timed with os.scandir
+* os.scandir is O(n·L) for n entries under a path of length L, because every
+  entry carries that path joined to its name: 1,000 entries kept from a
+  directory whose name is 99 characters longer hold over 90,000 more bytes, and
+  the same two directories scanned by descriptor differ by under 10,000.
+* os.walk is O(n·L) in time from 3.12 and O(P) in space. The L is scandir's,
+  whose entries it reads; the factor n is what is timed here. Timed with os.scandir
   replaced by synthetic entries and followlinks=True, so that neither scandir
   nor the os.path.islink() check makes a syscall, 4x the entries of a chain
   costs x4.37 from 3.12 - one visit per entry. Through 3.11 the same
@@ -382,6 +387,51 @@ class TestCountingHarness:
         assert counter.total == 0, (
             f"the wrapper is not on this path, so a zero here is not evidence: {counter.total}"
         )
+
+
+class TestScandirBuildsAPathPerEntry:
+    """`os.scandir(path)` | O(n·L) | O(L): each entry holds `path` joined to its
+    name, or the name alone when scanned by descriptor."""
+
+    ENTRIES = 1_000
+
+    def _kept_bytes(self, target: Any) -> int:
+        def keep() -> list[os.DirEntry[str]]:
+            with os.scandir(target) as entries:
+                return list(entries)
+
+        return peak_bytes(keep)
+
+    @pytest.fixture
+    def directories(self, tmp_path: pathlib.Path) -> list[pathlib.Path]:
+        made = [tmp_path / "d", tmp_path / ("d" * 100)]
+        for directory in made:
+            directory.mkdir()
+            for index in range(self.ENTRIES):
+                (directory / f"{index:04d}").touch()
+        return made
+
+    def test_the_directory_path_is_copied_into_every_entry(
+        self, directories: list[pathlib.Path]
+    ) -> None:
+        short, long = (self._kept_bytes(str(directory)) for directory in directories)
+
+        assert long - short > 90 * self.ENTRIES, f"{short} and {long} bytes"
+
+    @pytest.mark.skipif(
+        os.scandir not in os.supports_fd,
+        reason="platform: Windows has no directory descriptors to scan",
+    )
+    def test_a_descriptor_scan_holds_names_alone(self, directories: list[pathlib.Path]) -> None:
+        kept = []
+        for directory in directories:
+            descriptor = os.open(directory, os.O_RDONLY)
+            try:
+                kept.append(self._kept_bytes(descriptor))
+            finally:
+                os.close(descriptor)
+
+        assert abs(kept[1] - kept[0]) < 10 * self.ENTRIES, f"{kept} bytes"
 
 
 # gh-89727 rewrote _walk() around an explicit stack; the commit first ships in

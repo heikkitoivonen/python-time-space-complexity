@@ -7,11 +7,12 @@ cells for a month and twelve months for a year.
 
 With default arguments every operation on this page is O(1). What a caller can grow is the text
 layout: `w` is the character width a `TextCalendar` method is given (its `width`, `w` or `n`
-argument) or the length of the text `format()` makes of a `Day` or `Month` member, `l` is the
-lines per week, and `c` is the spaces between month columns. `m`, the months per row, is taken as
-at most 12. Years, months and days are priced as machine-size integers, a week as the seven days
-the grids produce, day and month names, CSS class names, the stylesheet URL and format specs as
-fixed-size strings, and each `strftime()` or `setlocale()` call as O(1).
+argument) or, for `format()` of a `Day` or `Month` member, the length of the text it makes or the
+spec's precision where that is larger, `l` is the lines per week, and `c` is the spaces between
+month columns. `m`, the months per row, is taken as at most 12. Years, months and days are priced as
+machine-size integers, a week as the seven days the grids produce, day and month names, CSS class
+names, the stylesheet URL and format specs as fixed-size strings, and each `strftime()` or
+`setlocale()` call as O(1).
 
 ## Complexity Reference
 

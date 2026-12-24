@@ -175,6 +175,7 @@ blocked cannot hang the interpreter at exit.
 
 from __future__ import annotations
 
+import contextvars
 import copy
 import functools
 import pathlib
@@ -308,6 +309,30 @@ class TestThreadsStartAndJoin:
 
         assert calls == [(thread.ident, (1, 2), {"k": 3})]
         assert thread.ident != threading.get_ident()
+
+    @pytest.mark.skipif(sys.version_info < (3, 14), reason="version: context is 3.14+")
+    def test_the_thread_runs_in_the_context_it_is_given(self) -> None:
+        variable = contextvars.ContextVar("variable", default="empty")
+        given = contextvars.copy_context()
+        given.run(variable.set, "given")
+        seen: list[str] = []
+
+        def run_with(options: dict[str, Any]) -> None:
+            thread = threading.Thread(
+                target=lambda: seen.append(variable.get()), daemon=True, **options
+            )
+            thread.start()
+            join_all([thread])
+
+        def from_a_caller() -> None:
+            variable.set("caller")
+            run_with({"context": given})
+            run_with({})
+
+        contextvars.copy_context().run(from_a_caller)
+
+        inherited = getattr(sys.flags, "thread_inherit_context", 0)
+        assert seen == ["given", "caller" if inherited else "empty"]
 
     def test_a_direct_run_call_runs_the_target_in_the_caller(self) -> None:
         calls: list[int] = []
