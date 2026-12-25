@@ -82,8 +82,8 @@ Measurement scope:
   2,000 strings, is the same for one string of 10 or 1,000,000 characters, and
   counts `encoding`, `errors` and a protocol 0 persistent ID a character for a
   byte. Protocols 0-3 leave a line behind after a pickled function and protocol
-  4 and 5 leave none. A timing test has IDs of 100,000, 1,000,000 and 10,000,000
-  characters cost between 3x and 50x per 10x step.
+  4 and 5 leave none. A timing test has an ID of 10,000,000 characters cost
+  between 50x and 50,000x one of 10,000.
 * Attributes: `Pickler.persistent_id` and `Unpickler.persistent_load` assigned on
   an instance are read back by identity and called by the next `dump()` or
   `load()`; from 3.13 this holds in a subclass that defines the method too, and
@@ -871,7 +871,7 @@ class TestSizeof:
 
     @pytest.mark.timing
     def test_an_unpickler_scans_the_last_text_line(self) -> None:
-        sizes = (100_000, 1_000_000, 10_000_000)
+        sizes = (10_000, 10_000_000)
         unpicklers = [loaded_id(size) for size in sizes]
 
         durations = [
@@ -879,8 +879,9 @@ class TestSizeof:
             for u in unpicklers
         ]
 
-        steps = [durations[i + 1] / durations[i] for i in range(2)]
-        assert all(3 < step < 50 for step in steps), f"10x steps: {steps} ({durations} ns)"
+        # Linear is 1,000x, quadratic 1,000,000x; a scan also slows once it outgrows the caches
+        ratio = durations[1] / durations[0]
+        assert 50 < ratio < 50_000, f"1,000x the line cost x{ratio:.0f} ({durations} ns)"
 
 
 class CountingPickler(pickle.Pickler):

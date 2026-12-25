@@ -90,9 +90,9 @@ Measurement scope:
   prints a `*get*` line for every line of an article. `NNTP.debug` is
   `NNTP.set_debuglevel`.
 * `decode_header()`: 30x the encoded words, separated by spaces, cost
-  between 150x and 5,000x, where linear gives 30x, quadratic 900x and cubic
-  27,000x; the same on adjacent
-  words; 100x the characters of a header with no encoded word cost under
+  over 150x, where linear gives 30x and quadratic 900x, and under 5x the
+  growth of popping a list of four items a word empty from the front, the
+  quadratic step in `email.header`; the same on adjacent words; 100x the characters of a header with no encoded word cost under
   1,000x.
 * Exceptions: a 4xx reply raises `NNTPTemporaryError`, a 5xx
   `NNTPPermanentError`, an unexpected 2xx `NNTPReplyError`, a reply starting
@@ -1356,8 +1356,18 @@ class TestDecodeHeader:
         times = [best_ns(lambda h=h: nntplib.decode_header(h), 3) for h in headers]
 
         ratio = times[1] / times[0]
-        assert 150 < ratio < 5_000, (
-            f"30x the encoded words cost {ratio:.0f}x; linear is 30x, quadratic 900x"
+        assert ratio > 150, f"30x the encoded words cost {ratio:.0f}x; linear is 30x"
+
+        def drain(length: int) -> None:
+            parts = [None] * length
+            while parts:
+                parts.pop(0)
+
+        # The quadratic step, which grows faster than 900x where large block moves are slow
+        drains = [best_ns(lambda w=w: drain(4 * w), 3) for w in (500, 15_000)]
+        quadratic = drains[1] / drains[0]
+        assert ratio < 5 * quadratic, (
+            f"30x the encoded words cost {ratio:.0f}x, and popping a list empty {quadratic:.0f}x"
         )
 
     @pytest.mark.timing

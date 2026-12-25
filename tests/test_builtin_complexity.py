@@ -79,6 +79,10 @@ class TestListComplexity:
     SMALL_SIZE = 1_000
     LARGE_SIZE = 100_000
     SIZE_RATIO = LARGE_SIZE / SMALL_SIZE
+    # Shifting every element is a block move. On one x86-64 runner 100x the elements cost
+    # 1,565x; 1,000x the elements leaves room for that below a quadratic 1,000,000x.
+    SHIFT_SIZE = 1_000_000
+    SHIFT_RATIO = SHIFT_SIZE / SMALL_SIZE
 
     @pytest.mark.timing
     def test_len_is_o1(self) -> None:
@@ -156,8 +160,8 @@ class TestListComplexity:
     @pytest.mark.timing
     def test_pop_first_is_on(self) -> None:
         """pop(0) should be O(n) - must shift all elements."""
-        small_list = list(range(self.SMALL_SIZE))
-        large_list = list(range(self.LARGE_SIZE))
+        small_list = [0] * self.SMALL_SIZE
+        large_list = [0] * self.SHIFT_SIZE
 
         def pop_first_small() -> None:
             val = small_list.pop(0)
@@ -170,7 +174,7 @@ class TestListComplexity:
         small_time = measure_time(pop_first_small, iterations=50)
         large_time = measure_time(pop_first_large, iterations=50)
 
-        assert is_linear_time(small_time, large_time, self.SIZE_RATIO), (
+        assert is_linear_time(small_time, large_time, self.SHIFT_RATIO, tolerance=100), (
             f"pop(0) doesn't appear linear: {small_time:.2e}s vs {large_time:.2e}s"
         )
         assert large_time > small_time * 2, (
@@ -180,8 +184,8 @@ class TestListComplexity:
     @pytest.mark.timing
     def test_insert_at_beginning_is_on(self) -> None:
         """insert(0, x) should be O(n) - must shift all elements."""
-        small_list = list(range(self.SMALL_SIZE))
-        large_list = list(range(self.LARGE_SIZE))
+        small_list = [0] * self.SMALL_SIZE
+        large_list = [0] * self.SHIFT_SIZE
 
         def insert_first_small() -> None:
             small_list.insert(0, 0)
@@ -194,7 +198,7 @@ class TestListComplexity:
         small_time = measure_time(insert_first_small, iterations=50)
         large_time = measure_time(insert_first_large, iterations=50)
 
-        assert is_linear_time(small_time, large_time, self.SIZE_RATIO), (
+        assert is_linear_time(small_time, large_time, self.SHIFT_RATIO, tolerance=100), (
             f"insert(0, x) doesn't appear linear: {small_time:.2e}s vs {large_time:.2e}s"
         )
         assert large_time > small_time * 2, (
