@@ -115,7 +115,7 @@ on 3.11.18:
   counting int subclass calls it once at every protocol from 2 up and not at
   0 or 1.
 
-`int.__getattribute__` is in `vars(int)`, and so audited, on 3.11 only,
+`int.__getattribute__` is in `vars(int)`, and so audited, before 3.14 only,
 which is asserted; its row is checked by looking up `real` and
 `denominator`. The q * b division term of `round(x, ndigits)` follows from
 the `//` row and is not timed: the timing holds x at 2,000. The length of a
@@ -1276,8 +1276,8 @@ class TestObjectProtocol:
         assert int.__getattribute__(x, "real") is x
         assert int.__getattribute__(x, "denominator") == 1
 
-    def test_getattribute_is_int_s_own_on_3_11_only(self) -> None:
-        assert ("__getattribute__" in vars(int)) == (sys.version_info < (3, 12))
+    def test_getattribute_is_int_s_own_before_3_14(self) -> None:
+        assert ("__getattribute__" in vars(int)) == (sys.version_info < (3, 14))
 
 
 DUNDERS = sorted(audit.audited_dunders(int))
