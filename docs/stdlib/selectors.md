@@ -8,10 +8,11 @@ itself.
 
 `n` is the file objects registered with a selector, and `k` is the `(key, events)` pairs one
 `select()` call returns - one per ready file object, or two for a file kqueue reports ready for
-reading and writing separately. The bounds price the work of one call, not the time it spends waiting for
-a descriptor to become ready, and treat a system call that adds, changes or removes one
-descriptor as O(1). A file object is an integer descriptor or anything with a `fileno()` method,
-which every method that takes one calls to find its registration.
+reading and writing separately. The bounds price the work of one call, not the time it spends
+waiting for a descriptor to become ready, and treat a system call that adds, changes or removes one
+descriptor as O(1), along with comparing two `data` objects, which `modify()` may do. A file object
+is an integer descriptor or anything with a `fileno()` method, which every method that takes one
+calls to find its registration.
 
 ## Complexity Reference
 
@@ -32,22 +33,23 @@ which every method that takes one calls to find its registration.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `selectors.BaseSelector` | O(1) | O(1) | Abstract; a subclass supplies `register`, `unregister`, `select` and `get_map`, and inherits `modify` as `unregister` plus `register` |
-| `BaseSelector.register(fileobj, events, data=None)` | O(1) | O(1) | Returns the new `SelectorKey`; `KeyError` if the descriptor is already registered, `ValueError` if `events` is empty or has unknown bits |
+| `BaseSelector.register(fileobj, events, data=None)` | O(1) | O(1) | Returns the new `SelectorKey`; `KeyError` if the descriptor is already registered, `ValueError` if `events` is empty or has unknown bits. O(n) for a closed `fileobj`, as for `unregister`, and always an error |
 | `BaseSelector.unregister(fileobj)` | O(1) | O(1) | O(n) once `fileobj` is closed: when `fileno()` fails, every registration is scanned for the object |
-| `BaseSelector.modify(fileobj, events, data=None)` | O(1) | O(1) | Returns the updated `SelectorKey`; changing only `data` makes no system call |
+| `BaseSelector.modify(fileobj, events, data=None)` | O(1) | O(1) | Returns the updated `SelectorKey`; changing only `data` makes no system call. O(n) once `fileobj` is closed, as for `unregister` |
 | `BaseSelector.select(timeout=None)` | O(n) or O(k) | O(k) to O(n) | Returns k `(key, events)` pairs; the cost is the implementation's, below. `timeout <= 0` polls and `None` blocks |
-| `BaseSelector.get_key(fileobj)` | O(1) | O(1) | `KeyError` if not registered, `RuntimeError` once the selector is closed |
+| `BaseSelector.get_key(fileobj)` | O(1) | O(1) | `KeyError` if not registered, `RuntimeError` once the selector is closed. O(n) once `fileobj` is closed, as for `unregister`, with `ValueError` if it is not registered |
 | `BaseSelector.get_map()` | O(1) | O(1) | The same read-only view on every call, not a copy; `None` once closed |
-| `len(mapping)`, `mapping[fileobj]`, `fileobj in mapping` | O(1) | O(1) | On the view `get_map()` returns |
+| `len(mapping)`, `mapping[fileobj]`, `fileobj in mapping` | O(1) | O(1) | On the view `get_map()` returns. A lookup is O(n) once `fileobj` is closed, as for `unregister` |
 | Iterating the view | O(n) | O(1) | Yields file descriptors, not file objects; `.values()` yields the keys |
-| `BaseSelector.close()`, leaving a `with` block | O(n) | O(1) | Drops every registration and closes the kernel object, if there is one; the registered files stay open |
+| `with selector:`, `BaseSelector.__enter__()` | O(1) | O(1) | Returns the selector itself |
+| `BaseSelector.close()`, leaving a `with` block, `BaseSelector.__exit__(*args)` | O(n) | O(1) | Drops every registration and closes the kernel object, if there is one; the registered files stay open. Leaving the block closes the selector even when the block raises, and lets the exception propagate. Closing twice is safe |
 
 ### select() by implementation
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `SelectSelector.select(timeout=None)` | O(n) | O(n) | Every registered descriptor is copied into the `select()` call and checked on return |
-| `PollSelector.select(timeout=None)` | O(n) | O(k) | The kernel walks the whole n-entry array the selector keeps between calls; the first call after registrations change rebuilds it, resizing it to n |
+| `PollSelector.select(timeout=None)` | O(n) | O(k) | The kernel walks the whole n-entry array the selector keeps between calls; the first call after registrations change rebuilds it, O(n) space |
 | `EpollSelector.select(timeout=None)` | O(k) | O(n) | The kernel hands back only ready descriptors, but each call allocates a result buffer sized for all n |
 | `KqueueSelector.select(timeout=None)` | O(k) | O(n) | As epoll |
 | `DevpollSelector.select(timeout=None)` | O(k) | O(k) | Reuses the array allocated at construction |
@@ -58,13 +60,18 @@ which every method that takes one calls to find its registration.
 |-----------|------|-------|-------|
 | `selectors.SelectorKey` | O(1) | O(1) | A named tuple: `modify` replaces a registration's key rather than changing it in place |
 | `SelectorKey.fileobj`, `SelectorKey.fd`, `SelectorKey.events`, `SelectorKey.data` | O(1) | O(1) | What was registered, its descriptor, the event mask, and the attached object |
+| `repr(key)`, `SelectorKey.__repr__()` | O(r) | O(r) | Every field as `name=value`; r = characters in the result, taken as the cost of the `repr()` of `fileobj` and `data` |
+| `copy.copy(key)`, `SelectorKey.__getnewargs__()` | O(1) | O(1) | `__getnewargs__()` returns the fields as a plain tuple; the copy shares `fileobj` and `data`. Pickling also pickles both, so it raises `TypeError` for a key that holds a socket |
+| `copy.replace(key, ...)`, `SelectorKey.__replace__(...)` | O(1) | O(1) | Python 3.13+; a new key sharing every field not replaced, which leaves the selector's registration as it was |
 | `selectors.EVENT_READ`, `selectors.EVENT_WRITE` | O(1) | O(1) | Bit flags, combined with bitwise or to watch both |
 
 ## Choosing a Selector
 
 `DefaultSelector` is not a class of its own but whichever implementation the platform supports
 best, and all of them share the `BaseSelector` interface. Use it as a context manager so the
-kernel object is released.
+kernel object is released, and do not use it once closed: `register()` and `select()` then raise
+`ValueError` on `EpollSelector`, `KqueueSelector` and `DevpollSelector`, but `SelectSelector` and
+`PollSelector` still accept both.
 
 ```python
 import selectors
@@ -192,8 +199,10 @@ every registration on each call, so their `select()` is O(k) in time and O(n) in
 ## Unregistering Before Closing
 
 Registrations are found by descriptor. Once a file is closed, its `fileno()` fails, and
-`unregister()`, `modify()` and `get_key()` fall back to scanning every registration for the object
-itself - O(n) per call. Unregister first.
+`register()`, `unregister()`, `modify()`, `get_key()` and lookups in the registration map fall back
+to scanning every registration for the object itself - O(n) per call. A closed file that is not
+registered raises `ValueError` after the scan, not `KeyError`, and so does testing it with `in`.
+Unregister first.
 
 ```python
 import selectors

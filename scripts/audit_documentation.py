@@ -22,7 +22,12 @@ from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
 from functools import cache
 from pathlib import Path
-from types import ModuleType
+from types import (
+    ClassMethodDescriptorType,
+    MethodDescriptorType,
+    ModuleType,
+    WrapperDescriptorType,
+)
 from typing import Any
 
 BUILTIN_CONSTANTS = {"False", "True", "None", "Ellipsis", "NotImplemented", "__debug__"}
@@ -223,6 +228,80 @@ SPECIAL_BUILTINS = {"__import__"}
 # Importing these runs a program (antigravity opens a web browser, idlelib.idle starts
 # IDLE), so their names are read from source instead.
 PROGRAM_MODULES = {"antigravity", "idlelib.idle"}
+# A class's own row prices its construction, and __annotate__ is annotation metadata.
+UNAUDITED_DUNDERS = {"__init__", "__new__", "__annotate__", "__annotate_func__"}
+# Types a module hands out without binding them, keyed by the spelling the official
+# inventory gives them, with the type's binding - or, when nothing binds it at all, the
+# qualified name it gives itself - and the owner name a page may use instead (a page writes
+# `reader.line_num` for the inventory's csvreader.line_num). uninspected_types() lists the
+# documented types that need an entry, and those whose entry finds nothing on this build.
+RETURNED_TYPES = {
+    "csv.csvreader": ("_csv.Reader", "reader"),
+    "csv.csvwriter": ("_csv.Writer", "writer"),
+    "csv.csvreader.dialect": ("_csv.Dialect", "dialect"),
+    "csv.csvwriter.dialect": ("_csv.Dialect", "dialect"),
+    "__future__._Feature": ("__future__._Feature", "_Feature"),
+    "argparse._SubParsersAction": ("argparse._SubParsersAction", "_SubParsersAction"),
+    "asyncio.loop": ("asyncio.SelectorEventLoop", "loop"),
+    # The inventory's name for the class a namedtuple() call returns; any bound one will do.
+    "collections.somenamedtuple": ("difflib.Match", "Point"),
+    "contextlib._GeneratorContextManager": (
+        "contextlib._GeneratorContextManager",
+        "_GeneratorContextManager",
+    ),
+    "contextlib._AsyncGeneratorContextManager": (
+        "contextlib._AsyncGeneratorContextManager",
+        "_AsyncGeneratorContextManager",
+    ),
+    "functools.lru_cache": ("functools._lru_cache_wrapper", "lru_cache"),
+    "imaplib.IMAP4.Idler": ("imaplib.Idler", "Idler"),
+    "itertools.tee": ("itertools._tee", "tee"),
+    "itertools._grouper": ("itertools._grouper", "group"),
+    "threading.RLock": ("_thread.RLock", "RLock"),
+    "threading.Lock": ("_thread.LockType", "Lock"),
+    # One inventory name for two classes. Aifc_read defines no dunder the writer does not; its
+    # own methods stay documented but unresolved.
+    "aifc.aifc": ("aifc.Aifc_write", "Aifc_write"),
+    "ctypes._CFuncPtr": ("_ctypes.CFuncPtr", "_CFuncPtr"),
+    "ctypes._FuncPtr": ("_ctypes.CFuncPtr", "_CFuncPtr"),
+    "ctypes._Pointer": ("_ctypes._Pointer", "_Pointer"),
+    "ctypes._SimpleCData": ("_ctypes._SimpleCData", "_SimpleCData"),
+    "curses.panel.Panel": ("_curses_panel.panel", "Panel"),
+    "ossaudiodev.oss_audio_device": ("ossaudiodev.oss_audio_device", "oss_audio_device"),
+    "ossaudiodev.oss_mixer_device": ("ossaudiodev.oss_mixer_device", "oss_mixer_device"),
+    "sunau.AU_read": ("sunau.Au_read", "Au_read"),
+    "sunau.AU_write": ("sunau.Au_write", "Au_write"),
+    "unittest.mock.call": ("unittest.mock._Call", "call"),
+    "dbm.dumb.dumbdbm": ("dbm.dumb._Database", "dumbdbm"),
+    "dbm.gnu.gdbm": ("_gdbm.gdbm", "gdbm"),
+    "dbm.ndbm.ndbm": ("_dbm.dbm", "ndbm"),
+    "dbm.sqlite3.sqlite3": ("dbm.sqlite3._Database", "sqlite3"),
+    "hashlib.hash": ("_hashlib.HASH", "hash"),
+    "hashlib.shake": ("_hashlib.HASHXOF", "shake"),
+    # A 'c' array's SynchronizedString, and the class synchronized() builds for a Structure,
+    # define no dunder these two lack.
+    "multiprocessing.Array": ("multiprocessing.sharedctypes.SynchronizedArray", "Array"),
+    "multiprocessing.Barrier": ("multiprocessing.synchronize.Barrier", "Barrier"),
+    "multiprocessing.BoundedSemaphore": (
+        "multiprocessing.synchronize.BoundedSemaphore",
+        "BoundedSemaphore",
+    ),
+    "multiprocessing.Condition": ("multiprocessing.synchronize.Condition", "Condition"),
+    "multiprocessing.Event": ("multiprocessing.synchronize.Event", "Event"),
+    "multiprocessing.JoinableQueue": ("multiprocessing.queues.JoinableQueue", "JoinableQueue"),
+    "multiprocessing.Lock": ("multiprocessing.synchronize.Lock", "Lock"),
+    "multiprocessing.Queue": ("multiprocessing.queues.Queue", "Queue"),
+    "multiprocessing.RLock": ("multiprocessing.synchronize.RLock", "RLock"),
+    "multiprocessing.Semaphore": ("multiprocessing.synchronize.Semaphore", "Semaphore"),
+    "multiprocessing.SimpleQueue": ("multiprocessing.queues.SimpleQueue", "SimpleQueue"),
+    "multiprocessing.Value": ("multiprocessing.sharedctypes.Synchronized", "Value"),
+    "os.scandir": ("posix.ScandirIterator", "scandir"),
+    "select.poll": ("select.poll", "poll"),
+    "webbrowser.controller": ("webbrowser.BaseBrowser", "controller"),
+    "xml.parsers.expat.xmlparser": ("pyexpat.xmlparser", "xmlparser"),
+    "zlib.Compress": ("zlib.Compress", "Compress"),
+    "zlib.Decompress": ("zlib.Decompress", "Decompress"),
+}
 # POSIX start methods read os.WNOHANG at import, so on Windows they raise
 # AttributeError rather than ImportError; they are unavailable there, not broken.
 POSIX_ONLY_MODULES = {
@@ -248,6 +327,7 @@ CLASS_PAGES = {
     "collections.Counter": "counter",
     "collections.OrderedDict": "ordereddict",
     "collections.namedtuple": "namedtuple",
+    "collections.somenamedtuple": "namedtuple",
     # A submodule whose page name is not its dotted module name.
     "concurrent.futures": "concurrent_futures",
     "xml.parsers.expat": "pyexpat",
@@ -459,6 +539,28 @@ def field_owner(cls: type, member: str) -> type:
     )
 
 
+def unbound_extension_path(obj: Any, cls: type) -> tuple[str, str] | None:
+    """Name an extension type no module binds by the module and name its C code gives it.
+
+    Only C code makes method and slot descriptors, and an extension type's module and
+    qualified name come from its C definition, so ``_ctypes._CData.__reduce__`` is one
+    name however many ctypes types inherit it. It names one definition as long as no two
+    extension types share it, and only while nothing is bound under it. A Python class
+    gets no such name: two calls to one class factory make distinct classes under one
+    qualified name.
+    """
+    descriptors = (MethodDescriptorType, WrapperDescriptorType, ClassMethodDescriptorType)
+    if not isinstance(obj, descriptors) or obj.__objclass__ is not cls:
+        return None
+    vacant = object()
+    target: Any = sys.modules.get(cls.__module__)
+    for part in cls.__qualname__.split("."):
+        target = inspect.getattr_static(target, part, vacant)
+        if target is vacant:
+            return cls.__module__, cls.__qualname__
+    return None
+
+
 def api_record(name: str, obj: Any, kind: str, owner: type | None = None) -> dict[str, str]:
     """Attach stable identities while keeping unrelated equal-valued attributes distinct."""
     definition = definition_path(obj) if callable(obj) else None
@@ -468,6 +570,8 @@ def api_record(name: str, obj: Any, kind: str, owner: type | None = None) -> dic
         member = name.rsplit(".", 1)[-1]
         defining = field_owner(owner, member)
         owner_path = definition_path(defining)
+        if owner_path is None and defining is not owner:
+            owner_path = unbound_extension_path(obj, defining)
         if owner_path is not None:
             definition = (owner_path[0], f"{owner_path[1]}.{member}")
     canonical = ".".join(part for part in definition if part) if definition else name
@@ -600,6 +704,89 @@ def class_members(cls: type) -> set[str]:
     return members
 
 
+def is_dunder(name: str) -> bool:
+    """``__name__`` spellings, which the single-underscore rules would otherwise drop."""
+    return len(name) > 4 and name.startswith("__") and name.endswith("__")
+
+
+def audited_dunders(cls: type) -> set[str]:
+    """Dunder methods a class defines, or resolves to a definition outside ``builtins``.
+
+    What ``object`` and the other builtin types supply belongs on their own pages, even
+    when a later base also defines the name, so a builtin type counts only its own; data
+    such as ``__doc__``, ``__dict__`` or ``__hash__ = None`` is not a method.
+    """
+    candidates = {
+        member
+        for base in cls.__mro__
+        for member in vars(base)
+        if is_dunder(member) and member not in UNAUDITED_DUNDERS
+    }
+    return {
+        member
+        for member in candidates
+        if ((owner := field_owner(cls, member)) is cls or owner.__module__ != "builtins")
+        and (
+            callable(value := inspect.getattr_static(cls, member, None))
+            or isinstance(value, (classmethod, staticmethod))
+        )
+    }
+
+
+def loaded_type(path: str) -> type | None:
+    """Find a type no module binds, such as zlib.Compress, by the name it gives itself."""
+    for cls in type.__subclasses__(object):
+        if f"{cls.__module__}.{cls.__qualname__}" == path:
+            return cls
+    return None
+
+
+def returned_types(module: str, apis: dict[str, Any]) -> list[tuple[str, type]]:
+    """Resolve a module's RETURNED_TYPES bindings without calling the factories."""
+    found = []
+    for name, (path, _) in RETURNED_TYPES.items():
+        # The innermost documented module owns the type; without a manifest, the outermost.
+        owner = name.rpartition(".")[0]
+        while "." in owner and apis.get(owner, {}).get("kind") != "module":
+            owner = owner.rpartition(".")[0]
+        if owner != module:
+            continue
+        source, _, binding = path.rpartition(".")
+        try:
+            value = getattr(importlib.import_module(source), binding, None)
+        except ImportError:
+            continue
+        if not inspect.isclass(value):
+            value = loaded_type(path)
+        if value is not None:
+            found.append((name, value))
+    return found
+
+
+def member_names(
+    cls: type, hints: dict[str, dict[str, set[str]]], dunders: bool
+) -> list[tuple[str, bool]]:
+    """Public members in name order, each flagged when it is an audited dunder."""
+    audited = audited_dunders(cls) if dunders else set()
+    members = class_members(cls) | documented_fields(cls, hints) | audited
+    return [
+        (member, member in audited)
+        for member in sorted(members)
+        if not member.startswith("_") or member in audited
+    ]
+
+
+def public_names(module: ModuleType, exports: set[str], apis: dict[str, Any]) -> list[str]:
+    """Module bindings in name order, less undocumented private ones and ``__main__``."""
+    return [
+        name
+        for name in sorted((set(dir(module)) | exports) - {"__main__"})
+        if not name.startswith("_")
+        or (name in exports and not undocumented_private(f"{module.__name__}.{name}", apis))
+        or (module is builtins and name in SPECIAL_BUILTINS)
+    ]
+
+
 def inspect_public_api(
     module: ModuleType, public_apis: dict[str, Any] | None = None
 ) -> dict[str, Any]:
@@ -608,9 +795,12 @@ def inspect_public_api(
     Public means a non-underscore binding from dir() or __all__; a single-underscore name
     in __all__ counts only when the official inventory documents it under the module's
     own __name__. Re-exported names are included, even when they may be implementation
-    imports. Class dunder members and constants are excluded; __import__ remains included
-    as a builtin API. A ``__main__`` binding is never resolved: that would run the program.
-    No API functions or constructors are called; descriptors are inspected statically.
+    imports. Constants are excluded; __import__ remains included as a builtin API. The
+    classes the inventory documents under the module's name, and its RETURNED_TYPES,
+    contribute their audited_dunders(), marked ``dunder``; a class it does not document
+    is listed for review without them. A ``__main__`` binding is never resolved: that
+    would run the program. No API functions or constructors are called; descriptors are
+    inspected statically.
     """
     items: list[dict[str, Any]] = []
     errors: list[str] = []
@@ -618,9 +808,9 @@ def inspect_public_api(
     excluded_names: list[str] = []
     apis = load_public_manifest()["apis"] if public_apis is None else public_apis
     hints = attribute_hints(apis)
-    exports = set(getattr(module, "__all__", ()))
+    exports: set[str] = set(getattr(module, "__all__", ()))
 
-    def visit(name: str, obj: Any, ancestors: tuple[type, ...] = ()) -> None:
+    def visit(name: str, obj: Any, ancestors: tuple[type, ...] = (), dunder: bool = False) -> None:
         kind = api_kind(name, obj, bool(ancestors))
         if kind == "constant":
             excluded_names.append(name)
@@ -629,39 +819,38 @@ def inspect_public_api(
             module, name, obj, kind, ancestors[-1] if ancestors else None
         )
         record["exported"] = not ancestors and name.removeprefix(module.__name__ + ".") in exports
+        record["dunder"] = dunder
+        record["routine"] = inspect.isroutine(obj)
         items.append(record)
         if not inspect.isclass(obj):
             items.extend(singleton_members(name, obj, enabled=not ancestors))
             return
-        if obj in ancestors:
-            return
-        members = class_members(obj) | documented_fields(obj, hints)
-        for member in sorted(members):
-            if member.startswith("_"):
-                continue
-            value = inspect.getattr_static(obj, member, None)
-            visit(f"{name}.{member}", value, (*ancestors, obj))
+        if obj not in ancestors:
+            visit_members(name, obj, ancestors)
 
-    names = set(dir(module)) | exports
-    for name in sorted(names - {"__main__"}):
-        if (
-            name.startswith("_")
-            and (name not in exports or undocumented_private(f"{module.__name__}.{name}", apis))
-            and not (module is builtins and name in SPECIAL_BUILTINS)
-        ):
-            continue
+    def visit_members(name: str, cls: type, ancestors: tuple[type, ...]) -> None:
+        documented = name in apis or name in RETURNED_TYPES
+        for member, dunder in member_names(cls, hints, documented):
+            value = inspect.getattr_static(cls, member, None)
+            visit(f"{name}.{member}", value, (*ancestors, cls), dunder)
+
+    for name in public_names(module, exports, apis):
         try:
             value = public_binding(module, name)
             visit(f"{module.__name__}.{name}", value)
         except Exception as exc:
             message = f"{module.__name__}.{name}: {type(exc).__name__}: {exc}"
             (unavailable if isinstance(exc, ImportError) else errors).append(message)
+    returned = returned_types(module.__name__, apis)
+    for name, cls in returned:
+        visit_members(name, cls, ())
     return {
         "items": items,
         "errors": errors,
         "unavailable": unavailable,
         "available": True,
         "excluded_names": excluded_names,
+        "returned_types": [name for name, _ in returned],
     }
 
 
@@ -831,6 +1020,16 @@ def mentions(text: str, name: str) -> bool:
     return re.search(r"(?<![\w])" + re.escape(name) + r"(?![\w])", text) is not None
 
 
+def mentions_member(text: str, member: str) -> bool:
+    """Match a member where its class is the subject, on its own page or under its heading.
+
+    A dunder qualified by another class, `bytes.__iter__`, is that class's.
+    """
+    if is_dunder(member):
+        return re.search(r"(?<![\w.])" + re.escape(member) + r"(?!\w)", text) is not None
+    return mentions(text, member)
+
+
 def is_scandir_call(node: ast.AST) -> bool:
     """Recognize the qualified factory without executing documentation code."""
     return (
@@ -909,22 +1108,34 @@ def documents_name(text: str, module: str, name: str, dedicated: bool = False) -
 
     A mention is evidence of coverage, not proof of a complexity bound. Qualified
     references, instance aliases, and headings supply class context. Ambiguous
-    unqualified mentions do not cover the same method on every class.
+    unqualified mentions do not cover the same method on every class. A returned type's
+    members may be spelled with the owner name RETURNED_TYPES gives it. A dunder needs
+    its owner's own name: an instance alias such as ``reader = csv.DictReader(...)``
+    would let ``reader.__iter__`` cover the dunder of every class assigned to ``reader``.
     """
     relative = name.removeprefix(module + ".")
     parts = relative.split(".")
     if len(parts) == 1:
         return mentions(text, parts[0])
     owner, member = parts[-2:]
-    if mentions(text, ".".join(parts[-2:])) or (
-        name.startswith("os.DirEntry.") and documents_direntry_member(text, member)
-    ):
+    if name.startswith("os.DirEntry.") and documents_direntry_member(text, member):
+        return True
+    spelling = RETURNED_TYPES.get(name.rsplit(".", 1)[0], ("", owner))[1]
+    return any(
+        documents_member(text, candidate, member, dedicated)
+        for candidate in dict.fromkeys((owner, spelling))
+    )
+
+
+def documents_member(text: str, owner: str, member: str, dedicated: bool) -> bool:
+    """Find ``owner.member``, an instance alias's member, or the member under its heading."""
+    if mentions(text, f"{owner}.{member}"):
         return True
     aliases = re.findall(r"\b(\w+)\s*=\s*(?:[\w.]+\.)?" + re.escape(owner) + r"\s*\(", text)
-    if any(mentions(text, f"{alias}.{member}") for alias in aliases):
+    if not is_dunder(member) and any(mentions(text, f"{alias}.{member}") for alias in aliases):
         return True
     if dedicated:
-        return mentions(text, member)
+        return mentions_member(text, member)
     lines = text.splitlines()
     for index, line in enumerate(lines):
         heading = re.match(r"^(#{1,6})\s+(.+)", line)
@@ -936,7 +1147,7 @@ def documents_name(text: str, module: str, name: str, dedicated: bool = False) -
             if following and len(following[1]) <= len(heading[1]):
                 break
             end += 1
-        if mentions("\n".join(lines[index:end]), member):
+        if mentions_member("\n".join(lines[index:end]), member):
             return True
     return False
 
@@ -954,7 +1165,12 @@ def preferred_occurrence(item: dict[str, Any]) -> tuple[bool, bool, int, str]:
 
 
 def occurrence_covered(root: Path, item: dict[str, Any], texts: dict[Path, str]) -> bool:
-    """Accept name evidence at any public alias's documentation location."""
+    """Accept name evidence at any public alias's documentation location.
+
+    A dunder may also be spelled with the class that defines it, ``_CData.__reduce__`` for
+    every ctypes type that inherits it, on the page of the occurrence it covers. A builtin's
+    spelling, ``object.__hash__``, belongs to the builtin's page.
+    """
     module, name = item["module"], item["name"]
     path = documentation_page(root, module, name)
     if not path.is_file():
@@ -965,8 +1181,17 @@ def occurrence_covered(root: Path, item: dict[str, Any], texts: dict[Path, str])
         name.startswith(qualified + ".") and path.stem == stem
         for qualified, stem in CLASS_PAGES.items()
     )
-    return (name == module and path.stem == module.lower()) or documents_name(
-        texts[path], module, name, dedicated
+    definition = item.get("definition", "")
+    defined = (
+        item.get("dunder")
+        and definition.endswith("." + name.rsplit(".", 1)[-1])
+        and not item.get("canonical", "").startswith("builtins.")
+        and mentions(texts[path], definition)
+    )
+    return (
+        (name == module and path.stem == module.lower())
+        or bool(defined)
+        or documents_name(texts[path], module, name, dedicated)
     )
 
 
@@ -997,6 +1222,40 @@ def unresolved_documented(
             }
         )
     return result
+
+
+def uninspected_types(
+    apis: dict[str, Any],
+    unresolved: list[dict[str, str]],
+    routines: dict[str, bool],
+    returned: set[str],
+) -> list[str]:
+    """Documented types the audit saw no class for, so nothing checked their dunders.
+
+    ``routines`` maps each name found at runtime to whether it is a function or method. A
+    documented class or owner that is one is a factory, whose type needs a RETURNED_TYPES entry;
+    a registered type this build lacks is listed as well. One bound to anything else is taken
+    for an inspected class or an alias, such as typing.List, so a factory inspect.isroutine()
+    does not recognize is not listed.
+    ``returned`` is the RETURNED_TYPES entries that resolved, with or without members.
+    """
+    inspected = {name.rsplit(".", 1)[0] for name in routines}
+    types = {
+        name
+        for name, routine in routines.items()
+        if routine and apis.get(name, {}).get("kind") == "class"
+    }
+    for item in unresolved:
+        name = item["name"]
+        if apis[name]["kind"] in {"method", "attribute"}:
+            name = name.rsplit(".", 1)[0]
+        elif apis[name]["kind"] != "class":
+            continue
+        if routines.get(name, True):
+            types.add(name)
+    return sorted(
+        name for name in types - inspected - returned if apis.get(name, {}).get("kind") != "module"
+    )
 
 
 def audited_modules(
@@ -1049,11 +1308,19 @@ def generate_api_report(
             groups.setdefault(identity, []).append({**item, "module": module})
     review: list[dict[str, Any]] = []
     seen_names = {name for result in results.values() for name in result.get("excluded_names", [])}
+    routines = {
+        item["name"]: item.get("routine", False) for items in groups.values() for item in items
+    }
+    returned = {name for result in results.values() for name in result.get("returned_types", [])}
     for identity, occurrences in sorted(groups.items()):
         unique = {item["name"]: item for item in occurrences}
         seen_names.update(unique)
         occurrences = sorted(unique.values(), key=preferred_occurrence)
-        documented = [item for item in occurrences if item["name"] in public_apis]
+        documented = [
+            item
+            for item in occurrences
+            if item["name"] in public_apis or (item.get("dunder") and manifest.get("available"))
+        ]
         if not documented:
             primary = occurrences[0]
             review.append(
@@ -1091,7 +1358,9 @@ def generate_api_report(
             "identity": identity,
             "aliases": sorted(unique.keys() - {primary["name"]}),
             "covered": covered,
-            "source": public_apis[primary["name"]]["source"],
+            "source": public_apis[primary["name"]]["source"]
+            if primary["name"] in public_apis
+            else "runtime dunder method of a documented class",
         }
         pages[key]["items"].append(record)
         if not covered:
@@ -1101,21 +1370,25 @@ def generate_api_report(
         page["missing"].sort(key=lambda item: item["name"])
         page["defects"] = len(page["missing"])
     ranked = sorted(pages.values(), key=lambda page: (-page["defects"], page["file"]))
+    unresolved = unresolved_documented(public_apis, seen_names, set(results))
     return {
         "python": sys.version,
         "executable": sys.executable,
         "platform": sys.platform,
         "scope": "Actionable gaps are missing names from the versioned official Python API inventory, "
+        "and missing dunder methods, found at runtime, of the classes it documents and the types "
+        "in RETURNED_TYPES, "
         "deduplicated across verified aliases and inheritance. Unclassified runtime discoveries "
         "are reported separately and do not affect rankings; __all__ supplies review evidence only. "
         "Only explicitly documented instance fields are inventoried. Coverage means a name mention, "
-        "not a validated complexity claim. Constants, class dunder members, and single-underscore "
-        "modules such as _thread, and __main__ entry points, are excluded. antigravity and "
+        "not a validated complexity claim. Constants, single-underscore modules such as _thread, "
+        "and __main__ entry points, are excluded. antigravity and "
         "idlelib.idle are read from source, not imported. Modules that fail to import on this platform and "
         "unresolved documented APIs are reported separately; no constructors are executed.",
         "manifest": {key: value for key, value in manifest.items() if key != "apis"},
         "needs_classification": sorted(review, key=lambda item: item["name"]),
-        "unresolved_documented": unresolved_documented(public_apis, seen_names, set(results)),
+        "unresolved_documented": unresolved,
+        "uninspected_types": uninspected_types(public_apis, unresolved, routines, returned),
         "modules_inspected": len(results),
         "excluded": excluded,
         "inspection_errors": errors,
@@ -1148,6 +1421,9 @@ def print_api_report(report: dict[str, Any], include_review: bool = False) -> No
         print(f"\n{page['defects']:5d}  {page['file']} ({status})")
         for item in page["missing"]:
             print(f"  - {item['name']} [{item['kind']}]")
+    print("\nDOCUMENTED TYPES NOT INSPECTED (methods and dunders unchecked, not a gate failure)")
+    for name in report.get("uninspected_types", []):
+        print(f"  - {name}")
     if include_review:
         print_classification_report(report)
     else:
@@ -1196,6 +1472,9 @@ def page_api_report(root: Path, report: dict[str, Any], page: str) -> dict[str, 
         for item in report[key]:
             if item.get("file", target_page(item["name"])) == page:
                 selected[key].append(item)
+    selected["uninspected_types"] = [
+        name for name in report.get("uninspected_types", []) if target_page(name) == page
+    ]
     selected["total_names"] = sum(len(item["items"]) for item in selected["pages"])
     selected["missing_names"] = sum(item["defects"] for item in selected["pages"])
     selected["alias_paths"] = sum(

@@ -3,17 +3,17 @@
 The `io` module is the stack behind `open()`: a raw layer that makes one system call per sized
 read or write, a buffered layer that batches those calls, and a text layer that encodes and decodes.
 It also provides `StringIO` and `BytesIO`, which are the same interfaces over a buffer held in
-memory. Only `read()` with no size, `readall()`, `readlines()` and `getvalue()` return a whole
-stream at once.
+memory. `read()` with no size, `readall()` and `readlines()` return the rest of a stream at once, and
+`getvalue()` all of it.
 
 `n` is the bytes in a stream, or the characters for `StringIO`, and `k` is the bytes or characters
 one call reads, writes or returns; a write past the end also counts the gap it fills. `b` is a
-buffered object's buffer size, and `c` is the bytes a
-`TextIOWrapper` decoded in its last chunk. A system call is priced at the bytes it moves, and
-encoding or decoding at O(1) per character, for a codec whose state clears between characters as
-UTF-8, UTF-16 and the single-byte codecs do. An operation that flushes - `close()`, `detach()`,
-`seek()`, `truncate()`, and `tell()` or `reconfigure()` on a text stream - first pays up to O(b)
-to write out what its buffer holds.
+buffered object's buffer size, `c` is the bytes a `TextIOWrapper` decoded in its last chunk, and `u`
+is the length of a stream's `name` as `repr()` spells it. A system call is priced at the bytes it
+moves, and encoding or decoding at O(1) per character, for a codec whose state clears between
+characters as UTF-8, UTF-16 and the single-byte codecs do. An operation that flushes - `close()` and
+what calls it, `detach()`, `seek()`, `truncate()`, and `tell()` or `reconfigure()` on a text
+stream - first pays up to O(b) to write out what its buffer holds.
 
 ## Complexity Reference
 
@@ -31,14 +31,17 @@ to write out what its buffer holds.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `io.IOBase` | O(1) | O(1) | Base class of every stream; `isinstance(f, io.IOBase)` holds for all of them |
-| `IOBase.readline(size=-1)` | O(k) | O(k) | On an object with no `peek()`, such as an unbuffered raw file, one `read(1)` call per byte |
+| `IOBase.readline(size=-1)` | O(k) | O(k) | On an object with no `peek()`, such as an unbuffered raw file, one `read(1)` call per byte; with one, each line also pays for the bytes `peek()` returns, as `BufferedRWPair` shows |
 | `IOBase.readlines(hint=-1)`, `list(f)` | O(n) | O(n) | Every remaining line at once, or whole lines until their total passes `hint`; iterate instead to hold one |
-| Iterating an `IOBase` | O(k) per line | O(k) | Calls `readline()` |
+| `iter(f)`, `IOBase.__iter__()` | O(1) | O(1) | Returns the stream itself; raises `ValueError` once it is closed |
+| `next(f)`, `IOBase.__next__()`, iterating an `IOBase` | O(k) per line | O(k) | Calls `readline()` |
 | `IOBase.writelines(lines)` | O(n) | O(k) | n = total length of `lines`; one `write()` per item, adding no separators |
 | `IOBase.seek(offset, whence=os.SEEK_SET)`, `IOBase.tell()` | O(1) | O(1) | Binary streams; see `TextIOWrapper` for text |
 | `IOBase.truncate(size=None)` | O(1) | O(1) | On a file, one system call |
 | `IOBase.flush()` | O(1) | O(1) | Nothing to do here; a buffered writer writes out what it holds |
-| `IOBase.close()`, `IOBase.closed` | O(1) | O(1) | `close()` flushes first |
+| `with f:`, `IOBase.__enter__()` | O(1) | O(1) | Returns the stream itself; raises `ValueError` once it is closed |
+| `IOBase.close()`, `IOBase.closed`, `IOBase.__exit__(exc_type, exc_value, traceback)` | O(1) | O(1) | `close()` flushes first; if that fails, the raw stream's `close()` still runs and the error is raised. Leaving a `with` block calls `close()` and does not suppress an exception |
+| `IOBase.__del__()` | O(1) | O(1) | A file collected while still open calls `close()`, but an error is not raised: Python 3.13+ passes it to `sys.unraisablehook()`, earlier versions drop it by default. A buffered or text writer in a reference cycle can lose what it has not flushed |
 | `IOBase.fileno()`, `IOBase.isatty()`, `IOBase.readable()`, `IOBase.seekable()`, `IOBase.writable()` | O(1) | O(1) | `fileno()` raises `UnsupportedOperation` on an in-memory stream |
 
 ### RawIOBase and FileIO
@@ -51,7 +54,9 @@ to write out what its buffer holds.
 | `RawIOBase.readinto(b)` | O(k) | O(1) | Fills a buffer you own, allocating nothing |
 | `RawIOBase.write(b)` | O(k) | O(1) | May write fewer bytes than given; check the return value |
 | `io.FileIO(name, mode='r', closefd=True, opener=None)` | O(1) | O(1) | One `open` system call; what `open(..., buffering=0)` returns |
-| `FileIO.mode`, `FileIO.name` | O(1) | O(1) | Stored at construction |
+| `FileIO.mode`, `FileIO.name`, `FileIO.__getattribute__(name)` | O(1) | O(1) | Stored at construction. Python 3.11 lists `__getattribute__` on the class; later versions inherit `object`'s |
+| `repr(f)`, `FileIO.__repr__()` | O(u) | O(u) | Leaves the name out once the file is closed |
+| `pickle.dumps(f)`, `copy.copy(f)`, `FileIO.__reduce__()`, `FileIO.__reduce_ex__(protocol)`, `FileIO.__getstate__()` | O(1) | O(1) | Raises `TypeError`; calling `__getstate__()` directly does so from Python 3.13 |
 
 ### BufferedIOBase, BufferedReader, BufferedWriter, BufferedRandom, BufferedRWPair
 
@@ -63,6 +68,8 @@ to write out what its buffer holds.
 | `io.BufferedRandom(raw, buffer_size=DEFAULT_BUFFER_SIZE)` | O(1) | O(b) | What `open(..., 'r+b')` returns; one buffer serves reads and writes |
 | `io.BufferedRWPair(reader, writer, buffer_size=DEFAULT_BUFFER_SIZE)` | O(1) | O(b) | Two raw streams, one each way, each with its own buffer; not seekable |
 | `BufferedIOBase.read(size=-1)`, `BufferedReader.read(size=-1)` | O(k) amortized | O(k) | Small reads come from the buffer, so a run of them costs one raw read per `b` bytes; `size=-1` reads to the end |
+| `next(f)`, `BufferedReader.__next__()`, `BufferedRandom.__next__()` | O(k) amortized | O(k) | One line from the buffer, refilled by raw reads of up to `b` bytes; a `BufferedRandom` may first write out what its buffer holds |
+| `next(pair)`, `pair.readline()`, iterating a `BufferedRWPair` | O(k + b) per line | O(k + b) | Uses `IOBase.readline()`, whose `peek()` copies everything the read buffer holds for each line; `readlines()` pays that per line too |
 | `BufferedIOBase.read1(size=-1)`, `BufferedReader.read1(size=-1)` | O(k) | O(k) | At most one raw read |
 | `BufferedReader.peek(size=0)` | O(b) | O(b) | Returns buffered bytes without consuming them, making at most one raw read; the result can be longer or shorter than `size` |
 | `BufferedIOBase.readinto(b)`, `BufferedIOBase.readinto1(b)` | O(k) | O(k) | The base implementation reads a `bytes` object and copies it in; `BufferedReader` and `BytesIO` fill your buffer directly, O(1) space |
@@ -70,6 +77,9 @@ to write out what its buffer holds.
 | `BufferedWriter.flush()` | O(b) | O(1) | Writes out at most one buffer |
 | `BufferedIOBase.detach()` | O(1) | O(1) | Returns the raw stream and leaves this object unusable |
 | `BufferedIOBase.raw` | O(1) | O(1) | The underlying raw stream |
+| `repr(f)`, `BufferedReader.__repr__()`, `BufferedWriter.__repr__()`, `BufferedRandom.__repr__()` | O(u) | O(u) | Leaves the name out when the raw stream has none |
+| `sys.getsizeof(f)`, `BufferedReader.__sizeof__()`, `BufferedWriter.__sizeof__()`, `BufferedRandom.__sizeof__()` | O(1) | O(1) | Counts the `b`-byte buffer until the stream is closed, not the raw stream |
+| `pickle.dumps(f)`, `copy.copy(f)`, `__reduce__()`, `__reduce_ex__(protocol)`, `__getstate__()` on a `BufferedReader`, `BufferedWriter` or `BufferedRandom` | O(1) | O(1) | Raises `TypeError`; calling `__getstate__()` directly does so from Python 3.13 |
 
 ### TextIOBase and TextIOWrapper
 
@@ -78,7 +88,7 @@ to write out what its buffer holds.
 | `io.TextIOBase` | O(1) | O(1) | Streams of `str`; `StringIO` and `TextIOWrapper` implement it |
 | `io.TextIOWrapper(buffer, encoding=None, errors=None, newline=None, line_buffering=False, write_through=False)` | O(1) | O(1) | What `open()` returns in text mode |
 | `TextIOBase.read(size=-1)` | O(k) | O(k) | Decodes what it returns; `size=-1` decodes the rest of the stream |
-| `TextIOBase.readline(size=-1)`, iterating | O(k) | O(k) | Decodes the binary buffer a chunk at a time |
+| `TextIOBase.readline(size=-1)`, `next(f)`, `TextIOWrapper.__next__()`, iterating | O(k) | O(k) | Decodes the binary buffer a chunk at a time |
 | `TextIOBase.write(s)` | O(k) | O(k) | Encodes and hands the bytes to the binary buffer; `line_buffering` flushes on a newline, `write_through` hands them on at once |
 | `TextIOWrapper.tell()` | O(c) | O(c) | Re-decodes the last chunk to find the byte position; O(1) after `read()` to the end, a `seek()` or a write. Raises `OSError` inside a `for` loop over the stream |
 | `TextIOWrapper.seek(cookie, whence=os.SEEK_SET)` | O(1) | O(1) | Takes 0 or a value `tell()` returned; relative seeks only by 0 |
@@ -86,6 +96,8 @@ to write out what its buffer holds.
 | `TextIOBase.detach()` | O(1) | O(1) | Flushes, returns the binary buffer, and leaves this object unusable |
 | `TextIOBase.buffer`, `TextIOBase.encoding`, `TextIOBase.errors`, `TextIOBase.newlines` | O(1) | O(1) | `newlines` lists the line endings translated so far when `newline=None` |
 | `TextIOWrapper.line_buffering`, `TextIOWrapper.write_through` | O(1) | O(1) | Set at construction or by `reconfigure()` |
+| `repr(f)`, `TextIOWrapper.__repr__()` | O(u) | O(u) | The binary buffer's name when it has one, the mode when `open()` built the stream, and the encoding |
+| `pickle.dumps(f)`, `copy.copy(f)`, `TextIOWrapper.__reduce__()`, `TextIOWrapper.__reduce_ex__(protocol)`, `TextIOWrapper.__getstate__()` | O(1) | O(1) | Raises `TypeError`; calling `__getstate__()` directly does so from Python 3.13 |
 | `io.IncrementalNewlineDecoder(decoder, translate, errors='strict')` | O(1) | O(1) | `decode(input, final=False)` is O(k); the universal-newline translator that text streams use |
 
 ### StringIO
@@ -93,11 +105,12 @@ to write out what its buffer holds.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `io.StringIO(initial_value='', newline='\n')` | O(n) | O(n) | Copies the initial value |
-| `StringIO.write(s)` | O(k) amortized | O(k) | After a run of appends, the first `readline()`, partial `read()`, `truncate()` or write away from the end converts the buffer once, O(n) time and space |
-| `StringIO.read(size=-1)`, `StringIO.readline(size=-1)` | O(k) | O(k) | |
+| `StringIO.write(s)` | O(k) amortized | O(k) | After a run of appends, the first `readline()`, `next()`, partial `read()`, `truncate()` or write away from the end converts the buffer once, O(n) time and space |
+| `StringIO.read(size=-1)`, `StringIO.readline(size=-1)`, `next(stream)`, `StringIO.__next__()` | O(k) | O(k) | |
 | `StringIO.getvalue()` | O(n) | O(n) | |
 | `StringIO.seek(pos, whence=os.SEEK_SET)`, `StringIO.tell()` | O(1) | O(1) | Positions are characters; relative seeks only by 0, as for any text stream |
 | `StringIO.truncate(size=None)` | O(n) | O(n) | |
+| `copy.copy(stream)`, `pickle.dumps(stream)`, `StringIO.__getstate__()`, `StringIO.__setstate__(state)` | O(n) | O(n) | The state is the contents, the newline setting, the position and any attributes; pickling needs protocol 2 or later |
 
 ### BytesIO
 
@@ -105,19 +118,25 @@ to write out what its buffer holds.
 |-----------|------|-------|-------|
 | `io.BytesIO(initial_bytes=b'')` | O(1) | O(1) | Shares a `bytes` argument instead of copying it; any other buffer is copied, O(n) |
 | `BytesIO.write(b)` | O(k) amortized | O(k) | A write to a stream that shares its bytes copies them first, O(n) |
-| `BytesIO.read(size=-1)`, `BytesIO.read1(size=-1)`, `BytesIO.readline(size=-1)` | O(k) | O(k) | |
+| `BytesIO.read(size=-1)`, `BytesIO.read1(size=-1)`, `BytesIO.readline(size=-1)`, `next(stream)`, `BytesIO.__next__()` | O(k) | O(k) | |
+| `iter(stream)`, `BytesIO.__iter__()` | O(1) | O(1) | Returns the stream itself, even once it is closed |
 | `BytesIO.readinto(b)` | O(k) | O(1) | |
 | `BytesIO.getvalue()` | O(1) | O(1) | Returns the stream's own `bytes` object, which the stream then shares; O(n) while a `getbuffer()` view is open |
 | `BytesIO.getbuffer()` | O(1) | O(1) | A writable view of the contents, O(n) if the stream shares its bytes; the stream refuses writes until every view is released |
 | `BytesIO.seek(pos, whence=os.SEEK_SET)`, `BytesIO.tell()` | O(1) | O(1) | |
 | `BytesIO.truncate(size=None)` | O(n) | O(n) | |
+| `sys.getsizeof(stream)`, `BytesIO.__sizeof__()` | O(1) | O(1) | Leaves out contents the stream shares |
+| `copy.copy(stream)`, `pickle.dumps(stream)`, `BytesIO.__setstate__(state)` | O(n) | O(n) | The state is the contents, the position and any attributes; pickling needs protocol 2 or later |
+| `BytesIO.__getstate__()` | O(1) | O(1) | Holds the same `bytes` object `getvalue()` returns, so O(n) while a `getbuffer()` view is open |
 
 ### Reader and Writer
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `io.Reader`, `Reader.read(size=..., /)` | O(1) | O(1) | Python 3.14+; `isinstance(f, io.Reader)` checks for a `read` method, so any file object passes |
+| `io.Reader`, `Reader.read(size=..., /)` | O(1) | O(1) | Python 3.14+; `isinstance(f, io.Reader)` checks that the class defines `read`, so any file object passes |
 | `io.Writer`, `Writer.write(data, /)` | O(1) | O(1) | Python 3.14+; the same check for `write` |
+| The first `isinstance()` or `issubclass()` check of a class, `Reader.__subclasshook__(C)`, `Writer.__subclasshook__(C)` | O(L) | O(1) | Python 3.14+; looks for the method through the L classes in the MRO of `C`, and the check then caches the answer per class. A class without it goes on to the registry and subclass walk that [abc](abc.md) prices |
+| `io.Reader[bytes]`, `Reader.__class_getitem__(item)`, `io.Writer[bytes]`, `Writer.__class_getitem__(item)` | O(1) | O(1) | Python 3.14+; a `types.GenericAlias` for type annotations |
 
 ### Constants and exceptions
 
@@ -287,6 +306,36 @@ view.release()
 assert stream.getvalue().startswith(b"zx")
 ```
 
+### Copying a Stream
+
+`copy.copy()` and `pickle` carry an in-memory stream's contents and position, so each costs O(n) and
+the copy reads on from the same place. The streams `open()` returns refuse both.
+
+```python
+import copy
+import io
+import os
+import pickle
+
+stream = io.BytesIO(b"one\ntwo\nthree\n")
+assert next(stream) == b"one\n"  # O(k)
+
+clone = copy.copy(stream)  # O(n) - contents and position
+assert next(clone) == b"two\n"
+assert next(stream) == b"two\n"  # the clone moved nothing here
+
+restored = pickle.loads(pickle.dumps(stream))  # O(n)
+assert restored.read() == b"three\n"
+
+with open(os.devnull, "rb") as f:
+    try:
+        copy.copy(f)  # O(1) - refused
+    except TypeError as error:
+        assert "cannot pickle" in str(error)
+    else:
+        raise AssertionError("an open file was copied")
+```
+
 ## Text Streams
 
 ### tell() and seek()
@@ -390,6 +439,7 @@ assert rows == [["Alice", "Zürich"], ["Bob", "Oslo"]]
 ✅ **Do**:
 
 - Keep the default buffering: a run of small reads or writes costs one system call per buffer
+- Close a file you write to with a `with` block, so an error from the last flush is raised
 - Iterate a file for lines instead of `readlines()`, so memory follows the line, not the file
 - Read large binary data with `readinto()` and one reused buffer
 - Build text with `StringIO` or `str.join()`, and call `getvalue()` once at the end
@@ -399,6 +449,7 @@ assert rows == [["Alice", "Zürich"], ["Bob", "Oslo"]]
 ❌ **Avoid**:
 
 - `readline()` on an unbuffered (`buffering=0`) file - one system call per byte
+- Iterating a `BufferedRWPair` with a large buffer - every line copies what the buffer holds
 - `getvalue()` inside a loop - each `StringIO` call is O(n)
 - `tell()` after every line of a large text file when you do not need to come back
 - Holding on to a `BytesIO.getvalue()` result while you keep writing - the next write copies

@@ -83,6 +83,31 @@ Measurement scope:
   `BytesIO` open and closes a file it opened. `closed`, `fileno()`,
   `readable()`, `writable()` and `seekable()` are asserted by value, and
   `mode` and `name` from 3.13; a text mode returns an `io.TextIOWrapper`.
+* `iter(f)` and `f.__enter__()` return the file and raise `ValueError` once
+  it is closed. A subclass counting `readline()` calls sees one per `next()`,
+  plus the one that finds the end. `next()` on a file whose first line is 6
+  bytes takes at most one read buffer; on one whose first line is about
+  2,000,000 random bytes, followed by as many again, it takes between 0.9x
+  and 1.2x the line. Over two concatenated preset-6 streams of two short
+  lines each, the `next()` that starts a stream peaks above 8 MiB and the one
+  after it under 1 MiB.
+* A `with` block that raises a `KeyError` propagates that same object, and
+  the written stream decompresses. At preset 1 (D = 1 MiB), after 2,000,000
+  and 8,000,000 random bytes written 100,000 at a time, `__exit__()` returns
+  `None` and writes at most 1.1 MiB, so what closing writes does not follow
+  what was written; after one 1,000,000-byte write at preset 2 it writes over
+  800,000. When the finishing write raises `OSError`, that error leaves the
+  `with` block with the block's own as its context, the file is closed, the
+  stream is incomplete and a second `close()` writes nothing.
+* A write-mode `LZMAFile` dropped without `close()`, or collected in a
+  self-referencing list, leaves a complete stream in a `BytesIO` the test
+  still holds, which stays open; when the finishing write raises
+  `OSError`, the sink sees that one attempt, nothing escapes, and the error
+  reaches `sys.unraisablehook` once from 3.13 and not at all on 3.11 and 3.12
+  outside dev mode and debug builds. With ten bytes written to a file opened
+  with `open()` just before the `LZMAFile`, dropping both leaves a complete
+  stream, and collecting both in one self-referencing list leaves an
+  incomplete one: the writer finds its file closed, which 3.13+ reports.
 * Constants: `PRESET_DEFAULT` is 6; `is_check_supported()` is true for the
   four checks and false for `CHECK_ID_MAX` and `CHECK_UNKNOWN`; a raw chain of
   `FILTER_DELTA` and `FILTER_LZMA2` with `MF_HC4` and `MODE_FAST` round-trips.
@@ -116,6 +141,16 @@ Not settled here:
   bytes produce no output - many empty concatenated streams, or
   `writelines()` over many empty items - costs time in the streams or items
   passed over, is not measured, and is outside those bounds.
+* `LZMAFile.__del__()` is priced as the `close()` it calls. When an
+  unreferenced file is collected is the interpreter's to decide; the tests
+  drop the last reference and call `gc.collect()`. Freeing the buffers is not
+  priced. In a reference cycle the collector finalizes the writer and the
+  file beneath it in an order it does not specify, so the cycle test turns
+  automatic collection off to hold the order that closes the file first;
+  larger writes and files that survived an earlier collection are not varied.
+* `LZMACompressor` and `LZMADecompressor` define no dunders beyond
+  construction; their refusal to pickle or copy comes from `object` and is
+  not documented on the page.
 * Filter IDs for architectures this build of liblzma lacks, and the platform
   filters' output, are not exercised.
 * `LZMAFile.raw` is reported by the audit's runtime inspection although the
@@ -130,6 +165,7 @@ Not settled here:
 from __future__ import annotations
 
 import functools
+import gc
 import io
 import lzma
 import pathlib
@@ -140,6 +176,7 @@ import sys
 import textwrap
 import time
 import tracemalloc
+import warnings
 from collections.abc import Callable
 from typing import Any
 
@@ -212,6 +249,19 @@ class CountingBytesIO(io.BytesIO):
         data = super().read(size)
         self.taken += len(data)
         return data
+
+
+class FailingSink(io.BytesIO):
+    """A `BytesIO` whose writes raise, and are counted, while `full` is set."""
+
+    full = False
+    attempts = 0
+
+    def write(self, data: Any) -> int:
+        if self.full:
+            self.attempts += 1
+            raise OSError("disk full")
+        return super().write(data)
 
 
 class FedCounter:
@@ -767,6 +817,222 @@ class TestLZMAFile:
         with lzma.open(io.BytesIO(lzma.compress(b"a\nb\n", preset=0)), "rt", encoding="ascii") as f:
             assert isinstance(f, io.TextIOWrapper)
             assert f.read() == "a\nb\n"
+
+
+class TestLZMAFileProtocols:
+    """`iter(f)` and `LZMAFile.__enter__()` | O(1) | O(1): the file itself, or
+    `ValueError` once closed. `next(f)` | O(r) | O(r): one `readline()`, so a
+    short first line takes one read buffer and a long line of random bytes about
+    its own length, plus the O(D) the first read of each stream allocates.
+    `LZMAFile.__exit__()`
+    | O(D) | O(D): it calls `close()`, which writes what is held, not what was
+    written, and ends the stream."""
+
+    LONG = 2_000_000
+
+    @property
+    def long_line(self) -> bytes:
+        return random_bytes(self.LONG).replace(b"\n", b"")
+
+    def test_iter_and_enter_return_the_file(self) -> None:
+        f = lzma.LZMAFile(io.BytesIO(lzma.compress(b"a\n", preset=0)))
+
+        assert iter(f) is f
+        assert f.__enter__() is f
+
+        f.close()
+        with pytest.raises(ValueError, match="closed file"):
+            iter(f)
+        with pytest.raises(ValueError, match="closed file"):
+            f.__enter__()
+
+    def test_next_calls_readline_once_per_line(self) -> None:
+        calls = 0
+
+        class Counting(lzma.LZMAFile):
+            def readline(self, size: int | None = -1) -> bytes:
+                nonlocal calls
+                calls += 1
+                return super().readline(size)
+
+        with Counting(io.BytesIO(lzma.compress(b"a\nb\nc\n", preset=0))) as f:
+            for expected, count in [(b"a\n", 1), (b"b\n", 2), (b"c\n", 3)]:
+                assert next(f) == expected
+                assert calls == count
+            with pytest.raises(StopIteration):
+                next(f)
+            assert calls == 4, "the end is found by one more readline()"
+
+    def test_next_takes_the_line_it_returns(self) -> None:
+        rest = self.long_line + b"\n" + self.long_line
+        short = CountingBytesIO(lzma.compress(b"short\n" + rest, preset=0))
+        long = CountingBytesIO(lzma.compress(rest, preset=0))
+
+        with lzma.LZMAFile(short) as f:
+            assert next(f) == b"short\n"
+        with lzma.LZMAFile(long) as f:
+            assert next(f) == self.long_line + b"\n"
+
+        assert short.taken <= io.DEFAULT_BUFFER_SIZE, f"took {short.taken} bytes"
+        assert long.taken > 0.9 * len(self.long_line), f"took {long.taken} bytes"
+        assert long.taken < 1.2 * len(self.long_line), f"took {long.taken} bytes"
+
+    def test_the_first_next_of_each_stream_allocates_its_d(self) -> None:
+        streams = lzma.compress(b"a\nb\n") + lzma.compress(b"c\nd\n")  # D = 8 MiB each
+        lines: list[bytes] = []
+
+        with lzma.LZMAFile(io.BytesIO(streams)) as f:
+            peaks = [peak_bytes(lambda: lines.append(next(f))) for _ in range(4)]
+
+        assert lines == [b"a\n", b"b\n", b"c\n", b"d\n"]
+        assert peaks[0] > 8 * MIB and peaks[2] > 8 * MIB, peaks
+        assert peaks[1] < MIB and peaks[3] < MIB, peaks
+
+    def test_exit_closes_and_does_not_suppress(self) -> None:
+        target = io.BytesIO()
+        error = KeyError("raised in the block")
+
+        with pytest.raises(KeyError) as caught, lzma.LZMAFile(target, "wb", preset=0) as f:
+            f.write(b"held in the block\n")
+            raise error
+
+        assert caught.value is error
+        assert f.closed
+        assert not target.closed
+        assert lzma.decompress(target.getvalue()) == b"held in the block\n"
+
+    @pytest.mark.parametrize("size", [2_000_000, 8_000_000])
+    def test_exit_writes_no_more_than_about_d(self, size: int) -> None:
+        target = io.BytesIO()
+        data = random_bytes(size)
+        f = lzma.LZMAFile(target, "wb", preset=1)  # D = 1 MiB
+        for start in range(0, size, 100_000):
+            f.write(data[start : start + 100_000])
+        before = len(target.getvalue())
+
+        assert f.__exit__(None, None, None) is None
+
+        written = len(target.getvalue()) - before
+        assert written < 1.1 * MIB, f"{written} bytes for {size}"
+        assert f.closed
+        assert lzma.decompress(target.getvalue()) == data
+
+    def test_exit_writes_what_is_held(self) -> None:
+        target = io.BytesIO()
+        f = lzma.LZMAFile(target, "wb", preset=2)
+        f.write(random_bytes(1_000_000))
+        before = len(target.getvalue())
+
+        f.__exit__(None, None, None)
+
+        assert len(target.getvalue()) - before > 800_000
+
+    def test_a_failed_finishing_write_closes_and_raises(self) -> None:
+        sink = FailingSink()
+        error = KeyError("raised in the block")
+        f = lzma.LZMAFile(sink, "wb", preset=0)
+
+        with pytest.raises(OSError, match="disk full") as caught, f:
+            f.write(b"held in the block\n")
+            sink.full = True
+            raise error
+
+        assert caught.value.__context__ is error
+        assert f.closed
+        assert not sink.closed
+        assert sink.attempts == 1
+        written = sink.getvalue()
+        decompressor = lzma.LZMADecompressor()
+        assert decompressor.decompress(written) == b""
+        assert not decompressor.eof
+        sink.full = False
+        f.close()
+        assert sink.getvalue() == written, "a second close() wrote the rest"
+
+
+class TestCollectingAnOpenLZMAFile:
+    """`LZMAFile.__del__()` | O(D) | O(D): a file collected while still open
+    calls `close()`, which ends a written stream and whose error is not
+    raised. In a reference cycle that also holds the only reference to the
+    file object passed in, that file can be closed first."""
+
+    @pytest.fixture
+    def reported(self, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+        """The errors that reach `sys.unraisablehook` during the test, as text."""
+        errors: list[str] = []
+        gc.collect()  # earlier tests' finalizers stay out of the count
+        monkeypatch.setattr(sys, "unraisablehook", lambda u: errors.append(repr(u.exc_value)))
+        return errors
+
+    @pytest.mark.parametrize("in_a_cycle", [False, True])
+    def test_a_writer_ends_its_stream(self, in_a_cycle: bool, reported: list[str]) -> None:
+        target = io.BytesIO()
+
+        def write_and_drop() -> None:
+            f = lzma.LZMAFile(target, "wb", preset=0)
+            f.write(b"held in the block\n")
+            if in_a_cycle:
+                cycle: list[object] = [f]
+                cycle.append(cycle)
+            assert decodable(target.getvalue()) == 0
+
+        write_and_drop()
+        gc.collect()
+
+        assert lzma.decompress(target.getvalue()) == b"held in the block\n"
+        assert not target.closed
+        assert reported == []
+
+    def test_an_error_from_the_finalizing_close_is_not_raised(self, reported: list[str]) -> None:
+        sink = FailingSink()
+
+        def write_and_drop() -> None:
+            f = lzma.LZMAFile(sink, "wb", preset=0)
+            f.write(b"x")
+            sink.full = True
+
+        write_and_drop()
+        gc.collect()
+
+        # 3.11 and 3.12 drop the error outside dev mode and debug builds; 3.13+ report it.
+        reports = (
+            sys.version_info >= (3, 13) or sys.flags.dev_mode or hasattr(sys, "gettotalrefcount")
+        )
+        assert sink.attempts == 1, "the finalizer did not try to end the stream"
+        assert reported == (["OSError('disk full')"] if reports else [])
+
+    @pytest.mark.parametrize("in_a_cycle", [False, True])
+    def test_a_cycle_holding_the_file_beneath_can_lose_the_stream(
+        self, in_a_cycle: bool, tmp_path: pathlib.Path, reported: list[str]
+    ) -> None:
+        path = tmp_path / "data.xz"
+
+        def write_and_drop() -> None:
+            f = lzma.LZMAFile(open(path, "wb"), "wb", preset=0)  # noqa: SIM115
+            f.write(b"ten bytes.")
+            if in_a_cycle:
+                cycle: list[object] = [f]
+                cycle.append(cycle)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ResourceWarning)
+            enabled = gc.isenabled()
+            gc.disable()  # an early collection would change the order files are finalized in
+            try:
+                write_and_drop()
+                gc.collect()
+            finally:
+                if enabled:
+                    gc.enable()
+
+        if in_a_cycle:
+            with pytest.raises(lzma.LZMAError, match="ended before"):
+                lzma.decompress(path.read_bytes())
+            if sys.version_info >= (3, 13):  # earlier versions drop the error, as above
+                assert reported == ["ValueError('write to closed file')"]
+        else:
+            assert lzma.decompress(path.read_bytes()) == b"ten bytes."
+            assert reported == []
 
 
 class TestConstantsAndExceptions:

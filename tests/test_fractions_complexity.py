@@ -11,23 +11,34 @@ predicts x16, `M(b)` about x81 and quadratic x256.
 Measurement scope:
 
 * `Fraction(n, d)` calls `gcd` once; `Fraction(int)`, `Fraction(Fraction)` and
-  `Fraction(float)` call it zero times, as do `Fraction.from_number()` (3.14+),
-  `a // b`, `a ** k`, `-a`, `+a`, `abs(a)` and every comparison between
-  two fractions; `+a` reuses both stored integers. `+`, `-`, `*`
-  and `/` each call it at least once on operands that share no factor, and
-  their results are asserted reduced over 200 random pairs of 64-bit parts.
+  `Fraction(float)` call it zero times, as do `Fraction.from_number()`
+  (3.14+), `a // c`, `a ** k`, `n ** a` with a non-negative integral exponent,
+  `-a`, `+a`, `abs(a)` and every comparison between two fractions; `+a` reuses
+  both stored integers. `+` and `-` call it once on coprime denominators and
+  twice on denominators sharing a factor, `*` and `/` twice, on the operands'
+  own parts, `%` and `divmod()` once, and the results are asserted reduced
+  over 200 random pairs of 64-bit parts.
+* The reflected methods: `int`'s own method declines a `Fraction`, and
+  `2 + a`, `2 - a`, `2 * a`, `2 / a`, `2 // a`, `2 % a` and `divmod(2, a)`
+  give the result of the forward operation on `Fraction(2)` with as many
+  `gcd` calls. `n ** a` with `a` equal to 7 is exactly the `int` `n**7`, and
+  with `a` equal to -7 the `Fraction` `1 / n**7`.
 * A float's parts are asserted bounded: the largest finite float has a
   1,024-bit numerator and the smallest subnormal a 1,075-bit denominator.
 * Growth with `b`, from 10,000-bit to 160,000-bit random odd parts: pair
-  construction and `a + b`, `a * b` and `a % b` grow more than x40, and
-  `Fraction.from_decimal()` over 2,000 to 32,000 digits more than x40, which
-  excludes linear. `float(a)`, `hash(a)` on values it has not cached, and
-  `int(a)` on a value between 1 and 2 grow less than x64, which excludes
-  quadratic. At 160,000 bits, `<` on two equal-valued fractions with distinct
-  parts costs more than 20x `==`, the gap between a multiplication and a
-  comparison of the parts.
-* `a < b` against a `Rational` stand-in multiplies exactly twice; `a == b`
-  multiplies zero times.
+  construction, `a + c`, `a * c` and `a % c`, and `==` and `<` against a
+  short `Decimal`, grow more than x40, and `Fraction.from_decimal()` over
+  2,000 to 32,000 digits more than x40, which excludes linear. `float(a)`,
+  `complex(a)`, `pickle.dumps(a)`, `a + 0.5` and `int(a)` on a value between
+  1 and 2, and `hash(a)` on values it has not cached, grow less than x64,
+  which excludes quadratic. At 160,000 bits, `<` on two equal-valued fractions
+  with distinct parts costs more than 20x `==`, the gap between a
+  multiplication and a comparison of the parts.
+* `a < c` against a `Rational` stand-in multiplies exactly twice; `a == c`
+  multiplies zero times. A 401-digit value compares with floats, infinities
+  and NaN although `float()` of it raises `OverflowError`. `Fraction` returns
+  `NotImplemented` for a `Decimal`, and the `Decimal`'s answer tells 1/3 from
+  its 28-digit rounding under a 5-digit context.
 * `limit_denominator()` on a ratio of consecutive Fibonacci numbers, whose
   partial quotients are all 1 so the walk is as long as `L` allows: 100x the
   digits of `L` costs between x20 and x1,000, so it follows `log L`, not `L`;
@@ -40,9 +51,19 @@ Measurement scope:
   least doubles the denominator's bits, and `limit_denominator()` caps it.
 * `str()`, `repr()` and `format(a, '.3e')` raise `ValueError` for a
   5,001-digit numerator under the default 4,300-digit limit, and succeed once
-  it is raised, while `'.3f'` on a 5,001-digit denominator succeeds under
-  it; a 5,000-digit string raises, while `'1e5000'` builds a 16,610-bit
-  numerator. The limit is set explicitly and restored.
+  it is raised, while `'.3f'` on a 5,001-digit denominator succeeds under it
+  and `'.3f'` on that numerator or `'.5000f'` on 1/3 raises, their rounded
+  digits being that many, as `'.5000g'` on 1 does although it prints as `1`; a
+  5,000-digit string raises, while `'1e5000'` builds a 16,610-bit numerator.
+  The limit is set explicitly and restored.
+* A format width of 64,000 costs less than a precision of 4,000, where pricing
+  the two alike would make it 256 times dearer; the padded result is exactly
+  as long as the width. That the padding is linear in the width follows from
+  Lib/fractions.py's string repetition and concatenation.
+* `copy.copy()` and `copy.deepcopy()` return a `Fraction` itself and run no
+  `gcd`; a subclass instance is rebuilt with one `gcd` each. `__reduce__()`
+  returns the class and the two stored integers, identical objects, with no
+  `gcd`, and unpickling runs one.
 * `hash()` equals that of an equal `int`, float and `Decimal`, and `float()`
   is correct where both parts overflow a float on their own.
 * The version-noted behaviours are asserted on the versions that have them:
@@ -65,12 +86,23 @@ Not settled here:
   about `b` bits, and `round(a, p)` and `format()` as O((b + p)²), follow from
   Lib/fractions.py's single floor division and `divmod` and are not timed.
 * `limit_denominator()`'s first division when the integer part itself has
-  about `b` bits, a format width, and `round(a, p)` with negative `p` are
-  read from Lib/fractions.py and not timed.
-* `a ** k` as O(M(k·b)) is two integer powers in Lib/fractions.py; the test
-  asserts the parts are exactly `n**k` and `d**k` and that no `gcd` runs.
+  about `b` bits, and `round(a, p)` with negative `p`, are read from
+  Lib/fractions.py and not timed.
+* The comparison with a `Decimal` as O(b²) is Modules/_decimal/_decimal.c's
+  conversion of each part to decimal; the timing varies the `Fraction`, not
+  the `Decimal`, and only excludes linear.
+* `pickle.dumps()` is linear at protocol 2 and later, which write an integer
+  as bytes; protocols 0 and 1 write it in decimal and are not covered.
+* From 3.12, `hash()` goes through a 16,384-entry `functools.lru_cache` keyed
+  by the two parts. A hit still hashes and compares them, so the bound is the
+  same; the cache keeping those parts alive is not priced.
+* `a ** k` and `n ** a` as O(M(k·b)) are integer powers in Lib/fractions.py;
+  the tests assert the parts are exactly those powers. With a negative or
+  non-integral exponent `n ** a` runs one `gcd` of `n` and 1, which is O(b).
 * Space bounds are asserted through the size of results, not traced
-  allocation. Operand shape beyond random odd parts - highly composite
+  allocation. A format specification
+  spelled with leading zeros, whose own length then costs, is not priced.
+  Operand shape beyond random odd parts - highly composite
   denominators, very unequal operand sizes - is not varied.
 """
 
@@ -82,6 +114,7 @@ import math
 import numbers
 import operator
 import pathlib
+import pickle
 import random
 import re
 import statistics
@@ -173,6 +206,10 @@ class PlainRational:
 
 
 numbers.Rational.register(PlainRational)
+
+
+class SubFraction(Fraction):
+    """A subclass that adds nothing."""
 
 
 class TestOnlyPairsAreReduced:
@@ -270,8 +307,8 @@ class TestOnlyPairsAreReduced:
 
 
 class TestArithmeticStaysReduced:
-    """`+ - * /` | O(b²) | O(b) with a `gcd`; `//` without one; `**` without
-    one and with `k·b`-bit parts; unary operations without one."""
+    """`+ - * /` | O(b²) | O(b) with one or two `gcd` calls, `%` with one; `//`
+    without; `**` without and with `k·b`-bit parts; unary operations without one."""
 
     @pytest.mark.parametrize("operation", ["add", "sub", "mul", "truediv"])
     def test_each_operation_calls_gcd(self, counting_math: CountingMath, operation: str) -> None:
@@ -280,14 +317,87 @@ class TestArithmeticStaysReduced:
 
         getattr(operator, operation)(a, b)
 
-        assert counting_math.gcd_calls, f"{operation} ran no gcd"
+        assert len(counting_math.gcd_calls) == 2, "the denominators share a 5"
+
+    @pytest.mark.parametrize(
+        ("operation", "calls"), [("add", 1), ("sub", 1), ("mul", 2), ("truediv", 2)]
+    )
+    def test_coprime_denominators_save_a_sum_one_gcd(
+        self, counting_math: CountingMath, operation: str, calls: int
+    ) -> None:
+        a, b = Fraction(3, 10), Fraction(7, 11)
+        counting_math.gcd_calls.clear()
+
+        getattr(operator, operation)(a, b)
+
+        assert len(counting_math.gcd_calls) == calls
+
+    def test_a_product_and_a_quotient_reduce_the_operands(
+        self, counting_math: CountingMath
+    ) -> None:
+        a, b = Fraction(3, 10), Fraction(7, 15)
+        counting_math.gcd_calls.clear()
+
+        product = a * b
+        assert counting_math.gcd_calls == [(3, 15), (7, 10)]
+        counting_math.gcd_calls.clear()
+
+        quotient = a / b
+        assert counting_math.gcd_calls == [(3, 7), (15, 10)]
+        assert (product, quotient) == (Fraction(7, 50), Fraction(9, 14))
+
+    @pytest.mark.parametrize(
+        "operation",
+        [
+            operator.add,
+            operator.sub,
+            operator.mul,
+            operator.truediv,
+            operator.floordiv,
+            operator.mod,
+            divmod,
+        ],
+    )
+    def test_an_int_on_the_left_reaches_the_reflected_method(
+        self, counting_math: CountingMath, operation: Callable[[Any, Any], Any]
+    ) -> None:
+        name = operation.__name__
+        a = Fraction(3, 10)
+        two = Fraction(2)
+        assert getattr(int, f"__{name}__")(2, a) is NotImplemented
+        counting_math.gcd_calls.clear()
+
+        expected = operation(two, a)
+        forward_calls = len(counting_math.gcd_calls)
+        counting_math.gcd_calls.clear()
+
+        assert operation(2, a) == expected
+        assert len(counting_math.gcd_calls) == forward_calls
+        assert getattr(a, f"__r{name}__")(2) == expected
+        assert getattr(two, f"__{name}__")(a) == expected
+        assert operation(2.5, a) == operation(2.5, float(a))
+
+    def test_an_int_to_an_integral_fraction(self, counting_math: CountingMath) -> None:
+        base = 3**200
+        exponent, negative = Fraction(7), Fraction(-7)
+
+        power = base**exponent
+        assert type(power) is int and power == base**7
+        assert exponent.__rpow__(base) == power
+        assert counting_math.gcd_calls == []
+
+        inverse = base**negative
+        assert type(inverse) is Fraction
+        assert inverse.as_integer_ratio() == (1, base**7)
+        assert type(2 ** Fraction(1, 2)) is float
+        assert 2 ** Fraction(1, 2) == 2**0.5
 
     def test_results_are_in_lowest_terms(self) -> None:
         rng = random.Random(2)
         for _ in range(200):
             a = Fraction(rng.getrandbits(64) + 1, rng.getrandbits(64) + 1)
             b = Fraction(rng.getrandbits(64) + 1, rng.getrandbits(64) + 1)
-            for result in (a + b, a - b, a * b, a / b, a % b):
+            for result in (a + b, a - b, a * b, a / b, a % b, divmod(a, b)[1]):
                 assert math.gcd(result.numerator, result.denominator) == 1
                 assert result.denominator > 0
 
@@ -327,8 +437,11 @@ class TestArithmeticStaysReduced:
 
         remainder = a % b
 
-        assert counting_math.gcd_calls, "% reduces its result"
+        assert len(counting_math.gcd_calls) == 1, "% reduces its result"
         assert remainder.as_integer_ratio() == (3, 2)
+        counting_math.gcd_calls.clear()
+        divmod(a, b)
+        assert len(counting_math.gcd_calls) == 1
         assert divmod(a, b) == (1, Fraction(3, 2))
         assert Fraction(-7, 2) // 2 == -2 and Fraction(-7, 2) % 2 == Fraction(1, 2)
 
@@ -442,6 +555,44 @@ class TestComparisonAndHashing:
         assert Fraction(1, 10) != 0.1, "the float is converted exactly"
         assert Fraction(1, 3) < 0.34
         assert Fraction(1, 2) > Fraction(1, 3)
+
+    def test_a_value_past_the_float_range_still_compares(self) -> None:
+        huge = Fraction(10**400)
+
+        with pytest.raises(OverflowError):
+            float(huge)
+        assert huge > sys.float_info.max and huge != sys.float_info.max
+        assert -huge < -sys.float_info.max
+        assert huge < math.inf and huge > -math.inf and huge != math.nan
+        assert not huge < math.nan and not huge >= math.nan
+
+    def test_a_decimal_makes_the_comparison_exactly(self) -> None:
+        third = Fraction(1, 3)
+        rounded = Decimal("0.3333333333333333333333333333")
+        for name in ("__eq__", "__lt__", "__le__", "__gt__", "__ge__"):
+            assert getattr(third, name)(rounded) is NotImplemented
+
+        with localcontext() as context:
+            context.prec = 5
+            assert third != rounded
+            assert third > rounded and third >= rounded
+            assert not third < rounded and not third <= rounded
+        assert Fraction(1, 2) == Decimal("0.5")
+
+    @pytest.mark.timing
+    @pytest.mark.parametrize("comparison", [operator.eq, operator.lt])
+    def test_comparing_with_a_decimal_is_superlinear_in_bits(
+        self, comparison: Callable[[Any, Any], bool]
+    ) -> None:
+        rng = random.Random(10)
+        half = Decimal("0.5")
+        durations = []
+        for bits in (SMALL_BITS, LARGE_BITS):
+            value = Fraction(odd_bits(rng, bits), odd_bits(rng, bits))
+            durations.append(best_ns(lambda v=value: comparison(v, half), 3))
+        ratio = durations[1] / durations[0]
+
+        assert ratio > 40, f"16x the bits cost x{ratio:.1f}; linear is x16"
 
     def test_hash_agrees_with_other_numeric_types(self) -> None:
         assert hash(Fraction(1, 2)) == hash(0.5) == hash(Decimal("0.5"))
@@ -563,8 +714,8 @@ class TestLimitDenominator:
 
 class TestConversions:
     """Accessors are O(1); `float()` is O(b); `int()` is one floor division;
-    `str()`, `repr()` and `format()` convert both parts to decimal and hit
-    the integer digit limit."""
+    `str()` and `repr()` convert both parts to decimal and hit the integer
+    digit limit, and `format()` the rounded result, or both parts too."""
 
     def test_accessors_return_the_stored_parts(self) -> None:
         value = Fraction(14, 24)
@@ -580,6 +731,10 @@ class TestConversions:
         with pytest.raises(OverflowError):
             float(value.numerator)
         assert float(value) == 10.0
+        assert complex(value) == value.__complex__() == 10 + 0j
+        for conversion in (float, complex):
+            with pytest.raises(OverflowError):
+                conversion(Fraction(10**400))
 
     def test_integer_conversions(self) -> None:
         value = Fraction(22, 7)
@@ -606,7 +761,19 @@ class TestConversions:
         if sys.version_info >= (3, 12):
             with pytest.raises(ValueError, match="limit"):
                 format(huge, ".3e")
-            assert format(Fraction(1, 10**5000), ".3f") == "0.000"
+            for spec in (".3f", ".3F"):
+                assert format(Fraction(1, 10**5000), spec) == "0.000"
+            for value, spec in (
+                (huge, ".3f"),
+                (huge, ".3%"),
+                (Fraction(1, 3), ".5000f"),
+                (Fraction(1), ".5000g"),
+            ):
+                with pytest.raises(ValueError, match="limit"):
+                    format(value, spec)
+        if sys.version_info >= (3, 13):
+            with pytest.raises(ValueError, match="limit"):
+                format(huge, ">6")
         assert huge.limit_denominator(1).numerator.bit_length() > 16_000
 
         sys.set_int_max_str_digits(10_000)
@@ -614,15 +781,66 @@ class TestConversions:
         assert repr(huge).endswith(", 3)")
         if sys.version_info >= (3, 12):
             assert format(huge, ".3e") == "3.333e+4999"
+            assert format(Fraction(1), ".5000g") == "1"
 
-    def test_copies_are_the_object_itself(self) -> None:
+    def test_copies_are_the_object_itself(self, counting_math: CountingMath) -> None:
         value = Fraction(1, 3)
+        counting_math.gcd_calls.clear()
 
         assert copy.copy(value) is value
         assert copy.deepcopy(value) is value
+        assert counting_math.gcd_calls == []
+
+    @pytest.mark.parametrize("copier", [copy.copy, copy.deepcopy])
+    def test_a_subclass_instance_is_rebuilt_with_a_gcd(
+        self, counting_math: CountingMath, copier: Callable[[Fraction], Fraction]
+    ) -> None:
+        value = SubFraction(1, 3)
+        counting_math.gcd_calls.clear()
+
+        rebuilt = copier(value)
+
+        assert type(rebuilt) is SubFraction
+        assert rebuilt == value and rebuilt is not value
+        assert counting_math.gcd_calls == [(1, 3)]
+
+    def test_reducing_reuses_the_parts_and_unpickling_runs_a_gcd(
+        self, counting_math: CountingMath
+    ) -> None:
+        value = Fraction(3**200, 4**200)
+        counting_math.gcd_calls.clear()
+
+        factory, (numerator, denominator) = value.__reduce__()  # type: ignore[misc]
+        data = pickle.dumps(value)
+
+        assert factory is Fraction
+        assert numerator is value.numerator and denominator is value.denominator
+        assert counting_math.gcd_calls == []
+        assert pickle.loads(data) == value
+        assert counting_math.gcd_calls == [(3**200, 4**200)]
+
+    @pytest.mark.skipif(sys.version_info < (3, 12), reason="added in 3.12")
+    def test_a_padded_result_is_as_long_as_its_width(self) -> None:
+        for spec in (">64000.3f", "064000.3f"):
+            assert len(format(Fraction(1, 3), spec)) == 64_000
 
     @pytest.mark.timing
-    @pytest.mark.parametrize("conversion", [float, int])
+    @pytest.mark.skipif(sys.version_info < (3, 12), reason="added in 3.12")
+    def test_a_width_is_not_priced_as_a_precision(self, default_digit_limit: int) -> None:
+        third = Fraction(1, 3)
+
+        width_ns = best_ns(lambda: format(third, ">64000.3f"), inner=20)
+        precision_ns = best_ns(lambda: format(third, ".4000f"), inner=20)
+
+        assert width_ns < precision_ns, (
+            f"a width of 64,000 took {width_ns:.0f} ns, a precision of 4,000 "
+            f"{precision_ns:.0f} ns; at (b + p + w)² the width would cost x256"
+        )
+
+    @pytest.mark.timing
+    @pytest.mark.parametrize(
+        "conversion", [float, int, complex, pickle.dumps, lambda value: value + 0.5]
+    )
     def test_conversion_of_a_small_value_is_linear_in_bits(
         self, conversion: Callable[[Fraction], Any]
     ) -> None:
@@ -632,10 +850,10 @@ class TestConversions:
             denominator = odd_bits(rng, bits)
             value = Fraction(denominator + odd_bits(rng, bits // 2), denominator)
             assert 1 < value < 2
-            durations.append(best_ns(lambda v=value: conversion(v), inner=20))
+            durations.append(best_ns(lambda v=value: conversion(v), repeats=25, inner=20))
         ratio = durations[1] / durations[0]
 
-        assert ratio < 64, f"{conversion.__name__}: 16x the bits cost x{ratio:.1f}"
+        assert ratio < 64, f"{conversion}: 16x the bits cost x{ratio:.1f}"
 
 
 class TestVersionNotes:

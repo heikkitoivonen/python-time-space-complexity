@@ -1,5 +1,5 @@
 ---
-source_sha: f04ebea57c29b2fe7ca41800fa33365218c37847620186e2c9c9aca4bfa1fcc1
+source_sha: 7b233f0ffdf3be78d3bfb5c5d28677fcda2341564b1d81455c6ee096d475c2f6
 translated: machine
 ---
 
@@ -19,13 +19,13 @@ translated: machine
 | `==` | O(1) | O(1) | 相等比较 |
 | `!=` | O(1) | O(1) | 不等比较 |
 | `<`, `>`, `<=`, `>=` | O(1) | O(1) | 数值比较 |
-| `&`, `\|`, `^` | O(1) | O(1) | 两个操作数都是 `bool` 时返回 `bool`；不短路 |
-| `~x` | O(1) | O(1) | 返回整数 `-2` 或 `-1`，而不是取反结果；自 3.12 起已弃用 |
+| `&`, `\|`, `^`, `bool.__and__(y)`, `bool.__rand__(y)`, `bool.__or__(y)`, `bool.__ror__(y)`, `bool.__xor__(y)`, `bool.__rxor__(y)` | O(1) | O(1) | 两个操作数都是 `bool` 时返回 `bool`；不短路。另一个操作数是不属于 `bool` 的整数时，这些方法返回与 int 的方法相同的结果，其开销见 [int 的位运算各行](int.md#bit-operations)。对其他任何 `y`，这些方法返回 `NotImplemented`，运算符的结果则取决于 `y` 的类型 |
+| `~x`, `bool.__invert__()` | O(1) | O(1) | 返回整数 `-2` 或 `-1`，而不是取反结果。3.12+：该方法先发出 `DeprecationWarning`，再返回 int 的 `~x`；3.12 之前 `~x` 就是 int 的运算符 |
 | `+`, `-`, `*` | O(1) | O(1) | 整数运算；结果是 `int`（`True + True == 2`） |
 | `bool(x)` | O(1) | O(1) | `x` 是 `bool` 时返回 `x` 本身 |
 | `hash(x)` | O(1) | O(1) | 哈希值 |
 | `int(x)` | O(1) | O(1) | 转换为整数 |
-| `str(x)` | O(1) | O(1) | 转换为字符串 |
+| `str(x)`, `repr(x)`, `bool.__repr__()` | O(1) | O(1) | 返回一个预先存储的字符串 `"True"` 或 `"False"`；不构造新字符串 |
 
 ## 逻辑运算
 

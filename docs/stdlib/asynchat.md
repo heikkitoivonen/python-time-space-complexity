@@ -37,6 +37,7 @@ bytes, which is what `push()` queues; a producer chunk longer than that costs it
 | `async_chat.discard_buffers()` | O(q) | O(1) | Drops every queued chunk and producer and any partial terminator |
 | `async_chat.readable()`, `async_chat.writable()` | O(1) | O(1) | Always readable; writable while the queue is not empty or the socket is not yet connected |
 | `async_chat.handle_close()` | O(1) | O(1) | Closes the socket and removes the channel from its map |
+| `repr(chat)`, `async_chat.__repr__()` | O(a) | O(a) | a = length of the channel's address as text; inherited from `asyncore.dispatcher` |
 | `async_chat.ac_in_buffer_size`, `async_chat.ac_out_buffer_size` | O(1) | O(1) | Class attributes, 65536 each; override them in a subclass to change r's ceiling and b |
 | `async_chat.use_encoding`, `async_chat.encoding` | O(1) | O(1) | Off by default; when set, `set_terminator()` encodes a `str` terminator with `encoding` (`'latin-1'`) in O(t), and `push()` still rejects `str` |
 

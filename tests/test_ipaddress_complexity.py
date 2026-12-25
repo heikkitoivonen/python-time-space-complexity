@@ -46,6 +46,28 @@ Measurement scope:
   `ipv6_mapped` is guarded to 3.13+.
 * Leading zeros in an IPv4 string raise `AddressValueError`; both exceptions
   subclass `ValueError`.
+* `format()` is asserted by value for the empty, `s`, `b`, `x`, `X` and `n`
+  specs with `#` and `_`, each letter on both versions; an `s` width of 1,000,000 peaks
+  over a megabyte, and a width without the `s` raises `TypeError`.
+* `+` and `-` are asserted to raise `AddressValueError` one past either end of
+  both versions, to drop an IPv6 scope and to give an interface a full-width
+  prefix.
+* Equality and all four orderings are asserted across versions, between an
+  address and an interface, and between objects that differ only in scope, in
+  both operand orders; a network is asserted unequal to an address and an
+  interface and unordered against them. Hashes are asserted equal for equal
+  objects. `==` between scoped addresses
+  grows over 10x from a 100,000- to a 10,000,000-character scope and `<`
+  under 3x; the first `hash()` grows over 10x across the same sizes.
+* `in` is asserted for an address, an interface, a network, the other version,
+  a scoped address and a string. `net[i]` is asserted at both ends of a /30
+  and an IPv6 /32, one past each, and for a slice, with the address class
+  counted: one address built per index into a /8 once the broadcast address
+  is cached.
+* `iter()` on an IPv6 /32 is a new generator each time.
+* `__reduce__` is asserted by value for all six classes, and every one is
+  round-tripped at each pickle protocol; a /8 and a /30 pickle to within 10
+  bytes. Loading is asserted to call the constructor.
 * Every fenced Python block runs in its own subprocess and temporary working
   directory, and a mutated assertion in one of them is asserted to fail.
 
@@ -58,8 +80,16 @@ Not settled here:
   length. An over-long string is rejected after `str.split`, O(its length),
   which is not measured. The IPv6 `%scope` exception the page names is
   observed by a million-character scope that survives `str()` and peaks
-  over a megabyte to parse; the cost of comparing scoped addresses is not
-  measured.
+  over a megabyte to parse, by timing `==` and by timing the first `hash()`.
+  Pickling one is asserted to carry the scope, not measured for size.
+* That an `IPv6Address` lost its scope when pickled before 3.11.7 and 3.12.1
+  is read from `git tag --contains` on the backport commits; CI runs the
+  newest patch of each minor.
+* Offsets, indexes and format precisions wider than an address are not varied:
+  the page prices integers of address width.
+* The scope is left out of the hash of an `IPv6Interface` and an
+  `IPv6Network`, so ones that differ only in scope collide. The hashes are
+  asserted equal; a set holding many of them is not measured.
 * `collapse_addresses()` is measured only on /32 networks in random order;
   prefix lengths and pre-sorted input are not varied.
 * The audit's unclassified runtime members - `IPv4Interface.hostmask`,
@@ -69,8 +99,11 @@ Not settled here:
 
 from __future__ import annotations
 
+import copy
 import ipaddress
+import operator
 import pathlib
+import pickle
 import random
 import re
 import subprocess
@@ -81,13 +114,14 @@ import tracemalloc
 import types
 from collections.abc import Callable
 from functools import partial
-from itertools import islice, pairwise
+from itertools import combinations, islice, pairwise
 from typing import Any
 
 import pytest
 
 PAGE = pathlib.Path(__file__).parent.parent / "docs" / "stdlib" / "ipaddress.md"
-EXPECTED_BLOCKS = 7
+EXPECTED_BLOCKS = 8
+ORDERINGS = (operator.lt, operator.le, operator.gt, operator.ge)
 
 
 def best_ns(func: Callable[[], Any], repeats: int = 7, inner: int = 1) -> float:
@@ -123,6 +157,10 @@ def v6(text: str) -> ipaddress.IPv6Network:
 
 def net(text: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network:
     return v6(text) if ":" in text else v4(text)
+
+
+def iface(text: str) -> ipaddress.IPv4Interface | ipaddress.IPv6Interface:
+    return ipaddress.ip_interface(text)
 
 
 def addr(text: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
@@ -219,6 +257,283 @@ class TestAddressesAreIntegers:
             ipaddress.IPv4Network("10.0.0.0/33")
 
 
+class TestFormattingAddresses:
+    """`str` and `repr` | O(1); `format(addr, spec)` | O(w), w = the text's
+    length or the spec's width."""
+
+    def test_str_repr_and_int(self) -> None:
+        assert repr(addr("192.0.2.1")) == "IPv4Address('192.0.2.1')"
+        assert repr(addr("fe80::1%eth0")) == "IPv6Address('fe80::1%eth0')"
+        assert int(addr("192.0.2.1")) == 3221225985
+        assert int(addr("fe80::1%eth0")) == int(addr("fe80::1"))
+
+    @pytest.mark.parametrize(
+        ("text", "spec", "expected"),
+        [
+            ("10.0.0.1", "", "10.0.0.1"),
+            ("10.0.0.1", "s", "10.0.0.1"),
+            ("10.0.0.1", ">12s", "    10.0.0.1"),
+            ("10.0.0.1", "b", "00001010000000000000000000000001"),
+            ("10.0.0.1", "n", "00001010000000000000000000000001"),
+            ("10.0.0.1", "x", "0a000001"),
+            ("10.0.0.1", "#X", "0X0A000001"),
+            ("10.0.0.1", "_x", "0a00_0001"),
+            ("10.0.0.1", "#_b", "0b0000_1010_0000_0000_0000_0000_0000_0001"),
+            ("::1", "", "::1"),
+            ("::1", "b", "0" * 127 + "1"),
+            ("::1", "n", "0" * 31 + "1"),
+            ("2001:db8::a", "X", "20010DB8" + "0" * 23 + "A"),
+            ("::1", "#_n", "0x" + "0000_" * 7 + "0001"),
+            ("fe80::1%eth0", "s", "fe80::1%eth0"),
+            ("fe80::1%eth0", "x", "fe80" + "0" * 27 + "1"),
+        ],
+    )
+    def test_the_specs(self, text: str, spec: str, expected: str) -> None:
+        assert format(addr(text), spec) == expected
+
+    def test_a_width_needs_the_s(self) -> None:
+        for spec in (">15", "15", "d", "#20x"):
+            with pytest.raises(TypeError, match="unsupported format string"):
+                format(addr("10.0.0.1"), spec)
+
+    def test_a_width_is_paid_for(self) -> None:
+        address = addr("10.0.0.1")
+
+        assert len(format(address, "1000000s")) == 1_000_000
+        assert peak_bytes(partial(format, address, "1000000s")) > 1_000_000
+
+
+class TestAddressArithmetic:
+    """`addr + k`, `addr - k` | O(1); leaving the range raises, and the
+    result is built from the integer alone."""
+
+    @pytest.mark.parametrize(
+        ("low", "high"), [("0.0.0.0", "255.255.255.255"), ("::", ":".join(["ffff"] * 8))]
+    )
+    def test_leaving_the_range_raises(self, low: str, high: str) -> None:
+        assert addr(low) + int(addr(high)) == addr(high)
+        with pytest.raises(ipaddress.AddressValueError, match="is not permitted"):
+            operator.add(addr(high), 1)
+        with pytest.raises(ipaddress.AddressValueError, match="is not permitted"):
+            operator.sub(addr(low), 1)
+
+    def test_only_an_integer_on_the_right(self) -> None:
+        address: Any = addr("10.0.0.2")
+
+        with pytest.raises(TypeError, match="unsupported operand"):
+            operator.add(1, address)
+        with pytest.raises(TypeError, match="unsupported operand"):
+            operator.add(address, address)
+        with pytest.raises(TypeError, match="unsupported operand"):
+            operator.sub(address, address)
+
+    def test_the_result_has_no_scope(self) -> None:
+        scoped = ipaddress.IPv6Address("fe80::1%eth0")
+
+        assert (scoped + 1).scope_id is None
+        assert (scoped - 1).scope_id is None
+
+    def test_an_interface_loses_its_prefix_length(self) -> None:
+        assert str(iface("10.0.0.1/8") + 1) == "10.0.0.2/32"
+        assert str(iface("10.0.0.1/8") - 1) == "10.0.0.0/32"
+        assert str(iface("2001:db8::1/64") + 1) == "2001:db8::2/128"
+
+
+class TestEqualityAndOrdering:
+    """`==`, `hash()` and the orderings | O(1), and what each one covers."""
+
+    @pytest.mark.parametrize(
+        ("four", "six"),
+        [
+            (addr("0.0.0.1"), addr("::1")),
+            (net("0.0.0.0/0"), net("::/0")),
+            (iface("0.0.0.1/8"), iface("::1/8")),
+            (addr("0.0.0.1"), iface("::1/128")),
+        ],
+    )
+    def test_versions_are_unequal_and_unordered(self, four: Any, six: Any) -> None:
+        assert not four == six and not six == four
+        for compare in ORDERINGS:
+            with pytest.raises(TypeError, match="not of the same version"):
+                compare(four, six)
+            with pytest.raises(TypeError, match="not of the same version"):
+                compare(six, four)
+
+    @pytest.mark.parametrize(
+        ("address", "width"), [("10.0.0.1", 32), ("2001:db8::1", 128), ("fe80::1%eth0", 128)]
+    )
+    def test_an_address_an_interface_and_a_network_are_never_equal(
+        self, address: str, width: int
+    ) -> None:
+        text = f"{address}/{width}"
+        trio: list[Any] = [addr(address), iface(text), net(text)]
+
+        for left in trio:
+            for right in trio:
+                assert (left == right) is (left is right)
+        assert len(set(trio)) == 3
+        assert iface(text) == iface(text) and hash(iface(text)) == hash(iface(text))
+        assert net(text) == net(text) and hash(net(text)) == hash(net(text))
+        assert addr(address) == addr(address) and hash(addr(address)) == hash(addr(address))
+
+    def test_an_interface_hash_covers_the_prefix_length(self) -> None:
+        same_address = [iface("10.0.0.1/8"), iface("10.0.0.1/16"), iface("10.0.0.1/32")]
+
+        assert len({hash(interface) for interface in same_address}) == 3
+        assert all(a != b for a, b in combinations(same_address, 2))
+
+    def test_an_interface_is_found_by_its_ip(self) -> None:
+        interface: Any = iface("192.0.2.5/24")
+        seen = {addr("192.0.2.5"): "found"}
+
+        assert interface not in seen and interface not in set(seen)
+        assert seen[interface.ip] == "found"
+
+    def test_an_interface_s_ip_has_no_scope(self) -> None:
+        interface: Any = iface("fe80::1%eth0/64")
+
+        assert interface.scope_id == "eth0"
+        assert interface.ip == addr("fe80::1") != addr("fe80::1%eth0")
+
+    @pytest.mark.parametrize(
+        ("high", "low"), [("255.0.0.1", "10.0.0.1/8"), ("ffff::1", "2001:db8::1/64")]
+    )
+    def test_every_address_sorts_before_every_interface(self, high: str, low: str) -> None:
+        address: Any = addr(high)
+        interface: Any = iface(low)
+        assert int(address) > int(interface)
+
+        assert [compare(address, interface) for compare in ORDERINGS] == [True, True, False, False]
+        assert [compare(interface, address) for compare in ORDERINGS] == [False, False, True, True]
+
+    def test_interfaces_order_by_network_then_address(self) -> None:
+        ordered: list[Any] = [iface("10.0.0.5/8"), iface("10.0.0.1/16"), iface("10.0.0.2/16")]
+
+        assert sorted([ordered[2], ordered[0], ordered[1]]) == ordered
+
+    def test_networks_order_by_address_then_shorter_prefix(self) -> None:
+        ordered: list[Any] = [net("9.0.0.0/24"), net("10.0.0.0/8"), net("10.0.0.0/16")]
+
+        assert sorted([ordered[2], ordered[0], ordered[1]]) == ordered
+        assert [compare(ordered[1], ordered[2]) for compare in ORDERINGS] == [
+            True,
+            True,
+            False,
+            False,
+        ]
+        assert [compare(ordered[1], net("10.0.0.0/8")) for compare in ORDERINGS] == [
+            False,
+            True,
+            False,
+            True,
+        ]
+
+    @pytest.mark.parametrize("other", [addr("10.0.0.1"), iface("10.0.0.1/8")])
+    def test_a_network_does_not_order_against_the_others(self, other: Any) -> None:
+        network: Any = net("10.0.0.0/8")
+
+        for compare in ORDERINGS:
+            with pytest.raises(TypeError, match="not supported between instances"):
+                compare(other, network)
+            with pytest.raises(TypeError, match="not supported between instances"):
+                compare(network, other)
+
+    @pytest.mark.parametrize(
+        ("make", "suffix"), [(addr, ""), (iface, "/64"), (net, "/64")], ids=["addr", "iface", "net"]
+    )
+    def test_objects_that_differ_only_in_scope(
+        self, make: Callable[[str], Any], suffix: str
+    ) -> None:
+        """Unequal, yet `<` compares the integers, and the derived `>` is
+        "not less and not equal", which holds both ways round."""
+        host = "" if make is net else "1"
+        one, two = make(f"fe80::{host}%a{suffix}"), make(f"fe80::{host}%b{suffix}")
+
+        assert one != two
+        for left, right in ((one, two), (two, one)):
+            assert [compare(left, right) for compare in ORDERINGS] == [False, False, True, True]
+
+    def test_which_hashes_cover_the_scope(self) -> None:
+        assert hash(addr("fe80::1%a")) != hash(addr("fe80::1%b"))
+        assert hash(iface("fe80::1%a/64")) == hash(iface("fe80::1%b/64"))
+        assert hash(net("fe80::%a/64")) == hash(net("fe80::%b/64"))
+
+    @pytest.mark.timing
+    def test_equality_reads_the_scope_and_less_than_does_not(self) -> None:
+        pairs = [
+            (addr("fe80::1%" + "x" * size), addr("fe80::1%" + "x" * size))
+            for size in (100_000, 10_000_000)
+        ]
+        assert all(a == b and not a < b for a, b in pairs)  # type: ignore[operator]
+
+        equal = [best_ns(partial(operator.eq, a, b), inner=20) for a, b in pairs]
+        less = [best_ns(partial(operator.lt, a, b), inner=1_000) for a, b in pairs]
+
+        assert equal[1] > equal[0] * 10, f"== over 100x the scope: {equal} ns"
+        assert less[1] < less[0] * 3, f"< over 100x the scope: {less} ns"
+
+    @pytest.mark.timing
+    def test_the_first_hash_reads_the_scope(self) -> None:
+        """The scope string caches its hash, so each sample hashes a new address."""
+        best = []
+        for size in (100_000, 10_000_000):
+            fresh = iter([addr("fe80::1%" + "x" * size) for _ in range(5)])
+            best.append(best_ns(lambda items=fresh: hash(next(items)), repeats=5))  # type: ignore[misc]
+
+        assert best[1] > best[0] * 10, f"first hash over 100x the scope: {best} ns"
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 11, 7) or (3, 12) <= sys.version_info < (3, 12, 1),
+    reason="an IPv6Address reduces to its text from 3.11.7 and 3.12.1",
+)
+class TestPickling:
+    """`__reduce__` holds the class and one integer or string; loading calls
+    the constructor on it."""
+
+    CASES = (
+        (addr("10.0.0.1"), 167772161),
+        (iface("10.0.0.1/8"), "10.0.0.1/8"),
+        (iface("fe80::1%eth0/64"), "fe80::1%eth0/64"),
+        (net("10.0.0.0/8"), "10.0.0.0/8"),
+        (net("fe80::%eth0/64"), "fe80::%eth0/64"),
+        (addr("2001:db8::1"), "2001:db8::1"),
+        (addr("fe80::1%eth0"), "fe80::1%eth0"),
+    )
+
+    @pytest.mark.parametrize(("value", "held"), CASES)
+    def test_what_is_held_and_that_it_round_trips(self, value: Any, held: int | str) -> None:
+        assert value.__reduce__() == (type(value), (held,))
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            loaded = pickle.loads(pickle.dumps(value, protocol))
+            assert type(loaded) is type(value)
+            assert loaded == value and str(loaded) == str(value)
+        assert str(copy.copy(value)) == str(value)
+
+    def test_a_network_pickles_without_its_addresses(self) -> None:
+        small, large = (len(pickle.dumps(net(text))) for text in ("10.0.0.0/30", "10.0.0.0/8"))
+
+        assert abs(small - large) < 10, f"a /30 and a /8: {small}, {large} bytes"
+
+    @pytest.mark.parametrize(("value", "held"), CASES[:6])
+    def test_loading_calls_the_constructor(
+        self, value: Any, held: int | str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        data = pickle.dumps(value)
+        calls: list[Any] = []
+        original: Any = type(value).__init__
+
+        def recorded(self: Any, address: Any) -> None:
+            if type(self) is type(value):
+                calls.append(address)
+            original(self, address)
+
+        monkeypatch.setattr(type(value), "__init__", recorded)
+        pickle.loads(data)
+
+        assert calls[0] == held
+
+
 class TestNetworksHoldNoAddresses:
     """A network is its address and prefix: building one allocates nothing
     per address, membership and indexing are arithmetic, and enumeration is
@@ -246,6 +561,7 @@ class TestNetworksHoldNoAddresses:
         assert network.with_prefixlen == "192.0.2.0/24"
         assert network.with_netmask == "192.0.2.0/255.255.255.0"
         assert network.with_hostmask == "192.0.2.0/0.0.0.255"
+        assert (str(network), repr(network)) == ("192.0.2.0/24", "IPv4Network('192.0.2.0/24')")
         with pytest.raises(TypeError):
             len(network)  # type: ignore[arg-type]
 
@@ -262,6 +578,7 @@ class TestNetworksHoldNoAddresses:
         assert small.subnet_of(big) and big.supernet_of(small)
         assert big.overlaps(small) and not small.overlaps(v4("10.2.0.0/16"))
         assert small.compare_networks(v4("10.1.3.0/24")) == -1
+        assert v4("10.0.0.0/16").compare_networks(big) == 1, "the shorter prefix comes first"
         assert small.supernet() == v4("10.1.2.0/23")
         assert small.supernet(new_prefix=8) == big
 
@@ -270,6 +587,51 @@ class TestNetworksHoldNoAddresses:
 
         assert network[1_000_000] == addr("10.15.66.64")
         assert network[-1] == network.broadcast_address
+
+    @pytest.mark.parametrize("text", ["10.0.0.0/30", "2001:db8::/32"])
+    def test_indexing_stops_at_both_ends(self, text: str) -> None:
+        network: Any = net(text)
+        size = network.num_addresses
+
+        assert network[size - 1] == network[-1] == network.broadcast_address
+        assert network[-size] == network[0] == network.network_address
+        for index in (size, -size - 1):
+            with pytest.raises(IndexError, match="address out of range"):
+                network[index]
+        with pytest.raises(TypeError):
+            network[0:2]
+
+    def test_indexing_builds_one_address(self) -> None:
+        built = 0
+
+        class Counted(ipaddress.IPv4Address):
+            def __init__(self, address: Any) -> None:
+                nonlocal built
+                built += 1
+                super().__init__(address)
+
+        class Network(ipaddress.IPv4Network):
+            _address_class = Counted
+
+        network = Network("10.0.0.0/8")
+        assert network.broadcast_address == addr("10.255.255.255")  # built once and kept
+        for index in (0, 10_000_000, -10_000_000):
+            built = 0
+            assert isinstance(network[index], Counted)
+            assert built == 1, f"net[{index}] built {built} addresses"
+
+    def test_what_is_in_a_network(self) -> None:
+        network: Any = net("10.0.0.0/24")
+
+        assert addr("10.0.0.9") in network
+        assert iface("10.0.0.9/8") in network, "the interface's network is ignored"
+        assert iface("10.0.1.9/24") not in network
+        assert network not in network
+        assert addr("::1") not in net("0.0.0.0/0")
+        assert addr("0.0.0.1") not in net("::/0")
+        assert addr("fe80::1%eth0") in net("fe80::/64")
+        with pytest.raises(AttributeError):
+            operator.contains(network, "10.0.0.9")
 
     @pytest.mark.timing
     def test_membership_does_not_scan_the_network(self) -> None:
@@ -317,6 +679,13 @@ class TestEnumerationIsLazy:
         first = next(items)
 
         assert first in (network.network_address, network.network_address + 1, v6("2001:db8::/33"))
+
+    def test_each_iter_is_a_new_generator(self) -> None:
+        network = net(self.HUGE)
+        first, second = iter(network), iter(network)
+
+        assert isinstance(first, types.GeneratorType) and first is not second
+        assert next(first) == next(second) == network.network_address
 
     def test_address_exclude_and_summarize_are_generators(self) -> None:
         excluded = v4("10.0.0.0/8").address_exclude(v4("10.1.2.3/32"))
@@ -511,6 +880,9 @@ class TestInterfaces:
         assert isinstance(interface6, ipaddress.IPv6Address)
         assert (interface6.ip, interface6.network) == (addr("2001:db8::5"), v6("2001:db8::/64"))
         assert interface6.with_prefixlen == "2001:db8::5/64"
+        assert (str(interface), str(interface6)) == ("192.0.2.5/24", "2001:db8::5/64")
+        assert format(interface, "s") == "192.0.2.5/24"
+        assert format(interface, "x") == "c0000205"
 
 
 def _blocks() -> list[tuple[int, str]]:

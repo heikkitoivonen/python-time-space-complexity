@@ -37,6 +37,35 @@ Measurement scope:
   `BufferError` on `extend()` while the iterator is open and accepts it once
   the iterator is exhausted. A buffer that is not a multiple of the record
   size raises `struct.error`.
+* The iterator is its own `iter()`, and a loop after a `break` starts at the
+  next record. A record overwritten in the buffer just before the step that
+  reaches it is read with its new value, the first one included, so no step
+  unpacks ahead.
+  `__length_hint__()` counts 3, 2, 1, 0 over three records and stays 0 after
+  `StopIteration`; in a timing test 1,000x the records costs it under 5x.
+  One `next()` over records of 20,000 and 200,000 `q` fields peaks more than
+  8x apart, over a million-byte `s` field peaks above a million bytes, and in
+  a timing test 1,000 to 100,000 fields costs between 20x and 1,000x.
+* `Struct.__init__()` with a different format replaces `format` and `size`,
+  with a `FutureWarning` on Python 3.15+ and no warning before it; replacing
+  `'i'` by `'h' * 20,000` and `'h' * 200,000` peaks between 5x and 20x apart,
+  and in a timing test 100x the format costs between 20x and 1,000x. With the
+  same 20,000 characters in another `str` or in `bytes` the call has a traced
+  peak of zero, no warning and the first string still held on 3.15+, and
+  allocates over 100 KB of codes before it.
+* `Struct.__sizeof__()` is the same for `'i'` with and without 1,000 leading
+  spaces, so the stored string is not in it; `sys.getsizeof()` is never less.
+  In a timing test 1,000 to 100,000 codes costs between 20x and 1,000x.
+* `repr()` spells the format on Python 3.13+, where 20,000 and 200,000
+  characters peak between 5x and 20x apart and in a timing test 100x the
+  format costs between 20x and 1,000x; before it `Struct.__repr__` is
+  `object`'s.
+* Assigning or deleting `format`, `size` or a new name raises
+  `AttributeError`. `pickle.dumps()` and `__reduce_ex__()` at every protocol
+  from 0 to `pickle.HIGHEST_PROTOCOL`, `__reduce__()`, `copy.copy()` and
+  `copy.deepcopy()` raise `TypeError`. Two `Struct` objects from one format
+  string are unequal, and `__eq__` and `__hash__` are `object`'s. Subclasses
+  of `Struct`, which can add state and methods, are not varied.
 * The format cache is observed through `calcsize()`, whose result is a small
   int: after `_clearcache()` a first call has a nonzero traced peak and a
   second call, with an equal string built separately, a peak of zero. After
@@ -53,6 +82,8 @@ Measurement scope:
 * The count and buffer-size checks are observed to run before conversion:
   values whose `__index__` counts its calls are never converted when `pack()`
   gets too few of them or `pack_into()` gets a buffer too small.
+* `Zf` and `Zd` pack the bytes `F` and `D` do on Python 3.15+ and are rejected
+  before.
 * `F` and `D` round-trip complex values on Python 3.14+ and raise
   `struct.error` before it.
 * Every fenced Python block runs in its own subprocess, and a mutated
@@ -77,13 +108,25 @@ Not settled here:
   `s_unpack_internal()` in Modules/_struct.c. The tests show each variable
   moves the cost of the operation it is varied on, not that the terms add.
   Byte order is varied only for `pack()` of `i` fields.
+* From 3.15, `Struct.__init__()` with the format already held compares the two
+  strings, which is O(m); that bound is read from `same_format()` in
+  Modules/_struct.c and only the absence of a compile is observed.
+* Calling `Struct.__init__()` while an iterator from the same object is open
+  is not varied: the iterator reads the object's current format, so its
+  bounds and its length hint assume the format stays put.
+* The growth of one `next()` in time is varied in k only; t is varied in
+  space, at one width. Records that are all pad bytes, whose k and t are
+  both zero, still cost a step each and are not measured.
 * `iter_unpack()` also rejects a zero-size format; that precondition is not
   exercised.
 """
 
 from __future__ import annotations
 
+import copy
+import operator
 import pathlib
+import pickle
 import re
 import struct
 import subprocess
@@ -91,6 +134,7 @@ import sys
 import textwrap
 import time
 import tracemalloc
+import warnings
 from collections.abc import Callable
 from typing import Any
 
@@ -175,6 +219,120 @@ class TestCompilingIsLinearInTheFormat:
         large = best_ns(lambda: struct.Struct(large_format))
 
         assert_grows_linearly("Struct()", small, large)
+
+
+class TestReinitializingCompilesAgain:
+    """`Struct.__init__(format)` on a built `Struct` | O(m) | O(m): a different
+    format replaces the first, and from 3.15 the same one is kept."""
+
+    @staticmethod
+    def replace(record: struct.Struct, fmt: str) -> None:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", FutureWarning)
+            record.__init__(fmt)
+
+    def test_a_different_format_replaces_the_first(self) -> None:
+        record = struct.Struct("<hi")
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            record.__init__("<qq")
+
+        assert (record.format, record.size) == ("<qq", 16)
+        assert record.pack(1, 2) == struct.pack("<qq", 1, 2)
+        expected = [FutureWarning] if sys.version_info >= (3, 15) else []
+        assert [warning.category for warning in caught] == expected
+
+    def test_the_same_format_is_compiled_again_only_before_315(self) -> None:
+        text = "i" * 20_000
+        record = struct.Struct(text)
+        equal = "".join(["i"] * 20_000)
+        assert equal == text and equal is not text
+
+        for again in (equal, text.encode()):
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                peak = peak_bytes(lambda again=again: record.__init__(again))
+
+            assert record.format == text
+            if sys.version_info >= (3, 15):
+                assert peak == 0, f"keeping the same format allocated {peak}"
+                assert record.format is text, "the string held was replaced"
+            else:
+                assert peak > 100_000, f"compiling 20,000 codes again peaked at {peak}"
+
+    def test_space_grows_with_the_new_format(self) -> None:
+        small_format, large_format = "h" * 20_000, "h" * 200_000
+
+        small = peak_bytes(lambda: self.replace(struct.Struct("i"), small_format))
+        large = peak_bytes(lambda: self.replace(struct.Struct("i"), large_format))
+
+        assert 5 < large / small < 20, f"10x the format peaked x{large / small:.1f}"
+
+    @pytest.mark.timing
+    def test_time_grows_with_the_new_format(self) -> None:
+        small_format, large_format = "h" * 1_000, "h" * 100_000
+
+        small = best_ns(lambda: self.replace(struct.Struct("i"), small_format), inner=20)
+        large = best_ns(lambda: self.replace(struct.Struct("i"), large_format))
+
+        assert_grows_linearly("Struct.__init__()", small, large)
+
+
+class TestGetsizeofWalksTheCodes:
+    """`sys.getsizeof(s)`, `Struct.__sizeof__()` | O(m) | O(1): counts compiled
+    codes, not repeats and not the stored format string."""
+
+    def test_the_format_string_is_not_counted(self) -> None:
+        plain, padded = struct.Struct("i"), struct.Struct(" " * 1000 + "i")
+
+        assert len(padded.format) == 1001
+        assert padded.__sizeof__() == plain.__sizeof__()
+        assert sys.getsizeof(padded) == sys.getsizeof(plain) >= plain.__sizeof__()
+
+    def test_the_walk_allocates_under_a_kilobyte(self) -> None:
+        record = struct.Struct("i" * 100_000)
+        assert peak_bytes(record.__sizeof__) < 1_000
+
+    @pytest.mark.timing
+    def test_time_grows_with_the_codes(self) -> None:
+        small, large = struct.Struct("i" * 1_000), struct.Struct("i" * 100_000)
+
+        small_ns = best_ns(small.__sizeof__, inner=200)
+        large_ns = best_ns(large.__sizeof__, inner=5)
+
+        assert_grows_linearly("Struct.__sizeof__()", small_ns, large_ns)
+
+
+class TestReprShowsTheFormat:
+    """`repr(s)`, `Struct.__repr__()` | O(m) | O(m) | Python 3.13+."""
+
+    @pytest.mark.skipif(sys.version_info < (3, 13), reason="added in 3.13")
+    def test_it_spells_the_format(self) -> None:
+        assert repr(struct.Struct("<hi")) == "Struct('<hi')"
+
+    @pytest.mark.skipif(sys.version_info >= (3, 13), reason="Struct has its own from 3.13")
+    def test_it_is_the_default_before_313(self) -> None:
+        assert struct.Struct.__repr__ is object.__repr__
+        assert "<hi" not in repr(struct.Struct("<hi"))
+
+    @pytest.mark.skipif(sys.version_info < (3, 13), reason="added in 3.13")
+    def test_space_grows_with_the_format(self) -> None:
+        small, large = struct.Struct("i" * 20_000), struct.Struct("i" * 200_000)
+
+        ratio = peak_bytes(lambda: repr(large)) / peak_bytes(lambda: repr(small))
+
+        assert 5 < ratio < 20, f"10x the format peaked x{ratio:.1f}"
+
+    @pytest.mark.timing
+    @pytest.mark.skipif(sys.version_info < (3, 13), reason="added in 3.13")
+    def test_time_grows_with_the_format(self) -> None:
+        small, large = struct.Struct("i" * 1_000), struct.Struct("i" * 100_000)
+
+        small_ns = best_ns(lambda: repr(small), inner=50)
+        large_ns = best_ns(lambda: repr(large))
+
+        assert_grows_linearly("repr()", small_ns, large_ns)
 
 
 class TestPackWritesTheWholeRecord:
@@ -357,6 +515,77 @@ class TestBuffersAreNotCopied:
             struct.iter_unpack("<i", b"123456")
 
 
+class TestTheUnpackIterator:
+    """`iter()`, `next()` and `operator.length_hint()` on what `iter_unpack()`
+    returns: its own iterator, one record per step, an exact count left."""
+
+    def test_iter_returns_the_iterator(self) -> None:
+        records = struct.iter_unpack("<h", struct.pack("<3h", 1, 2, 3))
+        assert iter(records) is records
+
+        for record in records:
+            assert record == (1,)
+            break
+
+        assert list(records) == [(2,), (3,)]
+
+    def test_a_record_is_unpacked_when_it_is_reached(self) -> None:
+        buffer = bytearray(struct.pack("<3h", 1, 2, 3))
+        records = struct.iter_unpack("<h", buffer)
+
+        for offset, value in ((0, 7), (2, 8), (4, 9)):
+            struct.pack_into("<h", buffer, offset, value)
+            assert next(records) == (value,)
+
+    def test_the_length_hint_is_the_records_left(self) -> None:
+        records = struct.Struct("<h").iter_unpack(bytes(6))
+        hints = [operator.length_hint(records)]
+        for _ in range(3):
+            next(records)
+            hints.append(records.__length_hint__())  # type: ignore[attr-defined]
+
+        assert hints == [3, 2, 1, 0]
+        with pytest.raises(StopIteration):
+            next(records)
+        assert operator.length_hint(records) == 0
+
+    @pytest.mark.timing
+    def test_the_length_hint_does_not_grow_with_the_records(self) -> None:
+        small = struct.iter_unpack("<i", bytes(8_000))
+        large = struct.iter_unpack("<i", bytes(8_000_000))
+
+        small_ns = best_ns(lambda: operator.length_hint(small), inner=1_000)
+        large_ns = best_ns(lambda: operator.length_hint(large), inner=1_000)
+
+        assert large_ns < small_ns * 5, (
+            f"1,000x the records: {small_ns:.0f}ns against {large_ns:.0f}ns"
+        )
+
+    def test_step_space_grows_with_the_fields_and_the_string_bytes(self) -> None:
+        def step_peak(fmt: str, data: bytes) -> int:
+            records = struct.iter_unpack(fmt, data * 2)
+            return peak_bytes(lambda: next(records))
+
+        small = step_peak("20000q", struct.pack("20000q", *range(1_000_000, 1_020_000)))
+        large = step_peak("200000q", struct.pack("200000q", *range(1_000_000, 1_200_000)))
+        text = step_peak("1000000s", bytes(1_000_000))
+
+        assert large > small * 8, f"10x the fields peaked at {small} then {large}"
+        assert text > 1_000_000, f"a million-byte field peaked at {text}"
+
+    @pytest.mark.timing
+    def test_step_time_grows_with_the_fields(self) -> None:
+        small_record = struct.pack("1000q", *range(1_000_000, 1_001_000))
+        large_record = struct.pack("100000q", *range(1_000_000, 1_100_000))
+        small = struct.iter_unpack("1000q", small_record * 140)
+        large = struct.iter_unpack("100000q", large_record * 7)
+
+        small_ns = best_ns(lambda: next(small), repeats=7, inner=20)
+        large_ns = best_ns(lambda: next(large), repeats=7)
+
+        assert_grows_linearly("next() in fields", small_ns, large_ns)
+
+
 def _calcsize(fmt: str) -> int:
     return struct.calcsize(fmt)
 
@@ -441,6 +670,49 @@ class TestStructAttributes:
     def test_size_is_calcsize(self) -> None:
         for fmt in ("i", "3i", "10s", "<ihb", "!IH", "@ci"):
             assert struct.Struct(fmt).size == struct.calcsize(fmt)
+            assert struct.Struct(fmt).__getattribute__("size") == struct.calcsize(fmt)
+
+    @pytest.mark.parametrize("name", ["format", "size", "label"])
+    def test_attributes_can_be_neither_set_nor_deleted(self, name: str) -> None:
+        record = struct.Struct("<hi")
+
+        with pytest.raises(AttributeError):
+            setattr(record, name, "i")
+        with pytest.raises(AttributeError):
+            delattr(record, name)
+
+        assert (record.format, record.size) == ("<hi", 6)
+
+
+class TestAStructIsNotAValue:
+    """`pickle.dumps(s)` | O(1) | O(1): `TypeError`, and equality is identity."""
+
+    @pytest.mark.parametrize("attempt", [copy.copy, copy.deepcopy, struct.Struct.__reduce__])
+    def test_copying_raises(self, attempt: Callable[[Any], Any]) -> None:
+        with pytest.raises(TypeError, match="cannot pickle"):
+            attempt(struct.Struct("<hi"))
+
+    @pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+    def test_pickling_raises_at_every_protocol(self, protocol: int) -> None:
+        record = struct.Struct("<hi")
+        with pytest.raises(TypeError, match="cannot pickle"):
+            pickle.dumps(record, protocol)
+        with pytest.raises(TypeError, match="cannot pickle"):
+            record.__reduce_ex__(protocol)
+
+    def test_the_format_pickles_in_its_place(self) -> None:
+        record = struct.Struct("<hi")
+        restored = struct.Struct(pickle.loads(pickle.dumps(record.format)))
+        assert restored.pack(1, 2) == record.pack(1, 2)
+
+    def test_equality_is_identity(self) -> None:
+        first, second = struct.Struct("<hi"), struct.Struct("<hi")
+
+        assert first == first
+        assert first != second
+        assert len({first, second}) == 2
+        assert struct.Struct.__eq__ is object.__eq__
+        assert struct.Struct.__hash__ is object.__hash__
 
 
 class TestErrorsComeBeforeConversion:
@@ -501,7 +773,17 @@ class TestByteOrderChangesTheLayoutNotTheBound:
 
 
 class TestComplexFormats:
-    """Version Notes: `F` and `D` were added in Python 3.14."""
+    """Version Notes: `F` and `D` were added in Python 3.14, `Zf` and `Zd` in 3.15."""
+
+    def test_the_two_letter_formats_are_3_15(self) -> None:
+        for code, old in (("Zf", "F"), ("Zd", "D")):
+            if sys.version_info >= (3, 15):
+                packed = struct.pack(f"<{code}", 1 + 2j)
+                assert packed == struct.pack(f"<{old}", 1 + 2j)
+                assert struct.unpack(f"<{code}", packed) == (1 + 2j,)
+            else:
+                with pytest.raises(struct.error, match="bad char"):
+                    struct.calcsize(f"<{code}")
 
     @pytest.mark.skipif(sys.version_info < (3, 14), reason="F and D arrived in 3.14")
     def test_complex_values_round_trip(self) -> None:

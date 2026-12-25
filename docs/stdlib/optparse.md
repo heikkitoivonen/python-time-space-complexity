@@ -8,12 +8,12 @@ lower-level control over how options and positional arguments interleave.
 
 `a` is the argument strings handed to `parse_args()`, `o` is the options registered on the parser
 (its groups included), `d` is the entries in the parser's defaults (one per destination, plus any
-from `set_defaults()`), `L` is the long option strings registered, `c` is the choices of one
+from `set_defaults()`) or the attributes of a `Values`, `L` is the long option strings registered, `c` is the choices of one
 `choice` option, and `h` is the characters of help output. Checking a `choice` value costs O(c)
 wherever it happens, on the command line or in a string default. Strings the caller supplies -
 option strings, arguments, usage, messages - are priced at O(1) each, except that help text
-counts toward `h` and a cluster of short flags such as `-vvv` costs one step per flag; a
-callback's own cost is excluded.
+counts toward `h` and a cluster of short flags such as `-vvv` costs one step per flag. One option
+is taken to carry a fixed few option strings, and a callback's own cost is excluded.
 
 ## Complexity Reference
 
@@ -38,7 +38,7 @@ callback's own cost is excluded.
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `OptionParser.parse_args(args=None, values=None)` | O(o + d + a²) | O(o + d + a) | Each consumed argument is removed from the front of the remaining list, which is the a² term; an abbreviated long option adds O(L) and a `choice` value O(c). Passing `values` skips the O(o + d) defaults |
+| `OptionParser.parse_args(args=None, values=None)` | O(o + d + a²) | O(o + d + a) | Each consumed argument is removed from the front of the remaining list, which is the a² term; an abbreviated long option adds O(L), or O(L + p log p) when it fits p of them, which are sorted for the error, and a `choice` value O(c). Passing `values` skips the O(o + d) defaults |
 | Arguments left after `--`, or after the first positional with interspersed arguments disabled | O(a) | O(a) | Parsing stops there; the remainder is copied into the returned list, not consumed one at a time |
 | `OptionParser.check_values(values, args)` | O(1) | O(1) | Hook called with the result; returns its arguments unchanged unless overridden |
 | `OptionParser.largs`, `OptionParser.rargs`, `OptionParser.values` | O(1) | O(1) | The parse's live state, for callbacks |
@@ -52,6 +52,7 @@ callback's own cost is excluded.
 | `Option.check_value(opt, value)`, `Option.convert_value(opt, value)` | O(1) per value | O(1) per value | O(c) for `choice`, which scans the choices sequence |
 | `Option.process(opt, value, values, parser)`, `Option.take_action(action, dest, opt, value, values, parser)` | O(1) | O(1) | Plus `process()`'s value conversion, the callback for `action='callback'`, and the help output for `help` and `version`; `append` grows one list, amortized O(1) |
 | `Option.takes_value()`, `Option.get_opt_string()` | O(1) | O(1) | |
+| `str(option)`, `Option.__str__()` / `repr(option)`, `Option.__repr__()` | O(1) | O(1) | The option's strings joined with `/`, short ones first, as in `-f/--file`; `repr()` wraps that in the class name and address |
 | `optparse.check_choice(option, opt, value)`, `optparse.check_builtin(option, opt, value)` | O(c), O(1) | O(1) | The type checkers for `choice` and the numeric types |
 
 ### Values
@@ -60,6 +61,8 @@ callback's own cost is excluded.
 |-----------|------|-------|-------|
 | `optparse.Values(defaults=None)` | O(d) | O(d) | One attribute per default |
 | `Values.ensure_value(attr, value)` | O(1) | O(1) | Sets the attribute when it is missing or `None`; what `append` and `count` build on |
+| `values == other`, `Values.__eq__(other)` | O(d) | O(1) | Plus comparing the values themselves. Compares contents with another `Values` or a `dict`, and returns `NotImplemented` for any other type. A `Values` is unhashable |
+| `str(values)`, `Values.__str__()` / `repr(values)`, `Values.__repr__()` | O(d) | O(d) | Plus each value's own `repr()`. `str()` is the text of the attribute dict; `repr()` wraps it in the class name and address |
 
 ### OptionGroup
 
@@ -91,6 +94,8 @@ callback's own cost is excluded.
 | `optparse.OptParseError` | O(1) | O(1) | Base class of every exception below |
 | `optparse.OptionError`, `optparse.OptionConflictError` | O(1) | O(1) | Raised while options are declared: an invalid attribute, or an option string already taken |
 | `optparse.BadOptionError`, `optparse.AmbiguousOptionError`, `optparse.OptionValueError` | O(1) | O(1) | Raised while parsing; `parse_args()` turns them into `error()` |
+| `str(error)`: `OptionError.__str__()`, `OptionConflictError.__str__()`, `OptionValueError.__str__()`, `BadOptionError.__str__()` | O(1) | O(1) | The message; the two declaration errors put the option's strings in front of it, when it has any |
+| `str(error)`, `AmbiguousOptionError.__str__()` | O(p) | O(p) | p = the long options the abbreviation fits, up to L; the message lists them all |
 
 ## Parsing a Command Line
 
@@ -146,7 +151,8 @@ assert options.v == 1 and args[-1] == '-v'
 ### Abbreviated Long Options
 
 An exact long option costs O(1) dictionary lookups. An abbreviation such as `--verb` is matched against
-every registered long option string, O(L), and a prefix that fits more than one is an error.
+every registered long option string, O(L), and a prefix that fits more than one is an error, whose
+message lists the p strings it fits in sorted order, O(p log p).
 
 ```python
 import optparse
@@ -224,6 +230,7 @@ values = optparse.Values({'n': 0})  # O(d)
 options, _ = parser.parse_args(['-n', '7'], values=values)  # skips the defaults
 assert options is values and values.n == 7
 assert not hasattr(values, 'level')
+assert values == {'n': 7}  # O(d) - a dict compares by contents
 ```
 
 ## Option Groups

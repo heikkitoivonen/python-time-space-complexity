@@ -1,5 +1,5 @@
 ---
-source_sha: ed4deba4ee0e77fff224572f8c5dbd19bdce146a2f308aed272dddf5c100ef51
+source_sha: 69d83878968004a8aa130645b6289639b1df35409aa8bd9a23f36995d5c616ab
 translated: machine
 ---
 
@@ -43,8 +43,8 @@ translated: machine
 `ChainMap` では、`n` はマップの数、`i` はキーを保持する最初のマップの位置（ミスの場合は `n`）、
 `N` は全マップにわたるエントリの総数、`m` は `maps[0]` のエントリ数です。ラッパーでは `n` は
 `len(wrapper)`、`d` は以前の削除が辞書のテーブルに残したスロット数です。全体を通して `k` は
-相手オペランドのサイズ、または与えられた項目の数です。キーのハッシュ化と比較は O(1) とし、
-`ChainMap` の行はマップが辞書であることを前提とし、`data` に転送される操作のコストは
+相手オペランドのサイズ、または与えられた項目の数で、`w` は `repr()` の結果の長さです。キーのハッシュ化と比較は O(1) とし、
+`ChainMap` の行はマップが辞書であることを前提とし、どの行もマッピングである `other` について同じことを前提とし、`data` に転送される操作のコストは
 [dict](../builtins/dict.md)、[list](../builtins/list.md)、[str](../builtins/str.md) の各ページに
 書かれているとおりです。
 
@@ -56,25 +56,29 @@ translated: machine
 |-----------|------|-------|-------|
 | `collections.ChainMap(*maps)` | O(n) | O(n) | マップをリストに保持します。何もコピーも統合もされないため、いずれかのマップへの後の変更がそのまま見えます |
 | `ChainMap.maps` | O(1) | O(1) | リストそのもの。検索順を変えるには並べ替えるか拡張します |
-| `cm[key]` | O(i) | O(1) | キーを持つマップが見つかるまで順に試します。ミスは n 個すべてを試して `KeyError` を送出します |
-| `key in cm` | O(i) | O(1) | 同じ検索です |
+| `cm[key]`, `ChainMap.__getitem__(key)` | O(i) | O(1) | キーを持つマップが見つかるまで順に試します。ミスは n 個すべてを試して `KeyError` を送出します |
+| `ChainMap.__missing__(key)` | O(1) | O(1) | `cm[key]` のミスで `KeyError` を送出します。サブクラスがオーバーライドすると `cm[key]` には答えますが、`get()` と `in` には影響しません |
+| `key in cm`, `ChainMap.__contains__(key)` | O(i) | O(1) | 同じ検索です |
 | `cm.get(key, default=None)` | O(i) | O(1) | ヒット時は 2 回検索します。`in` のために 1 回、値のために 1 回です |
-| `cm[key] = value`, `del cm[key]`, `cm.pop(key)`, `cm.popitem()` | O(1) | O(1) | `maps[0]` のみ。後ろのマップにあるキーの削除は `KeyError` を送出します |
-| `cm.update(other)`, `cm \|= other` | O(k) | O(k) | `maps[0]` に書き込みます |
+| `cm[key] = value`, `ChainMap.__setitem__(key, value)`, `del cm[key]`, `ChainMap.__delitem__(key)`, `cm.pop(key)`, `cm.popitem()` | O(1) | O(1) | `maps[0]` のみ。後ろのマップにあるキーの削除は `KeyError` を送出します |
+| `cm.update(other)`, `cm \|= other`, `ChainMap.__ior__(other)` | O(k) | O(k) | `maps[0]` に書き込みます。`\|=` はマッピングのほかにキーと値のペアも受け付けます |
 | `cm.setdefault(key, default=None)` | O(i) | O(1) | どのマップで見つかった値でも返します。書き込むのはミスのときだけで、書き込み先は `maps[0]` です |
 | `cm.clear()` | O(m) | O(1) | `maps[0]` だけを空にします |
-| `bool(cm)` | O(n) | O(1) | 最初の空でないマップで止まります。空のマップだけのチェーンはすべてを調べます |
-| `len(cm)` | O(n + N) | O(n + N) | 重複を除いて数えるために、すべてのキーの集合を構築します。空のマップも含めてすべてのマップを訪れます |
+| `bool(cm)`, `ChainMap.__bool__()` | O(n) | O(1) | 最初の空でないマップで止まります。空のマップだけのチェーンはすべてを調べます |
+| `len(cm)`, `ChainMap.__len__()` | O(n + N) | O(n + N) | 重複を除いて数えるために、すべてのキーの集合を構築します。空のマップも含めてすべてのマップを訪れます |
 | `cm.keys()`, `cm.items()`, `cm.values()` | O(1) | O(1) | チェーンに対するビュー。コストは反復時に支払われます |
-| `cm` または `cm.keys()` の反復 | O(n + N) | O(N) | 最初のキーを返す前に、すべてのキーの辞書を構築します。最後のマップのキー、次に前のマップごとの新しいキーの順です |
+| `cm` または `cm.keys()` の反復, `iter(cm)`, `ChainMap.__iter__()` | O(n + N) | O(N) | 最初のキーを返す前に、すべてのキーの辞書を構築します。最後のマップのキー、次に前のマップごとの新しいキーの順です |
 | `cm.items()` または `cm.values()` の反復, `dict(cm)` | O(n + N·n) | O(N) | キーの走査に加えて、各キーに対して `cm[key]` を行い、チェーンを再び検索します |
-| `cm == other` | O(n + N·n + k) | O(N + k) | 両辺を辞書に平坦化してから比較します |
+| `cm == other`, `ChainMap.__eq__(other)` | O(n + N·n + k) | O(N + k) | 両辺を辞書に平坦化してから比較します |
 | `cm.new_child(m=None, **kwargs)` | O(n + k) | O(n + k) | 既存のマップをすべて共有し、`m` を先頭に置いた新しい `ChainMap`。両方が与えられた場合、キーワード引数は `m` に書き込まれ、そうでなければ新しい辞書に書き込まれます |
 | `ChainMap.parents` | O(n) | O(n) | `maps[1:]` に対する新しい `ChainMap`。マップは共有され、リストは共有されません |
-| `cm.copy()` | O(m + n) | O(m + n) | `maps[0]` をコピーし、残りは共有します |
+| `cm.copy()`, `copy.copy(cm)`, `ChainMap.__copy__()` | O(m + n) | O(m + n) | `maps[0]` をコピーし、残りは共有します |
 | `ChainMap.fromkeys(iterable, value=None)` | O(k) | O(k) | 1 つのマップからなるチェーンの下の 1 つの辞書 |
-| `cm \| other` | O(m + n + k) | O(m + n + k) | `copy()` してから、コピーの最初のマップに `other` を書き込みます |
-| `other \| cm` | O(n + N + k) | O(N + k) | すべてのエントリを平坦化して保持する 1 マップの `ChainMap`。層は失われます |
+| `cm \| other`, `ChainMap.__or__(other)` | O(m + n + k) | O(m + n + k) | `copy()` してから、コピーの最初のマップに `other` を書き込みます。`other` はマッピングでなければなりません |
+| `other \| cm`, `ChainMap.__ror__(other)` | O(n + N + k) | O(N + k) | すべてのエントリを平坦化して保持する 1 マップの `ChainMap`。層は失われます |
+| `repr(cm)`, `ChainMap.__repr__()` | O(w) | O(w) | 各マップの `repr()` を順に並べます。自身のマップを経由して再び現れたチェーンは `...` と表示されます |
+| `ChainMap[str, int]`, `ChainMap.__class_getitem__(item)` | O(1) | O(1) | 型アノテーション用の `types.GenericAlias` |
+| `ChainMap.__subclasshook__(C)` | O(1) | O(1) | `Collection` から継承。`NotImplemented` を返すため、`issubclass()` は実際のサブクラスと登録されたサブクラスだけを受け入れます |
 
 ### UserDict
 
@@ -82,20 +86,24 @@ translated: machine
 |-----------|------|-------|-------|
 | `collections.UserDict(dict=None, /, **kwargs)` | O(k) | O(k) | `update()` を通じて `data` を埋めます。項目ごとに 1 回の `__setitem__` 呼び出し |
 | `UserDict.data` | O(1) | O(1) | 素の辞書。ラッパーとそのミックスインを迂回するには、これを直接操作します |
-| `ud[key]`, `ud[key] = value`, `del ud[key]`, `key in ud`, `len(ud)` | O(1) | O(1) | 転送されます。`ud[key]` は、サブクラスの `__missing__` が動けるように先にメンバーシップを調べます |
+| `ud[key]`, `UserDict.__getitem__(key)`, `ud[key] = value`, `UserDict.__setitem__(key, value)`, `del ud[key]`, `UserDict.__delitem__(key)`, `key in ud`, `UserDict.__contains__(key)`, `len(ud)`, `UserDict.__len__()` | O(1) | O(1) | 転送されます。`ud[key]` は、サブクラスの `__missing__` が動けるように先にメンバーシップを調べます |
 | `ud.get(key, default=None)` | O(1) | O(1) | Python 3.12+: `__missing__` を呼び出しません。3.12 より前は呼び出していました |
 | `ud.keys()`, `ud.items()`, `ud.values()` | O(1) | O(1) | ラッパーへの参照を保持するビュー |
-| `ud` または `ud.keys()` の反復 | O(n) | O(1) | 辞書自身の反復 |
+| `ud` または `ud.keys()` の反復, `UserDict.__iter__()` | O(n) | O(1) | 辞書自身の反復。`iter(ud)` 自体は O(1) です |
 | `ud.items()` または `ud.values()` の反復 | O(n) | O(1) | キーごとに 1 回の `ud[key]` |
 | `ud.update(other)` | O(k) | O(1) | 項目ごとに 1 回の `__setitem__` 呼び出し |
-| `ud \|= other` | O(k) | O(1) | `data` に対する 1 回の `dict.update` |
-| `ud \| other` | O(n + k) | O(n + k) | 2 つの辞書をマージし、その結果から新しいラッパーを構築するため、すべての項目が再び `__setitem__` を通ります |
+| `ud \|= other`, `UserDict.__ior__(other)` | O(k) | O(1) | `data` に対する 1 回の `dict.update` |
+| `ud \| other`, `other \| ud`, `UserDict.__or__(other)`, `UserDict.__ror__(other)` | O(n + k) | O(n + k) | 2 つの辞書をマージし、その結果から新しいラッパーを構築するため、すべての項目が再び `__setitem__` を通ります |
 | `ud.copy()` | O(n) | O(n) | 素の `UserDict` は `data` をコピーします。サブクラスは浅くコピーされ、その後 `update()` で埋め直されます |
+| `copy.copy(ud)`, `UserDict.__copy__()` | O(n) | O(n) | `__init__` も `__setitem__` も実行せずに、`data` とインスタンスの `__dict__` の残りをコピーします |
 | `UserDict.fromkeys(iterable, value=None)` | O(k) | O(k) | キーごとに 1 回の `__setitem__` 呼び出し |
 | `ud.pop(key)`, `ud.setdefault(key, default=None)` | O(1) | O(1) | `ud[key]` の後に `del ud[key]` または `ud[key] = default` |
 | `ud.popitem()` | O(d) | O(1) | 反復順で最初のキーを取り除きます。d はその前に削除されたエントリ数で、新しいイテレータはそれらを読み飛ばさなければなりません。3.15 以降は `data.popitem()` に転送され、最後のキーを取り除きます。その後ろの削除済みスロットだけを読み飛ばします |
 | `ud.clear()` | O(n·(n + d)) | O(1) | 空になるまで `popitem()` を繰り返し、各呼び出しは前の呼び出しが空にしたスロットをすべて読み飛ばします。3.15 以降は O(n + d) です。`ud.data.clear()` は `dict.clear()` の 1 回の呼び出しです |
-| `ud == other` | O(n + k) | O(n + k) | `other` がすでに辞書であっても、両辺を辞書に平坦化してから比較します |
+| `ud == other`, `UserDict.__eq__(other)` | O(n + k) | O(n + k) | `other` がすでに辞書であっても、両辺を辞書に平坦化してから比較します |
+| `repr(ud)`, `UserDict.__repr__()` | O(w) | O(w) | `data` の `repr()` なので、素の辞書のように見えます |
+| `UserDict[str, int]`, `UserDict.__class_getitem__(item)` | O(1) | O(1) | 型アノテーション用の `types.GenericAlias` |
+| `UserDict.__subclasshook__(C)` | O(1) | O(1) | `Collection` から継承。`NotImplemented` を返すため、`issubclass()` は実際のサブクラスと登録されたサブクラスだけを受け入れます |
 
 ### UserList
 
@@ -103,30 +111,35 @@ translated: machine
 |-----------|------|-------|-------|
 | `collections.UserList(initlist=None)` | O(k) | O(k) | リストまたは別の `UserList` をコピーします。その他のイテラブルは新しいリストへ消費されます |
 | `UserList.data` | O(1) | O(1) | 素のリスト |
-| `ul[i]`, `ul[i] = value`, `len(ul)` | O(1) | O(1) | 転送されます |
-| `ul[i:j]` | O(j - i) | O(j - i) | `__init__` を通して構築された `type(ul)` を返します。`copy()`、`+`、`*` も同様です |
+| `ul[i]`, `UserList.__getitem__(i)`, `ul[i] = value`, `UserList.__setitem__(i, value)`, `len(ul)`, `UserList.__len__()` | O(1) | O(1) | 転送されます |
+| `ul[i:j]`, `UserList.__getitem__(slice)` | O(j - i) | O(j - i) | `__init__` を通して構築された `type(ul)` を返します。`copy()`、`+`、`*` も同様です |
 | `ul.append(x)` | O(1) 償却 | O(1) | 転送されます |
-| `ul.insert(i, x)`, `del ul[i]`, `ul.pop(i=-1)`, `ul.remove(x)` | O(n) | O(1) | `i` より後ろの項目がずれるため、末尾からの `pop()` は O(1) です |
-| `ul.extend(other)`, `ul += other` | O(k) | O(k) | `+=` はリスト以外のイテラブルを拡張前にリストへコピーします |
-| `ul + other`, `ul * k` | O(n + k), O(n·k) | O(n + k), O(n·k) | `type(ul)` の新しいインスタンス。`other` はリスト、`UserList`、任意のイテラブルのいずれでも構いません |
-| `ul *= k` | O(n·k) | O(n·k) | インプレース |
-| `x in ul`, `ul.count(x)`, `ul.index(x)`, `ul.reverse()` | O(n) | O(1) | 転送されます |
+| `ul.insert(i, x)`, `del ul[i]`, `UserList.__delitem__(i)`, `ul.pop(i=-1)`, `ul.remove(x)` | O(n) | O(1) | `i` より後ろの項目がずれるため、末尾からの `pop()` は O(1) です |
+| `ul.extend(other)`, `ul += other`, `UserList.__iadd__(other)` | O(k) | O(k) | `+=` はリストでも `UserList` でもないオペランドを拡張前にリストへコピーします |
+| `ul + other`, `other + ul`, `ul * k`, `k * ul`, `UserList.__add__(other)`, `UserList.__radd__(other)`, `UserList.__mul__(k)`, `UserList.__rmul__(k)` | O(n + k), O(n·k) | O(n + k), O(n·k) | `type(ul)` の新しいインスタンス。左側が `UserList` または `UserString` の場合は、代わりにその `__add__` が実行されます。`other` はリスト、`UserList`、任意のイテラブルのいずれでも構いません |
+| `ul *= k`, `UserList.__imul__(k)` | O(n·k) | O(n·k) | インプレース |
+| `x in ul`, `UserList.__contains__(x)`, `ul.count(x)`, `ul.index(x)`, `ul.reverse()` | O(n) | O(1) | 転送されます |
 | `ul.sort(*, key=None, reverse=False)` | O(n log n) | O(n) | `data` に対する `list.sort` |
 | `ul.clear()`, `ul.copy()` | O(n) | O(1), O(n) | `copy()` は `type(ul)(ul)` です |
-| `ul` または `reversed(ul)` の反復 | O(n) | O(1) | `Sequence` のミックスイン。項目ごとに 1 回の `ul[i]` 呼び出しで、`iter()` は `ul[n]` の `IndexError` で終わります |
-| `ul == other`, `ul < other` | O(min(n, k)) | O(1) | `data` を相手のリスト、または相手の `UserList` の `data` と比較します |
+| `copy.copy(ul)`, `UserList.__copy__()` | O(n) | O(n) | `__init__` を実行せずに、`data` とインスタンスの `__dict__` の残りをコピーします |
+| `ul` または `reversed(ul)` の反復, `UserList.__iter__()`, `UserList.__reversed__()` | O(n) | O(1) | `Sequence` のミックスイン。項目ごとに 1 回の `ul[i]` 呼び出しで、`iter()` は `ul[n]` の `IndexError` で終わります |
+| `ul == other`, `ul < other`, `UserList.__eq__(other)`, `UserList.__lt__(other)`, `UserList.__le__(other)`, `UserList.__gt__(other)`, `UserList.__ge__(other)` | O(min(n, k)) | O(1) | `data` を相手のリスト、または相手の `UserList` の `data` と比較します |
+| `repr(ul)`, `UserList.__repr__()` | O(w) | O(w) | `data` の `repr()` なので、素のリストのように見えます |
+| `UserList[int]`, `UserList.__class_getitem__(item)` | O(1) | O(1) | 型アノテーション用の `types.GenericAlias` |
+| `UserList.__subclasshook__(C)` | O(1) | O(1) | `Reversible` から継承。`NotImplemented` を返すため、`issubclass()` は実際のサブクラスと登録されたサブクラスだけを受け入れます |
 
 ### UserString
 
 | 操作 | 時間 | 空間 | 備考 |
 |-----------|------|-------|-------|
-| `collections.UserString(seq)` | O(1) | O(1) | `str` はコピーされずそのまま保持されます。それ以外はまず `str()` を通り、その変換のコストがかかります |
+| `collections.UserString(seq)` | O(1) | O(1) | `str` または別の `UserString` の `data` はコピーされずそのまま保持されます。それ以外はまず `str()` を通り、その変換のコストがかかります |
 | `UserString.data` | O(1) | O(1) | 素の文字列 |
-| `us[i]`, `us[i:j]` | O(1), O(j - i) | O(1), O(j - i) | 文字またはスライスを包む新しい `type(us)`。`str` になることはありません |
-| `us` の反復 | O(n) | O(1) | `Sequence` のミックスイン。文字ごとに 1 回の `us[i]` で、各文字が新しいラッパーとして届きます |
-| `len(us)`, `str(us)` | O(1) | O(1) | `str(us)` は `data` そのものです |
-| `hash(us)` | O(n) | O(1) | `data` のハッシュ |
-| `sub in us`, `us.count(sub)`, `us.find(sub)`, `us.rfind(sub)`, `us.index(sub)`, `us.rindex(sub)`, `us.startswith(prefix)`, `us.endswith(suffix)` | O(n + k) 平均 | O(1) | `str` の検索の平均ケース。結果は素の `int` または `bool` です |
+| `us[i]`, `us[i:j]`, `UserString.__getitem__(index)` | O(1), O(j - i) | O(1), O(j - i) | 文字またはスライスを包む新しい `type(us)`。`str` になることはありません |
+| `us` または `reversed(us)` の反復, `UserString.__iter__()`, `UserString.__reversed__()` | O(n) | O(1) | `Sequence` のミックスイン。文字ごとに 1 回の `us[i]` で、各文字が新しいラッパーとして届きます |
+| `len(us)`, `UserString.__len__()`, `str(us)`, `UserString.__str__()` | O(1) | O(1) | `str(us)` は `data` そのものです |
+| `repr(us)`, `UserString.__repr__()` | O(w) | O(w) | `data` の `repr()` なので、素の文字列のように見えます |
+| `hash(us)`, `UserString.__hash__()` | 初回 O(n)、以降 O(1) | O(1) | `data` のハッシュ。`str` がそれを保持します |
+| `sub in us`, `UserString.__contains__(sub)`, `us.count(sub)`, `us.find(sub)`, `us.rfind(sub)`, `us.index(sub)`, `us.rindex(sub)`, `us.startswith(prefix)`, `us.endswith(suffix)` | O(n + k) 平均 | O(1) | `str` の検索の平均ケース。結果は素の `int` または `bool` です |
 | `us.capitalize()`, `us.casefold()`, `us.center(width)`, `us.expandtabs()`, `us.ljust(width)`, `us.lower()`, `us.lstrip()`, `us.removeprefix(prefix)`, `us.removesuffix(suffix)`, `us.replace(old, new)`, `us.rjust(width)`, `us.rstrip()`, `us.strip()`, `us.swapcase()`, `us.title()`, `us.translate(table)`, `us.upper()`, `us.zfill(width)` | O(n + 出力) | O(n + 出力) | 出力と同じ長さの新しい `str` を `type(us)` で包みます。大文字小文字変換と strip 系は n、パディング系は `width`、置換や変換テーブルはその生成結果の長さです |
 | `us.split()`, `us.rsplit()`, `us.splitlines()`, `us.partition(sep)`, `us.rpartition(sep)` | O(n) | O(n) | `str` を含む素の `list` または `tuple`。ラッパー型は失われます |
 | `us.join(iterable)` | O(k + 出力) | O(k + 出力) | 素の `str`。k は結合する文字列の数で、すでにシーケンスでなければ先にリストに集められます |
@@ -134,12 +147,16 @@ translated: machine
 | `us.format(*args, **kwargs)`, `us.format_map(mapping)` | O(n + 出力) | O(n + 出力) | 素の `str`。テンプレート全体が走査されます |
 | `us.isalnum()`, `us.isalpha()`, `us.isdecimal()`, `us.isdigit()`, `us.isidentifier()`, `us.islower()`, `us.isnumeric()`, `us.isprintable()`, `us.isspace()`, `us.istitle()`, `us.isupper()` | O(n) | O(1) | 答えが決まる最初の文字で止まります |
 | `us.isascii()` | O(1) | O(1) | `str` が保持するフラグを読みます |
-| `us + other`, `other + us` | O(n + k) | O(n + k) | 新しいラッパー。`str` でないオペランドは `str()` を通ります |
-| `us * k`, `us % args` | O(n·k), O(n + 出力) | O(n·k), O(n + 出力) | 新しいラッパー |
-| `us == other`, `us < other` | O(min(n, k)) | O(1) | `data` を比較します。`other` は `str` でも `UserString` でも構いません |
+| `us + other`, `other + us`, `UserString.__add__(other)`, `UserString.__radd__(other)` | O(n + k) | O(n + k) | 新しいラッパー。`UserString` のオペランドはその `data` が使われ、それ以外の `str` でないオペランドは `str()` を通ります |
+| `us * k`, `k * us`, `UserString.__mul__(k)`, `UserString.__rmul__(k)`, `us % args`, `UserString.__mod__(args)` | O(n·k), O(n + 出力) | O(n·k), O(n + 出力) | 新しいラッパー |
+| `template % us`, `UserString.__rmod__(template)` | O(k + 出力) | O(k + 出力) | 新しいラッパー。`template` が `str` でないときだけ呼ばれます。`str` のテンプレートは自分で `us` を整形し、素の `str` を返します |
+| `us == other`, `us < other`, `UserString.__eq__(other)`, `UserString.__lt__(other)`, `UserString.__le__(other)`, `UserString.__gt__(other)`, `UserString.__ge__(other)` | O(min(n, k)) | O(1) | `data` を比較します。`other` は `str` でも `UserString` でも構いません |
 | `UserString.maketrans(x, y=None, z=None)` | O(k) | O(k) | `str.maketrans` そのもの |
-| `int(us)` | O(n²) | O(n) | `data` に対する `int()` なので、[int](../builtins/int.md) ページの 10 進数桁数の上限が適用されます |
-| `float(us)`, `complex(us)` | O(n) | O(n) | `data` の変換 |
+| `int(us)`, `UserString.__int__()` | O(n²) | O(n) | `data` に対する `int()` なので、[int](../builtins/int.md) ページの 10 進数桁数の上限が適用されます |
+| `float(us)`, `UserString.__float__()`, `complex(us)`, `UserString.__complex__()` | O(n) | O(n) | `data` の変換 |
+| `copy.copy(us)`, `UserString.__getnewargs__()` | O(1) | O(1) | `(data,)` なので、コピーは同じ `str` を共有します |
+| `UserString.__class_getitem__(item)` | O(1) | O(1) | `Iterable` から継承。`types.GenericAlias` です |
+| `UserString.__subclasshook__(C)` | O(1) | O(1) | `Reversible` から継承。`NotImplemented` を返すため、`issubclass()` は実際のサブクラスと登録されたサブクラスだけを受け入れます |
 
 ## ChainMap による階層化
 
@@ -340,7 +357,7 @@ assert resolved == {"host": "localhost", "port": 8080, "debug": True}
 - ループ内での `ChainMap` に対する `len()` や反復 - 呼び出しごとにすべてのキーの集合や辞書を作り直す
 - ホットパスでの `UserDict` の `==` による比較。ミックスインは毎回両辺を新しい辞書に平坦化する
 - `UserString` を 1 文字ずつ反復すること。各文字が新しいラッパーオブジェクトになる
-- `__init__` に追加の引数が必要な `UserList` のサブクラス。スライス、`copy()`、`+`、`*` はすべてそれを通して構築する
+- `__init__` に追加の引数が必要な `UserList` のサブクラス。スライス、`copy()`、`+`、`*` はすべてそれを通して構築する。`copy.copy()` は通らない
 
 ## バージョンに関する注意
 

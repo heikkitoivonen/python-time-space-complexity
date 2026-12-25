@@ -16,21 +16,25 @@ them - building, indexing, an integer membership test - costs more as the digits
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `range(stop)`, `range(start, stop[, step])` | O(1) | O(1) | Each argument must be an `int` or have `__index__`; a float raises `TypeError` even when it is whole, and a step of 0 raises `ValueError` |
-| `len(r)` | O(1) | O(1) | The length is computed once, when the range is built; raises `OverflowError` beyond `sys.maxsize` |
-| `bool(r)` | O(1) | O(1) | False exactly when the range is empty |
+| `len(r)`, `range.__len__()` | O(1) | O(1) | The length is computed once, when the range is built; raises `OverflowError` beyond `sys.maxsize` |
+| `bool(r)`, `range.__bool__()` | O(1) | O(1) | False exactly when the range is empty; works beyond `sys.maxsize`, where `len()` raises |
 | `r.start`, `r.stop`, `r.step` | O(1) | O(1) | The arguments converted to `int`; `stop` is not moved to the last item, so `range(0, 10, 3).stop` is 10 |
-| `r[k]` | O(1) | O(1) | Out of range raises `IndexError` |
-| `r[i:j]`, `r[i:j:s]` | O(1) | O(1) | A new range, whatever the slice covers |
-| `x in r` | O(1) | O(1) | For an exact `int` or a `bool`; any other type, an `int` subclass included, is searched in O(n) |
+| `r.name`, `range.__getattribute__(name)` | O(1) | O(1) | |
+| `r[k]`, `range.__getitem__(k)` | O(1) | O(1) | `k` is an `int` or has `__index__`, and counts from the end when negative; out of range raises `IndexError`, and anything but an index or a slice, a float included, `TypeError` |
+| `r[i:j]`, `r[i:j:s]`, `range.__getitem__(slice)` | O(1) | O(1) | A new range, whatever the slice covers; a slice step of 0 raises `ValueError` |
+| `x in r`, `range.__contains__(x)` | O(1) | O(1) | For an exact `int` or a `bool`; any other type, an `int` subclass included, is searched in O(n) |
 | `r.index(x)` | O(1) | O(1) | For an exact `int` or a `bool`; any other type is searched in O(n); an absent value raises `ValueError` |
 | `r.count(x)` | O(1) | O(1) | For an exact `int` or a `bool`; any other type reads all n items |
-| `r == other`, `r != other` | O(1) | O(1) | Ranges are equal when they give the same items, so `range(0) == range(5, 5)`; a range never equals a list or tuple |
-| `r < other`, `<=`, `>`, `>=` | O(1) | O(1) | Raise `TypeError`: ranges are not ordered |
-| `hash(r)` | O(1) | O(1) | Equal ranges hash alike |
+| `r == other`, `r != other`, `range.__eq__(other)`, `range.__ne__(other)` | O(1) | O(1) | Ranges are equal when they give the same items, so `range(0) == range(5, 5)`; for anything but a range the dunders return `NotImplemented`, so a range never equals a list or tuple |
+| `r < other`, `<=`, `>`, `>=`, `range.__lt__(other)`, `range.__le__(other)`, `range.__gt__(other)`, `range.__ge__(other)` | O(1) | O(1) | Ranges are not ordered: the dunders return `NotImplemented` for every argument, so the operators raise `TypeError` unless the other operand's reflected method accepts a range |
+| `hash(r)`, `range.__hash__()` | O(1) | O(1) | Hashes the length, and the first item and step only where they decide the items, so equal ranges hash alike |
+| `iter(r)`, `range.__iter__()` | O(1) | O(1) | A lazy iterator: a `range_iterator`, which steps a machine counter, or, where that counter could overflow a C `long`, a `longrange_iterator`, which steps with `int` arithmetic |
 | Iterating `r` | O(n) | O(1) | O(1) per item |
-| `reversed(r)` | O(1) | O(1) | A lazy iterator; walking it is O(n) |
+| `reversed(r)`, `range.__reversed__()` | O(1) | O(1) | A lazy iterator; walking it is O(n) |
 | `min(r)`, `max(r)` | O(n) | O(1) | The builtins iterate every item; `r[0]` and `r[-1]` are the ends in O(1) |
 | `list(r)`, `tuple(r)` | O(n) | O(n) | Materializes every item |
+| `repr(r)`, `str(r)`, `range.__repr__()` | O(1) | O(1) | `range(start, stop)`, with the step only when it is not 1; each bound is formatted as `repr()` of an `int` is, at its cost and under its `sys.get_int_max_str_digits()` limit, past which it raises `ValueError` |
+| `range.__reduce__()` | O(1) | O(1) | `(range, (start, stop, step))`, so a pickled range holds three ints whatever its length; `copy.copy()` and `copy.deepcopy()` return the range itself |
 
 ## Membership and Search
 
@@ -49,7 +53,7 @@ assert 51 not in r  # O(1)
 assert r.index(50) == 8  # O(1)
 assert r.count(50) == 1  # O(1)
 
-assert 50.0 in r  # O(n): a float is compared with each item
+assert 50.0 in r  # O(n): a float is compared with the items in turn
 assert Fraction(50) in r  # O(n)
 
 
@@ -115,6 +119,7 @@ assert range(3) != [0, 1, 2]  # a range never equals a list
 seen = {range(0, 10, 3): "found"}
 assert seen[range(0, 11, 3)] == "found"  # O(1)
 
+assert range(3).__lt__(range(4)) is NotImplemented  # so < falls back, then raises
 try:
     _ = range(3) < range(4)
 except TypeError:
@@ -127,8 +132,12 @@ else:
 
 A range is the same size whatever its length, while a list of the same integers holds a reference
 to each one. Iterating either is O(n); building the list first adds O(n) memory and a second pass.
+A range pickles as its three bounds, and `copy.copy()` and `copy.deepcopy()` return it unchanged,
+so storing or copying one is O(1) too.
 
 ```python
+import copy
+import pickle
 import sys
 
 small, large = range(10), range(100_000)
@@ -140,6 +149,11 @@ assert sys.getsizeof(items) > 100_000 * 8 // 2
 assert sum(large) == sum(items)  # O(n) either way
 assert 99_999 in large  # O(1)
 assert 99_999 in items  # O(n): a list is searched
+
+assert large.__reduce__() == (range, (0, 100_000, 1))  # O(1): the bounds, not the items
+assert pickle.loads(pickle.dumps(large)) == large  # O(1)
+assert len(pickle.dumps(large)) < 100 < 100_000 < len(pickle.dumps(items))
+assert copy.copy(large) is large and copy.deepcopy(large) is large  # O(1)
 ```
 
 ## Common Patterns

@@ -23,8 +23,9 @@ Measurement scope:
   at 10 and 1,000 members.
 * `value in C` with a raw counting `int`: before 3.12 it raises `TypeError`
   under a `DeprecationWarning`; on 3.12.x it makes at most one comparison;
-  from 3.13.4 it makes exactly n comparisons at 10 and 100 members, hit or
-  miss. `C(value)` stays at one comparison at the same sizes on every version.
+  from 3.13.4 it makes exactly n comparisons at 10 and 100 members, for the
+  last member's value or a miss. `C(value)` stays at one comparison at the same
+  sizes on every version.
   An unhashable raw value raises `TypeError` on 3.12.0 to 3.12.9 and is
   answered from 3.12.10. In an enum of 10 counting-`int` and 30
   counting-`list` values, a plain `int` miss makes 30 comparisons on 3.12, none
@@ -42,6 +43,31 @@ Measurement scope:
   order for a class defined out of value order. `~flag` of a value holding
   every member, at 20 and 60 single-bit members with a counting `__eq__`,
   makes no comparison on either of two calls.
+* Making a combination, with a counting `__eq__` at 10, 20 and 40 single-bit
+  members: no comparison when every bit is named by a single-bit member, and
+  n(n - 1)/2 for a value that adds a bit no member names, or n(n + 1)/2 for one
+  that adds a two-bit member's bits. The same value again makes none.
+* `value in C` with a combination's `int`, recorded through `_iter_member_`:
+  five tests build it five times from 3.13.4 and once on 3.12.10+, and `C(value)`
+  builds nothing. Reflected operators return the object the direct ones do for
+  an `IntFlag`; a plain `Flag` raises `TypeError` for an `int` on either side.
+* The class dunders are settled by what they return or refuse: assigning or
+  deleting a member's name raises, after at most one comparison at 10 and
+  1,000 members, another name does not become a member, `bool()` of an empty
+  enum is True, and `EnumType.__getattr__` exists on 3.11 only.
+* `str()` and `format()` of a member never call the value's `__repr__` or
+  `__str__`, and `repr()` calls its `__repr__` once. `copy()` and `deepcopy()`
+  return a member whose value refuses to be copied. `__reduce_ex__` is compared
+  at every protocol, and loading a member with an unhashable value makes n
+  comparisons at 10 and 100 members for the last one.
+* Each of 20 names assigned after an `_ignore_` list of 0, 10 and 100
+  counting-`str` names makes one comparison per ignored name, and assigning the
+  ignored names themselves makes at least i(i - 1)/2. That setting the list also
+  copies the names before it into a set is read from Lib/enum.py.
+* An `enum.property` with a getter, setter and deleter calls each once;
+  a `StrEnum` whose `__new__` records and then delegates to
+  `StrEnum.__new_member__` calls it once per member and not on `C(value)`, and a
+  `StrEnum` without a `__new__` uses the inherited one.
 * `verify(CONTINUOUS)` on a two-member `Enum` valued 0 and r: the traced peak
   grows more than 5x from r = 100,000 to r = 1,000,000. It runs serially, so
   xdist's I/O thread cannot add to the peak.
@@ -59,17 +85,29 @@ Measurement scope:
 
 Not settled here:
 
-* The O(n) cost of making a new flag combination for the first time is read
-  from Lib/enum.py: `Flag._missing_()` walks the bits set plus, when the
-  value covers a multi-bit alias, every member. Only the caching is observed.
-* `~flag`'s first call is priced from the same source; its cache is observed.
+* The O(n) cost of making a combination of named bits, and the O(n) space of
+  any, are read from `Flag._missing_()` in Lib/enum.py: it walks the bits set
+  and joins their names. The comparisons and the caching are observed.
+* `~flag`'s first call goes through the same method; its cache is observed.
+* `EnumType.__prepare__()` and `_add_alias_()` walk the bases' method resolution
+  orders, which the cost model takes to be short; inheritance depth is not
+  varied.
+* `EnumType.__call__()` looks a value up only on a class with members; a class
+  without any builds a new enum or raises `TypeError`.
+* The O(s) text bounds follow from building a string of s characters; the
+  text is asserted, at 2 and 16 names and at format widths of 100 and 10,000,
+  not timed. The same holds for the copy `StrEnum.__new_member__()` makes.
 * The default `_generate_next_value_()` sorts the values it is handed; that
   the sort is linear when they ascend is Timsort's, not measured here.
-* Iterating a flag defined out of value order sorts the members set
-  (`_iter_member_by_def_()`); the log factor is read from Lib/enum.py, and
-  only the iteration order is observed.
-* `dir(C)` is O(n log n) because `dir()` sorts; only that every member name is
-  in it is asserted.
+* Iterating a flag defined out of value order, or making a combination of one,
+  sorts the members set (`_iter_member_by_def_()`); the log factor is read from
+  Lib/enum.py, and only the order of iteration and of the name is observed.
+  Iterating a flag with a bit that no single-bit member names is outside the
+  row.
+* `dir(C)` and `dir(member)` carry a log factor because they sort; only which
+  names are listed, and their order, is asserted.
+* `Enum.__reduce_ex__()` before 3.11.5, which gives a name, is read from those
+  releases' Lib/enum.py.
 * `verify(UNIQUE)` and `verify(NAMED_FLAGS)` being O(n) is read from
   Lib/enum.py; `NAMED_FLAGS` scans the canonical members, which machine-word
   flag values bound. Neither is varied in n.
@@ -88,8 +126,10 @@ Not settled here:
 
 from __future__ import annotations
 
+import copy
 import enum
 import pathlib
+import pickle
 import re
 import subprocess
 import sys
@@ -168,6 +208,22 @@ def counted(func: Callable[[], Any]) -> int:
     return Counter.calls
 
 
+class CountingFlag(Flag):
+    def __eq__(self, other: object) -> bool:
+        Counter.calls += 1
+        return self is other
+
+    __hash__ = Flag.__hash__
+
+
+class CountingIntFlag(IntFlag):
+    def __eq__(self, other: object) -> bool:
+        Counter.calls += 1
+        return self is other
+
+    __hash__ = IntFlag.__hash__
+
+
 def numbered(size: int, label: str = "E") -> Any:
     """An Enum of `size` members, valued 0 through size - 1."""
     return Enum(f"{label}{size}", {f"M{index}": index for index in range(size)})
@@ -180,6 +236,16 @@ def counting_ints(size: int) -> Any:
 def counting_lists(size: int) -> Any:
     return Enum(f"L{size}", {f"M{index}": CountingList([index]) for index in range(size)})
 
+
+# Module level, so pickle can import them by name.
+PickledInts: Any = Enum("PickledInts", {"A": 1, "B": 2}, module=__name__)
+PickledFlags: Any = Flag("PickledFlags", "A B C", module=__name__)
+PickledLists10: Any = Enum(
+    "PickledLists10", {f"M{i}": CountingList([i]) for i in range(10)}, module=__name__
+)
+PickledLists100: Any = Enum(
+    "PickledLists100", {f"M{i}": CountingList([i]) for i in range(100)}, module=__name__
+)
 
 QUADRATIC_BUILD = sys.version_info >= (3, 13, 1)
 
@@ -223,7 +289,7 @@ class TestBuildingChecksEachValueAgainstTheEarlierOnes:
             namespace[f"M{index}"] = auto()
         built = meta("Auto", (Recording,), namespace)
 
-        assert [len(values) for values in handed] == list(range(50))
+        assert handed == [list(range(index)) for index in range(50)]
         assert len({id(values) for values in handed}) == 50
         assert [member.value for member in built] == list(range(50))
 
@@ -240,7 +306,7 @@ class TestBuildingChecksEachValueAgainstTheEarlierOnes:
 
         built: Any = Recording("Names", [f"M{index}" for index in range(50)])
 
-        assert [len(values) for values in handed] == list(range(50))
+        assert handed == [list(range(index)) for index in range(50)]
         assert len({id(values) for values in handed}) == 50
         assert len(built) == 50
 
@@ -305,6 +371,12 @@ class TestLookingMembersUp:
 
         assert size <= counted(miss) <= 2 * size
 
+    def test_the_error_carries_the_value_s_repr(self) -> None:
+        with pytest.raises(ValueError) as raised:
+            numbered(10, "Err")("x" * 1_000)
+
+        assert repr("x" * 1_000) in str(raised.value)
+
     def test_a_value_with_no_member_calls_missing_then_raises(self) -> None:
         asked: list[Any] = []
 
@@ -366,6 +438,260 @@ class TestIterationAndLength:
 
         ratio = large_ns / small_ns
         assert ratio < 3, f"100x the members cost x{ratio:.2f} ({small_ns:.0f}ns, {large_ns:.0f}ns)"
+
+
+class TestTheClassProtocol:
+    """The `EnumType` dunders behind `C[...]`, `C.NAME = ...`, `bool(C)`, `repr(C)` and `dir(C)`."""
+
+    class Color(Enum):
+        RED = 1
+        CRIMSON = 1
+        GREEN = 2
+
+    def test_prepare_gives_a_fresh_namespace(self) -> None:
+        first = Enum.__prepare__("Fresh", (Enum,))
+        second = Enum.__prepare__("Fresh", (Enum,))
+
+        assert first is not second
+        assert isinstance(first, dict)
+
+    def test_prepare_refuses_a_base_with_members(self) -> None:
+        with pytest.raises(TypeError, match="cannot extend"):
+            type(Enum).__prepare__("More", (self.Color,))
+
+    def test_a_member_name_cannot_be_assigned_or_deleted(self) -> None:
+        color: Any = self.Color
+        for name in ("RED", "CRIMSON"):
+            with pytest.raises(AttributeError, match="cannot reassign member"):
+                setattr(color, name, 3)
+            with pytest.raises(AttributeError, match="cannot delete member"):
+                delattr(color, name)
+        assert color.RED.value == 1
+
+    def test_any_other_name_is_a_plain_class_attribute(self) -> None:
+        cls = numbered(10, "Attr")
+
+        cls.EXTRA = 3
+        assert cls.EXTRA == 3
+        assert "EXTRA" not in cls.__members__ and len(cls) == 10
+        del cls.EXTRA
+        assert not hasattr(cls, "EXTRA")
+
+    @pytest.mark.parametrize("size", [10, 1_000])
+    def test_refusing_is_one_probe_of_the_member_names(self, size: int) -> None:
+        cls = Enum(f"Probe{size}", {CountingStr(f"M{i}"): i for i in range(size)})
+
+        def refused() -> None:
+            with pytest.raises(AttributeError):
+                setattr(cls, f"M{size - 1}", 0)
+
+        def undeleted() -> None:
+            with pytest.raises(AttributeError):
+                delattr(cls, f"M{size - 1}")
+
+        assert counted(refused) <= 1
+        assert counted(undeleted) <= 1
+
+    def test_getattr_exists_on_311_only(self) -> None:
+        meta: Any = type(Enum)
+
+        assert ("__getattr__" in vars(meta)) == (sys.version_info < (3, 12))
+        if sys.version_info < (3, 12):
+            assert meta.__getattr__(self.Color, "CRIMSON") is self.Color.RED
+        with pytest.raises(AttributeError):
+            _ = self.Color.MISSING  # type: ignore[attr-defined]
+
+    def test_a_class_is_true_even_with_no_members(self) -> None:
+        empty: Any = Enum("Empty", [])
+
+        assert len(empty) == 0
+        assert bool(empty) is True
+
+    def test_repr_names_the_class_and_no_member(self) -> None:
+        assert repr(numbered(10, "R")) == "<enum 'R10'>"
+        assert repr(numbered(1_000, "R")) == "<enum 'R1000'>"
+        assert repr(TestFlags.Permission) == "<flag 'Permission'>"
+
+    def test_dir_lists_a_flag_class_s_aliases_from_315(self) -> None:
+        cls: Any = Flag("Aliased", [("A", 1), ("B", 2), ("AB", 3), ("ONE", 1)])
+
+        listing = dir(cls)
+        assert {"A", "B"} <= set(listing)
+        assert ({"AB", "ONE"} <= set(listing)) == (sys.version_info >= (3, 15))
+        assert ("AB" in listing) == ("ONE" in listing)
+
+    def test_dir_adds_the_mixed_in_type_s_names(self) -> None:
+        cls: Any = enum.IntEnum("Mixed", "A B")
+
+        assert "bit_length" in dir(cls)
+        assert "bit_length" not in dir(self.Color)
+
+
+class TestMemberProtocol:
+    """The `Enum` dunders: text, hashing, copying, pickling and `dir()`."""
+
+    def test_repr_calls_the_value_s_repr_and_str_does_not(self) -> None:
+        asked: list[str] = []
+
+        class Value:
+            def __repr__(self) -> str:
+                asked.append("repr")
+                return "value"
+
+            def __str__(self) -> str:
+                asked.append("str")
+                return "value"
+
+        cls: Any = Enum("Shown", {"A": Value()})
+
+        assert str(cls.A) == "Shown.A" and f"{cls.A:>10}" == "   Shown.A"
+        assert asked == []
+        assert repr(cls.A) == "<Shown.A: value>"
+        assert asked == ["repr"]
+
+    @pytest.mark.parametrize("width", [100, 10_000])
+    def test_format_applies_the_spec_to_the_str(self, width: int) -> None:
+        member = numbered(10, "F").M1
+
+        assert format(member, f">{width}") == str(member).rjust(width)
+        assert format(member, ".3") == str(member)[:3]
+
+    def test_hash_is_the_name_s_so_an_unhashable_value_does_not_matter(self) -> None:
+        cls = counting_lists(10)
+
+        assert hash(cls.M3) == hash("M3")
+        assert counted(lambda: hash(cls.M3)) == 0
+        assert {cls.M3: "found"}[cls.M3] == "found"
+
+    def test_copying_returns_the_member_without_touching_its_value(self) -> None:
+        class Uncopyable:
+            def __copy__(self) -> Any:
+                raise AssertionError("the value was copied")
+
+            def __deepcopy__(self, memo: Any) -> Any:
+                raise AssertionError("the value was copied")
+
+        cls: Any = Enum("Copied", {"A": Uncopyable()})
+
+        assert copy.copy(cls.A) is cls.A
+        assert copy.deepcopy(cls.A) is cls.A
+        assert copy.deepcopy([cls.A])[0] is cls.A
+
+    @pytest.mark.skipif(sys.version_info < (3, 11, 5), reason="reduces to a name before 3.11.5")
+    @pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+    def test_reducing_gives_the_class_and_the_value(self, protocol: int) -> None:
+        combined = PickledFlags.A | PickledFlags.C
+
+        for member in (PickledInts.B, PickledFlags.B, combined):
+            assert member.__reduce_ex__(protocol) == (type(member), (member.value,))
+            assert pickle.loads(pickle.dumps(member, protocol)) is member
+
+    @pytest.mark.skipif(sys.version_info < (3, 11, 5), reason="reduces to a name before 3.11.5")
+    @pytest.mark.parametrize("cls", [PickledLists10, PickledLists100])
+    def test_loading_an_unhashable_value_scans_the_members(self, cls: Any) -> None:
+        size = len(cls)
+        data = pickle.dumps(cls[f"M{size - 1}"])
+        found: list[Any] = []
+
+        assert counted(lambda: found.append(pickle.loads(data))) == size
+        assert found[0] is cls[f"M{size - 1}"]
+
+    def test_dir_of_a_member_lists_its_public_attributes_sorted(self) -> None:
+        class Shape(Enum):
+            SQUARE = 4
+
+            def area(self) -> int:
+                return self.value
+
+        listing = dir(Shape.SQUARE)
+        assert listing == sorted(listing)
+        assert {"area", "name", "value"} <= set(listing)
+        assert "SQUARE" not in listing
+
+    def test_auto_shows_its_value(self) -> None:
+        pending = auto()
+        assert repr(pending) == "auto(_auto_null)"
+
+        namespace: Any = Enum.__prepare__("Auto", (Enum,))
+        namespace["A"] = pending
+        assert repr(pending) == "auto(1)"
+
+
+class TestEnumProperty:
+    """`enum.property`: the getter, setter and deleter run once each, or refuse."""
+
+    def test_each_access_runs_its_function_once(self) -> None:
+        calls: list[Any] = []
+
+        def getter(self: Any) -> str:
+            calls.append("get")
+            return "shown"
+
+        def setter(self: Any, value: Any) -> None:
+            calls.append(("set", value))
+
+        def deleter(self: Any) -> None:
+            calls.append("delete")
+
+        class Shape(Enum):
+            SQUARE = 4
+            label = ENUM.property(getter, setter, deleter)
+
+        member: Any = Shape.SQUARE
+        assert member.label == "shown"
+        member.label = 5
+        del member.label
+        assert calls == ["get", ("set", 5), "delete"]
+
+    def test_name_and_value_refuse_assignment_and_deletion(self) -> None:
+        member = numbered(10, "Fixed").M1
+        for name in ("name", "value"):
+            with pytest.raises(AttributeError, match="cannot set attribute"):
+                setattr(member, name, 3)
+            with pytest.raises(AttributeError, match="cannot delete attribute"):
+                delattr(member, name)
+
+    def test_reading_on_the_class_gives_the_member_or_raises(self) -> None:
+        cls: Any = Enum("Odd", [("value", 1)])
+
+        assert cls.value.value == 1
+        with pytest.raises(AttributeError):
+            _ = cls.name
+
+    def test_set_name_records_the_attribute_and_the_class(self) -> None:
+        descriptor = ENUM.property(lambda self: None)
+        descriptor.__set_name__(Enum, "label")
+
+        assert descriptor.name == "label"
+        assert descriptor.clsname == "Enum"
+
+
+class TestStrEnumNewMember:
+    """`StrEnum.__new_member__` makes members while a class is built, and only then."""
+
+    def test_it_is_not_reached_by_value_lookup(self) -> None:
+        made: list[Any] = []
+
+        class Mode(ENUM.StrEnum):
+            def __new__(cls, value: str) -> Any:
+                made.append(value)
+                return ENUM.StrEnum.__new_member__(cls, value)
+
+            READ = "r"
+            WRITE = "w"
+
+        assert made == ["r", "w"]
+        assert ENUM.StrEnum("Plain", "A")._new_member_ is ENUM.StrEnum.__new_member__
+        assert Mode("r") is Mode.READ and Mode.__new_member__ is not Mode.__new__
+        assert made == ["r", "w"]
+
+    def test_it_makes_a_str_and_refuses_anything_else(self) -> None:
+        cls: Any = ENUM.StrEnum("Mode", {"READ": "r"})
+
+        made = cls.__new_member__(cls, "x" * 1_000)
+        assert made._value_ == "x" * 1_000 and made is not cls.READ
+        with pytest.raises(TypeError, match="is not a string"):
+            cls.__new_member__(cls, 5)
 
 
 class TestMembersIsALiveView:
@@ -536,6 +862,7 @@ class TestFlags:
 
         combined: Any = Backwards.A | Backwards.B
         assert [member.name for member in combined] == ["B", "A"]
+        assert combined.name == "B|A"
 
     @pytest.mark.parametrize("size", [20, 60])
     def test_inversion_makes_no_pairwise_comparison(self, size: int) -> None:
@@ -552,6 +879,87 @@ class TestFlags:
         first, second = counted(lambda: ~full), counted(lambda: ~full)
 
         assert first == second == 0
+
+    @pytest.mark.parametrize("size", [10, 20, 40])
+    def test_making_a_combination_of_named_bits_compares_nothing(self, size: int) -> None:
+        for base in (CountingFlag, CountingIntFlag):
+            cls: Any = base("Named", [(f"M{i}", 1 << i) for i in range(size)])
+
+            assert counted(lambda c=cls: c((1 << size) - 1)) == 0
+
+    @pytest.mark.parametrize("size", [10, 20, 40])
+    def test_a_bit_no_single_bit_member_names_makes_it_quadratic(self, size: int) -> None:
+        singles = [(f"M{i}", 1 << i) for i in range(size)]
+        kept: Any = CountingIntFlag("Kept", singles)
+        multi: Any = CountingFlag("Multi", [*singles, ("PAIR", 3 << size)])
+
+        assert counted(lambda: kept((2 << size) - 1)) == size * (size - 1) // 2
+        assert counted(lambda: multi((4 << size) - 1)) == size * (size + 1) // 2
+        assert counted(lambda: kept((2 << size) - 1)) == 0
+        assert counted(lambda: multi((4 << size) - 1)) == 0
+
+    @pytest.mark.parametrize("combine", ["__or__", "__and__", "__xor__"])
+    def test_an_int_flag_takes_an_int_on_either_side(self, combine: str) -> None:
+        cls: Any = IntFlag("Either", "A B C")
+        left: Any = getattr(cls.C, combine)(6)
+        right: Any = getattr(cls.C, f"__r{combine[2:]}")(6)
+
+        assert left is right
+        assert isinstance(left, cls)
+        assert (6 | cls.A, 6 & cls.B, 6 ^ cls.B) == (cls(7), cls.B, cls.C)
+        assert isinstance(6 | cls.A, cls)
+
+    def test_a_plain_flag_refuses_an_int(self) -> None:
+        read: Any = self.Permission.READ
+        for attempt in (
+            lambda: read | 1,
+            lambda: 1 | read,
+            lambda: read & 1,
+            lambda: 1 & read,
+            lambda: read ^ 1,
+            lambda: 1 ^ read,
+            lambda: 1 in read,
+        ):
+            with pytest.raises(TypeError, match="unsupported operand"):
+                attempt()
+
+    @pytest.mark.skipif(
+        sys.version_info < (3, 12, 10) or (3, 13) <= sys.version_info < (3, 13, 4),
+        reason="answers from the value index alone, or on 3.13.3 through C(value)",
+    )
+    def test_a_raw_value_builds_the_combination_on_every_test(self) -> None:
+        cls: Any = Flag("Tested", "A B C")
+        built: list[int] = []
+        walk = cls._iter_member_
+
+        def recording(value: int) -> Any:
+            built.append(value)
+            return walk(value)
+
+        cls._iter_member_ = recording
+        before = len(cls._value2member_map_)
+
+        assert all(3 in cls for _ in range(5))
+        assert len(built) == (5 if sys.version_info >= (3, 13) else 1)
+        assert len(cls._value2member_map_) == before + 1
+        built.clear()
+        assert cls(3) is cls(3)
+        assert built == []
+
+    @pytest.mark.parametrize("bits", [2, 16])
+    def test_text_lists_the_members_of_the_stored_name(self, bits: int) -> None:
+        cls: Any = Flag("Bits", [f"B{i}" for i in range(bits)])
+        combined = cls(2**bits - 1)
+        names = "|".join(f"B{i}" for i in range(bits))
+
+        assert combined.name == names and combined.name is combined._name_
+        assert str(combined) == f"Bits.{names}"
+        assert repr(combined) == f"<Bits.{names}: {2**bits - 1}>"
+
+    def test_str_of_an_int_flag_is_its_number(self) -> None:
+        cls: Any = IntFlag("Number", "A B")
+
+        assert str(cls.A | cls.B) == "3"
 
     def test_numeric_repr_formats_unnamed_bits(self) -> None:
         class Kept(IntFlag):
@@ -607,6 +1015,13 @@ class TestEnumDict:
 
         assert namespace.member_names == expected
         assert visits == count
+
+    def test_reusing_a_member_name_raises(self) -> None:
+        namespace: Any = Enum.__prepare__("Reused", (Enum,))
+        namespace["RED"] = 1
+
+        with pytest.raises(TypeError, match="already defined"):
+            namespace["RED"] = 2
 
     def test_update_assigns_as_the_class_body_does(self) -> None:
         namespace: Any = Enum.__prepare__("Updated", (Enum,))
@@ -680,6 +1095,32 @@ class TestClassBodyHelpers:
                 B = 2
 
 
+class TestIgnoredNames:
+    """`_ignore_` | O(i·(n + i)): each ordinary name is looked for in the list."""
+
+    @pytest.mark.parametrize("size", [0, 10, 100])
+    def test_each_later_name_is_compared_with_every_ignored_one(self, size: int) -> None:
+        namespace: Any = Enum.__prepare__("Ignoring", (Enum,))
+        namespace["_ignore_"] = [CountingStr(f"I{index}") for index in range(size)]
+
+        def assign() -> None:
+            for index in range(20):
+                namespace[f"M{index}"] = index
+
+        assert counted(assign) == 20 * size
+
+    @pytest.mark.parametrize("size", [10, 100])
+    def test_the_ignored_names_are_looked_for_in_the_list_too(self, size: int) -> None:
+        namespace: Any = Enum.__prepare__("Ignoring", (Enum,))
+        namespace["_ignore_"] = [CountingStr(f"I{index}") for index in range(size)]
+
+        def assign() -> None:
+            for index in range(size):
+                namespace[f"I{index}"] = index
+
+        assert counted(assign) >= size * (size - 1) // 2
+
+
 class TestVerify:
     """`verify(*checks)` | O(n + r) | O(n + r); `CONTINUOUS` walks the span."""
 
@@ -705,6 +1146,13 @@ class TestVerify:
             class Unnamed(Flag):
                 A = 1
                 AB = 3
+
+    def test_calling_the_check_returns_the_class(self) -> None:
+        cls = numbered(10, "Checked")
+
+        assert ENUM.verify(ENUM.UNIQUE).__call__(cls) is cls
+        with pytest.raises(TypeError, match="only works with Enum and Flag"):
+            ENUM.verify(ENUM.UNIQUE)(int)
 
     def test_a_well_formed_enum_passes(self) -> None:
         @ENUM.verify(ENUM.CONTINUOUS, ENUM.UNIQUE)
@@ -833,8 +1281,8 @@ def _run_block(source: str, cwd: pathlib.Path) -> subprocess.CompletedProcess[st
 
 
 class TestDocumentedExamples:
-    """Each block runs in its own subprocess and asserts its own result; four
-    of them branch on the interpreter version."""
+    """Each block runs in its own subprocess and asserts its own result; one
+    of them branches on the interpreter version."""
 
     def test_the_page_has_the_expected_blocks(self) -> None:
         assert len(_blocks()) == EXPECTED_BLOCKS

@@ -4,7 +4,8 @@ These cover the rows the page shares with the official CPython
 time-complexity page - substring search, reverse search and the splits built
 on it, copying, iteration and concatenation - and the rows and paragraphs
 beyond it: results returned unchanged, output-size terms, padding, stripping,
-comparisons, hashing, character width and building with `+=`. Identity and traced allocation settle copying
+comparisons, hashing, character width, building with `+=` and the dunder
+methods. Identity and traced allocation settle copying
 and widening with no tolerance; the growth classes are settled by timing a
 hundredfold step in one dimension, where a row claiming O(1) has to come in
 under x3 and a linear one between x10 and x1,000. The rest of the table's
@@ -70,8 +71,8 @@ Measurement scope:
   itself; `<` differing at the last character costs over 100x `<` differing
   at the first.
 * The first `hash()` of a fresh 10,000,000-character string costs over 100x
-  a repeat on the same object, and so does the first `hash()` of an equal
-  string built separately.
+  a repeated `hash()` of an already hashed string of that length, and so
+  does the first `hash()` of an equal string built separately.
 * `isascii()`, and `startswith()`/`endswith()` with a 1,000-character
   argument, cost under x3 on 100x the string.
 * `s[1:]` and `s[::2]` scale with the characters selected between x10 and
@@ -84,8 +85,34 @@ Measurement scope:
   "é", "Ā", "世" and an emoji; "世" plus 1,000 ASCII characters is 2,000
   bytes larger than "世".
 * `+=` of 10-character pieces with another reference to the partial string
-  held at each step costs over x5 per 3x step over 2,000 / 6,000 / 18,000
-  pieces (linear predicts x3, quadratic x9).
+  held at each step costs over x18 for 24,000 pieces against 4,000 (linear
+  predicts x6, quadratic x36).
+* Each dunder named beside an operator in the str table is called directly
+  and asserted to give the operator's result. Each dunder the audit gates on
+  the str page is asserted to be covered by its own `str.__x__(` mention and
+  by nothing else.
+* The six comparison dunders return `NotImplemented` for an int, a `bytes`,
+  a list and a non-str object, and each operator with that object calls its
+  reflected method exactly once. `str.__rmod__()` returns `NotImplemented`
+  for an int, a `bytes` and a list, and for an int in under x3 on 100x the
+  string, and `5 % s` raises `TypeError`; a `str` `other` gives `other % s`.
+* `format()` and `str.__format__()` return an exact `s` itself for an empty
+  spec, `s`, `<`, a width up to n and a precision of at least n, on 1,000
+  characters, and an equal but new string for `4.3` on "abc ". A precision
+  of 5 costs under x3 on 100x the string, with a CJK character first, last
+  or nowhere, and traces under 1,000 bytes on 10,000,001 characters; padding
+  "abc" to 100,000 against 10,000,000, and a precision of 5 written with
+  100,000 against 10,000,000 leading zeros, cost between x10 and x1,000;
+  the longer spec traces under 1,000 bytes.
+* `iter(s)` costs under x3 on 100x the string, and a hundred live iterators
+  trace under 16 KB on either length.
+* `repr()` and `__getnewargs__()` scale between x10 and x1,000 and trace at
+  least 10,000,000 bytes on 10,000,000 characters; `__getnewargs__()` gives a
+  new exact `str` for a non-empty exact `s` and for a subclass instance, and
+  `("",)` for the empty string.
+  `sys.getsizeof()`, `__sizeof__()` and looking up `s.upper` cost under x3
+  on 100x the string, and the first two agree on empty, ASCII, CJK and emoji
+  strings.
 
 Not settled here:
 
@@ -104,6 +131,9 @@ Not settled here:
   random text; `count()` with an empty substring and maxsplit arguments are
   not timed.
 * Timings hold the characters fixed, all "a" apart from the probes named.
+* `str.__getattribute__` is the str's own slot wrapper on 3.11 and
+  `object`'s from 3.12; the tests call it on whichever the interpreter has.
+* `__sizeof__()` is measured only on strings holding no cached UTF-8 copy.
 """
 
 from __future__ import annotations
@@ -119,6 +149,7 @@ from typing import Any
 
 import pytest
 
+from scripts import audit_documentation as audit
 from tests.page_examples import DOCS, failing_blocks, python_blocks, run_block
 
 PAGE = pathlib.Path(__file__).parent.parent / "docs" / "builtins" / "str.md"
@@ -169,13 +200,15 @@ def test_the_page_exists() -> None:
 
 
 class TestCopyingReturnsTheString:
-    """`s[:]`, `str(s)`, `copy.copy(s)` | O(1) | O(1): `s` itself for an exact `str`."""
+    """`s[:]`, `str(s)`, `copy.copy(s)`, `str.__str__()` | O(1) | O(1): `s`
+    itself for an exact `str`."""
 
     def test_an_exact_str_is_returned_itself(self) -> None:
         text = "x" * LARGE
 
         assert text[:] is text
         assert str(text) is text
+        assert str.__str__(text) is text
         assert copy.copy(text) is text
         assert copy.deepcopy(text) is text
 
@@ -187,6 +220,7 @@ class TestCopyingReturnsTheString:
 
         assert text[:] is not text and text[:] == text
         assert str(text) is not text and type(str(text)) is str
+        assert str.__str__(text) is not text and type(str.__str__(text)) is str
         assert copy.copy(text) is not text and copy.copy(text) == text
         assert copy.deepcopy(text) is not text and copy.deepcopy(text) == text
 
@@ -529,8 +563,9 @@ class TestComparisons:
 
 class TestHashIsKeptInTheString:
     """`hash(s)` | O(n) first call; O(1) after: a fresh 10,000,000-character
-    string's first hash must cost over 100x a repeat on the same object,
-    and an equal string built separately pays its own first hash."""
+    string's first hash must cost over 100x a repeated hash of an already
+    hashed string of that length, and an equal string built separately pays
+    its own first hash."""
 
     @pytest.mark.timing
     def test_a_second_hash_reads_the_kept_value(self) -> None:
@@ -663,6 +698,290 @@ class TestIteration:
                 pass
 
         assert_linear("for c in s", growth(lambda: drain(small), lambda: drain(large)))
+
+
+class TestTheOperatorDundersAreTheOperators:
+    """Each dunder named beside an operator in the str table gives the operator's result."""
+
+    def test_length_indexing_membership_and_hashing(self) -> None:
+        text = "abcdef"
+
+        assert str.__len__(text) == len(text) == 6
+        assert str.__getitem__(text, 2) == text[2] == "c"
+        assert str.__getitem__(text, slice(1, 4)) == text[1:4] == "bcd"
+        assert str.__contains__(text, "cd") is ("cd" in text) is True
+        assert str.__contains__(text, "dc") is ("dc" in text) is False
+        assert str.__hash__(text) == hash(text)
+        assert list(str.__iter__(text)) == list(text)
+
+    def test_concatenation_repetition_and_formatting(self) -> None:
+        text = "ab"
+
+        assert str.__add__(text, "c") == text + "c" == "abc"
+        assert str.__mul__(text, 3) == text * 3 == str.__rmul__(text, 3) == 3 * text
+        assert str.__mul__(text, 1) is text and str.__rmul__(text, 1) is text
+        # The `%` operator is the subject.
+        assert str.__mod__("%s-%d", ("a", 1)) == "%s-%d" % ("a", 1) == "a-1"  # noqa: UP031
+        assert str.__format__(text, ">4") == format(text, ">4") == "  ab"
+
+    def test_comparisons(self) -> None:
+        assert str.__eq__("ab", "ab") is ("ab" == "ab") is True
+        assert str.__ne__("ab", "abc") is ("ab" != "abc") is True
+        assert str.__lt__("ab", "ac") is ("ab" < "ac") is True
+        assert str.__le__("ab", "ab") is ("ab" <= "ab") is True
+        assert str.__gt__("ab", "a") is ("ab" > "a") is True
+        assert str.__ge__("ab", "b") is ("ab" >= "b") is False
+
+
+COMPARISONS = {
+    "__eq__": "__eq__",
+    "__ne__": "__ne__",
+    "__lt__": "__gt__",
+    "__le__": "__ge__",
+    "__gt__": "__lt__",
+    "__ge__": "__le__",
+}
+
+
+class Asked:
+    """A non-str operand that records which reflected comparison it was asked."""
+
+    def __init__(self) -> None:
+        self.asked: list[str] = []
+
+    def _record(self, name: str) -> bool:
+        self.asked.append(name)
+        return True
+
+    def __eq__(self, other: object) -> bool:
+        return self._record("__eq__")
+
+    def __ne__(self, other: object) -> bool:
+        return self._record("__ne__")
+
+    def __lt__(self, other: object) -> bool:
+        return self._record("__lt__")
+
+    def __le__(self, other: object) -> bool:
+        return self._record("__le__")
+
+    def __gt__(self, other: object) -> bool:
+        return self._record("__gt__")
+
+    def __ge__(self, other: object) -> bool:
+        return self._record("__ge__")
+
+    __hash__ = None  # type: ignore[assignment]
+
+
+class TestComparingWithANonStrIsRefused:
+    """All six comparison dunders return `NotImplemented` for a `t` that is not
+    a `str`, and the operator then asks `t`: each operator between a str and
+    an `Asked` calls the reflected method of `Asked` exactly once."""
+
+    @pytest.mark.parametrize("name", sorted(COMPARISONS))
+    def test_each_dunder_returns_not_implemented(self, name: str) -> None:
+        for other in (Asked(), b"abc", ["abc"], 1):
+            assert getattr(str, name)("abc", other) is NotImplemented
+
+    @pytest.mark.parametrize("name", sorted(COMPARISONS))
+    def test_the_operator_asks_the_other_operand(self, name: str) -> None:
+        other = Asked()
+        operators: dict[str, Callable[[str, Any], Any]] = {
+            "__eq__": lambda a, b: a == b,
+            "__ne__": lambda a, b: a != b,
+            "__lt__": lambda a, b: a < b,
+            "__le__": lambda a, b: a <= b,
+            "__gt__": lambda a, b: a > b,
+            "__ge__": lambda a, b: a >= b,
+        }
+
+        assert operators[name]("abc", other) is True
+        assert other.asked == [COMPARISONS[name]]
+
+
+RMOD = vars(str)["__rmod__"]
+
+
+class TestRmodRefusesANonStr:
+    """`str.__rmod__(other)` | O(1), or as `other % s` when `other` is a
+    `str`: `NotImplemented` for anything else, so `5 % s` raises `TypeError`,
+    while a `str` `other` is formatted with `s` as its values. Refusing costs
+    under x3 on a 100x longer string."""
+
+    def test_a_non_str_other_is_refused(self) -> None:
+        for other in (5, b"%s", ["%s"]):
+            assert RMOD("abc", other) is NotImplemented
+        with pytest.raises(TypeError, match="unsupported operand"):
+            _ = 5 % "abc"  # type: ignore[operator]
+
+    @pytest.mark.timing
+    def test_refusing_does_not_read_the_string(self) -> None:
+        small, large = "a" * SMALL, "a" * LARGE
+
+        ratio = growth(lambda: RMOD(small, 5), lambda: RMOD(large, 5), inner=10_000)
+
+        assert ratio < CONSTANT, f"__rmod__() on a 100x longer string cost x{ratio:.2f}"
+
+    def test_a_str_other_is_formatted_with_s_as_its_values(self) -> None:
+        assert RMOD("abc", "<%s>") == "<%s>" % "abc" == "<abc>"  # noqa: UP031
+
+
+class TestFormatCostsTheResult:
+    """`format(s, spec)`, `str.__format__(spec)` | O(len(spec) + r) | O(r).
+
+    An exact 1,000-character `s` is returned itself for a spec with no width
+    above n and no precision below n (empty, `s`, `<`, `>5`, `^1000`,
+    `.1000`, `10.2000`), and not for `>1001`, `.999`, or `4.3` on "abc ",
+    whose result is equal. A precision of 5 costs under x3 on 100,001 against
+    10,000,001 characters, with a CJK character first or last and with none,
+    and traces under 1,000 bytes on the larger. Padding "abc" to 100,000 and
+    to 10,000,000 scales between x10 and x1,000, and so does a spec whose
+    precision is 5 written with 100,000 against 10,000,000 leading zeros,
+    which traces under 1,000 bytes on the longer spec."""
+
+    def test_a_spec_within_the_string_returns_s(self) -> None:
+        text = "x" * 1_000
+
+        for spec in ("", "s", "<", ">5", "^1000", ".1000", "10.2000"):
+            assert format(text, spec) is text, spec
+            assert str.__format__(text, spec) is text, spec
+        assert format(text, ">1001") is not text and len(format(text, ">1001")) == 1_001
+        assert format(text, ".999") == "x" * 999
+        padded = "abc "
+        for result in (format(padded, "4.3"), str.__format__(padded, "4.3")):
+            assert result == padded and result is not padded
+
+    @pytest.mark.timing
+    @pytest.mark.parametrize(
+        ("head", "tail"), [("a", ""), ("世", ""), ("a", "世")], ids=["ascii", "wide", "wide-tail"]
+    )
+    def test_a_precision_reads_only_what_it_keeps(self, head: str, tail: str) -> None:
+        last = tail or "a"
+        small, large = head + "a" * (SMALL - 1) + last, head + "a" * (LARGE - 1) + last
+
+        ratio = growth(lambda: format(small, ".5"), lambda: format(large, ".5"), inner=1_000)
+
+        assert ratio < CONSTANT, f"format(s, '.5') on a 100x longer string cost x{ratio:.2f}"
+        assert len(small) == SMALL + 1 and len(large) == LARGE + 1
+        assert format(large, ".5") == (head + "a" * 4)
+        assert peak_bytes(lambda: format(large, ".5")) < 1_000
+
+    @pytest.mark.timing
+    def test_padding_scales_with_the_width(self) -> None:
+        small_spec, large_spec = f">{SMALL}", f">{LARGE}"
+
+        assert_linear(
+            "format width",
+            growth(lambda: format("abc", small_spec), lambda: format("abc", large_spec)),
+        )
+
+    @pytest.mark.timing
+    def test_the_spec_is_read_in_full(self) -> None:
+        small_spec, large_spec = "." + "0" * SMALL + "5", "." + "0" * LARGE + "5"
+        text = "abcdefgh"
+
+        assert format(text, small_spec) == format(text, large_spec) == "abcde"
+        assert peak_bytes(lambda: format(text, large_spec)) < 1_000
+        assert_linear(
+            "format spec length",
+            growth(lambda: format(text, small_spec), lambda: format(text, large_spec)),
+        )
+
+
+class TestMakingAnIteratorIsConstant:
+    """`iter(s)`, `str.__iter__()` | O(1) | O(1): 100x the string costs under
+    x3, and a hundred live iterators trace under 16 KB on either length."""
+
+    @pytest.mark.timing
+    def test_the_cost_does_not_scale_with_the_string(self) -> None:
+        small, large = "a" * SMALL, "a" * LARGE
+
+        ratio = growth(lambda: iter(small), lambda: iter(large), inner=10_000)
+
+        assert ratio < CONSTANT, f"iter() on a 100x longer string cost x{ratio:.2f}"
+
+    def test_the_string_is_not_copied(self) -> None:
+        small, large = "a" * SMALL, "a" * LARGE
+
+        small_peak = peak_bytes(lambda: [iter(small) for _ in range(100)])
+        large_peak = peak_bytes(lambda: [iter(large) for _ in range(100)])
+
+        assert small_peak < 16_384 and large_peak < 16_384, f"{small_peak} vs {large_peak} bytes"
+
+
+class TestObjectProtocol:
+    """`s.name`, `str.__getattribute__(name)` | O(1); `repr(s)` | O(n) | O(n);
+    `sys.getsizeof(s)`, `str.__sizeof__()` | O(1); `str.__getnewargs__()` |
+    O(n) | O(n), a new exact `str` even for a non-empty exact `s`.
+
+    `repr()` and `__getnewargs__()` scale between x10 and x1,000 over the
+    hundredfold step and trace at least 10,000,000 bytes on the larger
+    string; `sys.getsizeof()`, `__sizeof__()` and looking up `s.upper` cost
+    under x3."""
+
+    @pytest.mark.timing
+    def test_repr_and_getnewargs_scale_with_the_string(self) -> None:
+        small, large = "a" * SMALL, "a" * LARGE
+
+        assert_linear("repr", growth(lambda: repr(small), lambda: repr(large)))
+        assert_linear("__getnewargs__", growth(small.__getnewargs__, large.__getnewargs__))
+        assert peak_bytes(lambda: repr(large)) >= LARGE
+        assert peak_bytes(large.__getnewargs__) >= LARGE
+
+    def test_repr_is_a_new_quoted_string(self) -> None:
+        text = "it's"
+
+        assert repr(text) == str.__repr__(text) == '"it\'s"'
+        assert str.__repr__("a\n") == "'a\\n'"
+
+    def test_getnewargs_copies_even_an_exact_str(self) -> None:
+        class Text(str):
+            pass
+
+        for text in ("x" * 1_000, Text("x" * 1_000)):
+            args = text.__getnewargs__()
+            assert type(args) is tuple and len(args) == 1
+            (copied,) = args
+            assert copied == text and copied is not text and type(copied) is str
+        assert "".__getnewargs__() == ("",)
+
+    def test_the_size_is_reported_by_both_spellings(self) -> None:
+        for text in ("", "a" * 1_000, "世" * 1_000, "😀" * 1_000):
+            assert sys.getsizeof(text) == text.__sizeof__()
+
+    @pytest.mark.timing
+    @pytest.mark.parametrize("name", ["sys.getsizeof", "__sizeof__", "s.upper"])
+    def test_size_and_attribute_lookup_do_not_scale(self, name: str) -> None:
+        operations: dict[str, Callable[[str], Any]] = {
+            "sys.getsizeof": sys.getsizeof,
+            "__sizeof__": lambda text: text.__sizeof__(),
+            "s.upper": lambda text: text.upper,
+        }
+        op = operations[name]
+        small, large = "a" * SMALL, "a" * LARGE
+
+        ratio = growth(lambda: op(small), lambda: op(large), inner=10_000)
+
+        assert ratio < CONSTANT, f"{name}: a 100x longer string cost x{ratio:.2f}"
+
+    def test_getattribute_finds_the_bound_method(self) -> None:
+        text = "abc"
+
+        assert str.__getattribute__(text, "upper")() == "ABC"
+        with pytest.raises(AttributeError):
+            str.__getattribute__(text, "missing")
+
+
+@pytest.mark.parametrize("dunder", sorted(audit.audited_dunders(str)))
+def test_the_str_page_covers_each_dunder_only_through_its_own_mention(dunder: str) -> None:
+    name = f"builtins.str.{dunder}"
+    text = PAGE.read_text(encoding="utf-8")
+    removed = text.replace(f"`str.{dunder}(", "`removed(")
+
+    assert removed != text, f"str.{dunder}() is not on the str page"
+    assert audit.documents_name(text, "builtins", name, dedicated=True)
+    assert not audit.documents_name(removed, "builtins", name, dedicated=True)
 
 
 class TestDocumentedExamples:

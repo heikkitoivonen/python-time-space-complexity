@@ -15,38 +15,56 @@ operand, or the items an iterable yields. Element hashing and comparison are tre
 |-----------|------|-------|-------|
 | `frozenset(iterable)` | O(m) | O(n) | Duplicates are dropped while building; see [`frozenset()`](frozenset_func.md) |
 | `frozenset(fs)` | O(1) | O(1) | Returns `fs` itself when it is an exact frozenset; an instance of a subclass is copied in O(n) |
-| `len(fs)` | O(1) | O(1) | The count is stored |
-| `x in fs` | O(1) avg, O(n) worst | O(1) | Hash lookup; worst case with hash collisions |
+| `len(fs)`, `frozenset.__len__()` | O(1) | O(1) | The count is stored |
+| `x in fs`, `frozenset.__contains__(x)` | O(1) avg, O(n) worst | O(1) | Hash lookup; worst case with hash collisions. A set `x` is hashed as a frozenset: O(k) for its k elements, and O(k) space before 3.14 |
+| `iter(fs)`, `frozenset.__iter__()` | O(1) | O(1) | |
 | Iterating a `frozenset` | O(n) | O(1) | Arbitrary order |
 | `fs.copy()` | O(1) | O(1) | Returns `fs` itself; an instance of a subclass is copied in O(n) |
-| `hash(fs)` | O(n) first call, then O(1) | O(1) | Cached on the object; an equal frozenset computes its own |
-| `fs == other`, `fs != other` | O(n) | O(1) | O(1) when the lengths differ |
-| `fs <= other`, `fs < other` | O(n) | O(1) | Same as `issubset()` with a set |
-| `fs >= other`, `fs > other` | O(m) | O(1) | Same as `issuperset()` |
+| `hash(fs)`, `frozenset.__hash__()` | O(n) first call, then O(1) | O(1) | Cached on the object; an equal frozenset computes its own |
+| `fs == other`, `fs != other`, `frozenset.__eq__(other)`, `frozenset.__ne__(other)` | O(n) | O(1) | O(1) when the lengths differ |
+| `fs <= other`, `fs < other`, `frozenset.__le__(other)`, `frozenset.__lt__(other)` | O(n) | O(1) | Same as `issubset()` with a set |
+| `fs >= other`, `fs > other`, `frozenset.__ge__(other)`, `frozenset.__gt__(other)` | O(m) | O(1) | Same as `issuperset()` |
 
 ### Set Operations
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `fs.union(other)`, `fs \| other` | O(n+m) | O(n+m) | Combine sets |
-| `fs.intersection(other)`, `fs & other` | O(min(n,m)); O(m) if `other` is not a set | O(min(n,m)) | Common elements |
-| `fs.difference(other)`, `fs - other` | O(n); O(n+m) if `other` is not a set | O(n) | Elements in `fs` only |
-| `fs.symmetric_difference(other)`, `fs ^ other` | O(n+m) | O(n+m) | Elements in exactly one |
+| `fs.union(other)`, `fs \| other`, `frozenset.__or__(other)` | O(n+m) | O(n+m) | Combine sets |
+| `fs.intersection(other)`, `fs & other`, `frozenset.__and__(other)` | O(min(n,m)); O(m) if `other` is not a set | O(min(n,m)) | Common elements |
+| `fs.difference(other)`, `fs - other`, `frozenset.__sub__(other)` | O(n); O(n+m) if `other` is not a set | O(n) | Elements in `fs` only |
+| `fs.symmetric_difference(other)`, `fs ^ other`, `frozenset.__xor__(other)` | O(n+m) | O(n+m) | Elements in exactly one |
+| `frozenset.__ror__(other)` | O(1); O(n+m) when `other` is a set or frozenset | O(1); O(n+m) when `other` is a set or frozenset | Returns `NotImplemented` for any other `other`, so `[1] \| fs` raises `TypeError`; otherwise returns `other \| fs` |
+| `frozenset.__rand__(other)` | O(1); O(min(n,m)) when `other` is a set or frozenset | O(1); O(min(n,m)) when `other` is a set or frozenset | Returns `NotImplemented` for any other `other`; otherwise returns `other & fs` |
+| `frozenset.__rsub__(other)` | O(1); O(m) when `other` is a set or frozenset | O(1); O(m) when `other` is a set or frozenset | Returns `NotImplemented` for any other `other`; otherwise returns `other - fs` |
+| `frozenset.__rxor__(other)` | O(1); O(n+m) when `other` is a set or frozenset | O(1); O(n+m) when `other` is a set or frozenset | Returns `NotImplemented` for any other `other`; otherwise returns `other ^ fs` |
 | `fs.issubset(other)` | O(n); O(n+m) if `other` is not a set | O(1); O(m) if `other` is not a set | Check containment |
 | `fs.issuperset(other)` | O(m) | O(1) | Check containment |
-| `fs.isdisjoint(other)` | O(min(n,m)); O(m) if `other` is not a set | O(1) | Stops at the first common element |
+| `fs.isdisjoint(other)` | O(min(n,m)); O(m) if `other` is not a set | O(1) | Stops at the first common element; a subclass of set or frozenset is iterated like any iterable |
 
-The operators accept only sets and frozensets; the methods also take any iterable. Union,
-intersection, difference and symmetric difference return a new object: `fs | s` is a frozenset and
-`s | fs` a set. In the worst case, when every element hashes to the same value, the O(1)
-operations take O(n), and operations that look up every element of one set in another degrade
-accordingly.
+The operator and comparison methods of `frozenset` handle only sets and frozensets: for any other
+operand they return `NotImplemented`, which leaves the operation to that operand's own method, at
+its cost. A dict view answers `fs | d.keys()` with a set; a list has no such method, so `fs | [1]`
+raises `TypeError`. The methods take any iterable. Union, intersection, difference and symmetric
+difference return a new object: `fs | s` is a frozenset and `s | fs` a set. In the worst case,
+when every element hashes to the same value, the O(1) average-case lookups take O(n), and
+operations that look up every element of one set in another degrade accordingly.
 
-Operations that walk a table - iteration, the first `hash()`, `|`, `&`, `-`, `^` and comparisons -
-take time proportional to its size, which removing elements does not always shrink. A `set` operand
-that has lost most of its elements, or a frozenset returned by `difference()` with a non-set
-iterable that removed most of the elements, can keep a table of its former size - see
+Iteration, the first `hash()`, hashing a set `x` for `x in fs`, `repr()`,
+`frozenset.__reduce__()`, `|`, `&`, `-`, `^` and comparisons can scan a table, and a full scan
+takes time proportional to the table's size, which removing elements does not always shrink. A
+`set` operand that has lost most of its elements, or a frozenset returned by `difference()` with a
+non-set iterable that removed most of the elements, can keep a table of its former size - see
 [Set](set.md).
+
+### Object protocol
+
+| Operation | Time | Space | Notes |
+|-----------|------|-------|-------|
+| `fs.name`, `frozenset.__getattribute__(name)` | O(1) | O(1) | |
+| `repr(fs)`, `str(fs)`, `frozenset.__repr__()` | O(w) | O(w) | w = length of the result; plus the `repr()` of every element |
+| `sys.getsizeof(fs)`, `frozenset.__sizeof__()` | O(1) | O(1) | Counts the table, not the elements it refers to |
+| `frozenset.__reduce__()` | O(n) | O(n) | Returns `(type(fs), (list(fs),), state)`, a new list of the n elements to rebuild it from |
+| `frozenset[int]`, `frozenset.__class_getitem__(item)` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
 
 ## Hashing
 
@@ -211,6 +229,8 @@ assert sys.getsizeof(frozenset(items)) == sys.getsizeof(set(items))
 
 ## Version Notes
 
+- **Python 3.14+**: Looking up a set as an element (`{1, 2} in fs`) hashes it in place in O(1)
+  space; earlier versions copy it into a temporary frozenset, O(k) space
 - **All Python 3**: `copy()` and `frozenset(fs)` return `fs` itself, and the hash is cached on the
   object after the first `hash()`
 

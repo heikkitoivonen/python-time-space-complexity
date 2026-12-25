@@ -59,6 +59,17 @@ Measurement scope:
 * `open()` is asserted to pick its mode from `file.mode`, to default to
   `'rb'`, and to reject any other mode; `close()` is asserted to close a file
   object it was handed, for reader and writer.
+* `__enter__()` returns the object itself and a writer has written nothing by
+  then. Leaving a `with` block is asserted to call `close()` once, with and
+  without an exception, which propagates; an error from the writer's `close()`
+  replaces it, and the file is closed even so, as it is when writing the
+  header or the markers fails. After an exception, 1,000
+  markers write 990·8 bytes more than 10 do and the patch is four seeks for
+  both; dropping the last reference to an open writer, `__del__()`, writes the
+  same. An error in `__del__()` reaches `sys.unraisablehook`. An uncompressed
+  writer goes with its last reference; one that has written `ulaw` frames
+  survives until `gc.collect()`, which closes a `BytesIO` made before the
+  writer first, so that the header keeps the first call's frame count.
 * Uncompressed samples are asserted to read back as the bytes stored, which
   the writer is asserted to store as given. An AIFF file reads back as
   `b'NONE'` and `b'not compressed'`. A file that does not start with
@@ -87,6 +98,8 @@ Not settled here:
   Common Patterns example is priced on docs/stdlib/array.md, not here. The
   removal of `sunau` and `audioop` in 3.13, named under Related Modules, comes
   from PEP 594 and the official 3.13 What's New.
+* The order in which the garbage collector finalizes a writer and its file is
+  asserted only for a file object older than the writer.
 * Sample widths other than 1 and 2 bytes, channel counts above 2, `alaw` and
   `G722` space, odd-sized chunks, and negative `readframes()` counts are not
   varied.
@@ -96,6 +109,7 @@ from __future__ import annotations
 
 import array
 import functools
+import gc
 import importlib
 import importlib.util
 import io
@@ -107,6 +121,7 @@ import sys
 import textwrap
 import tracemalloc
 import warnings
+import weakref
 from collections.abc import Callable
 from typing import Any, ClassVar
 
@@ -822,6 +837,212 @@ class TestOpenAndClose:
 
         assert source.closed
         assert target.closed
+
+
+@REQUIRES_AIFC
+class TestWithBlocks:
+    """`with audio:` and `with out:` | O(1) to enter; leaving calls `close()`,
+    O(1) for a reader and O(m) for a writer, and suppresses nothing."""
+
+    def test_entering_returns_the_object_and_writes_nothing(self) -> None:
+        audio = aifc.open(io.BytesIO(aifc_bytes(3)), "rb")
+        sink = RecordingSink()
+        out = stereo_writer(sink)
+
+        assert audio.__enter__() is audio
+        assert out.__enter__() is out
+        assert sink.written == []
+        out.close()
+
+    @pytest.mark.parametrize("name", ["Aifc_read", "Aifc_write"])
+    @pytest.mark.parametrize("fails", [False, True])
+    def test_leaving_calls_close_once_and_suppresses_nothing(
+        self, monkeypatch: pytest.MonkeyPatch, name: str, fails: bool
+    ) -> None:
+        closed: list[Any] = []
+        cls = getattr(aifc, name)
+        original = cls.close
+        subject = (
+            aifc.open(io.BytesIO(aifc_bytes(3)), "rb")
+            if name == "Aifc_read"
+            else stereo_writer(RecordingSink())
+        )
+        # Other instances may be collected, and so closed, while this is patched.
+        monkeypatch.setattr(cls, "close", lambda self: (closed.append(id(self)), original(self))[1])
+        body = KeyError("body")
+        caught: list[KeyError] = []
+
+        try:
+            with subject:
+                if fails:
+                    raise body
+        except KeyError as error:
+            caught.append(error)
+
+        assert len(caught) == fails
+        assert all(error is body for error in caught)
+        assert closed.count(id(subject)) == 1
+        assert subject._file is None
+
+    def test_leaving_after_an_exception_writes_the_markers_and_the_patch(self) -> None:
+        sizes = {}
+        for markers in (10, 1_000):
+            sink = RecordingSink()
+            before = 0
+            with pytest.raises(KeyError), stereo_writer(sink) as out:
+                for index in range(1, markers + 1):
+                    out.setmark(index, index, b"m")
+                out.writeframesraw(bytes(4))
+                before = sink.position
+                raise KeyError("body")
+
+            assert sink.seeks == 4
+            assert sink.closed
+            sizes[markers] = sink.position - before
+        assert sizes[1_000] - sizes[10] == 990 * 8
+
+    def test_an_error_from_close_replaces_the_exception_and_closes_the_file(self) -> None:
+        sink = RecordingSink()
+
+        with pytest.raises(aifc.Error, match="not specified") as caught:
+            with aifc.open(sink, "wb"):
+                raise KeyError("body")
+
+        assert isinstance(caught.value.__context__, KeyError)
+        assert sink.closed
+
+    @pytest.mark.parametrize("chunk", [b"FORM", b"MARK"])
+    def test_close_closes_the_file_when_a_write_fails(self, chunk: bytes) -> None:
+        class FailingSink(RecordingSink):
+            def write(self, data: Any) -> int:
+                if data == chunk:
+                    raise OSError("disk full")
+                return super().write(data)
+
+        sink = FailingSink()
+        out = stereo_writer(sink)
+        out.setmark(1, 0, b"m")
+
+        with pytest.raises(OSError, match="disk full"):
+            out.close()
+        assert sink.closed
+
+    @pytest.mark.parametrize("unset", ["channels", "width", "rate"])
+    def test_close_raises_while_a_required_parameter_is_unset(self, unset: str) -> None:
+        sink = RecordingSink()
+        out = aifc.open(sink, "wb")
+        if unset != "channels":
+            out.setnchannels(1)
+        if unset != "width":
+            out.setsampwidth(2)
+        if unset != "rate":
+            out.setframerate(8000)
+
+        with pytest.raises(aifc.Error, match="not specified"):
+            out.close()
+        assert sink.closed
+
+
+@REQUIRES_AIFC
+class TestCollectingAWriter:
+    """`Aifc_write.__del__()` | O(m) | O(1) | an open writer is closed; its
+    errors are not raised; a compressing writer waits for the collector."""
+
+    def test_it_writes_the_markers_and_the_patch(self) -> None:
+        sizes = {}
+        for markers in (10, 1_000):
+            sink = RecordingSink()
+            out = stereo_writer(sink)
+            for index in range(1, markers + 1):
+                out.setmark(index, index, b"m")
+            out.writeframesraw(bytes(4))
+            before = sink.position
+
+            del out
+            gc.collect()
+
+            assert sink.seeks == 4
+            assert sink.closed
+            sizes[markers] = sink.position - before
+        assert sizes[1_000] - sizes[10] == 990 * 8
+
+    def test_a_closed_writer_is_left_alone(self) -> None:
+        sink = RecordingSink()
+        out = stereo_writer(sink)
+        out.close()
+        sink.closed = False
+        written = sink.position
+
+        out.__del__()
+
+        assert (sink.position, sink.closed) == (written, False)
+
+    def test_an_error_is_reported_not_raised(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        errors: list[str] = []
+        monkeypatch.setattr(sys, "unraisablehook", lambda info: errors.append(str(info.exc_value)))
+        sink = RecordingSink()
+        out = aifc.open(sink, "wb")
+
+        del out
+        gc.collect()
+
+        assert "# channels not specified" in errors
+        assert sink.closed
+
+    @pytest.mark.parametrize(("comptype", "waits"), [(b"NONE", False), (b"ulaw", True)])
+    def test_a_compressing_writer_waits_for_the_collector(
+        self, monkeypatch: pytest.MonkeyPatch, comptype: bytes, waits: bool
+    ) -> None:
+        saved: list[bytes] = []
+        errors: list[str] = []
+
+        class Output(io.BytesIO):
+            def close(self) -> None:
+                if not self.closed:
+                    saved.append(self.getvalue())
+                super().close()
+
+        monkeypatch.setattr(sys, "unraisablehook", lambda info: errors.append(str(info.exc_value)))
+        collecting = gc.isenabled()
+        gc.collect()
+        gc.disable()
+        try:
+            out = aifc.open(Output(), "wb")
+            out.setparams((1, 2, 8000, 0, comptype, b"x"))
+            out.writeframesraw(bytes(200))
+            out.writeframesraw(bytes(200))
+            alive = weakref.ref(out)
+
+            del out
+
+            assert (alive() is not None) == waits
+            gc.collect()
+            assert alive() is None
+        finally:
+            if collecting:
+                gc.enable()
+
+        frames = aifc.open(io.BytesIO(saved[0]), "rb").getnframes()
+        assert frames == (100 if waits else 200), "200 were written"
+        assert any("closed file" in error for error in errors) == waits
+
+    def test_closing_a_compressing_writer_breaks_the_cycle(self) -> None:
+        collecting = gc.isenabled()
+        gc.collect()
+        gc.disable()
+        try:
+            out = aifc.open(RecordingSink(), "wb")
+            out.setparams((1, 2, 8000, 0, b"ulaw", b"x"))
+            out.writeframesraw(bytes(200))
+            alive = weakref.ref(out)
+
+            out.close()
+            del out
+
+            assert alive() is None
+        finally:
+            if collecting:
+                gc.enable()
 
 
 @REQUIRES_AIFC

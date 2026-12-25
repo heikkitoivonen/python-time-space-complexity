@@ -14,10 +14,10 @@ argument types it has dispatched, and `L` the classes linearised on a dispatch m
 class's MRO plus the MROs of the registered ABCs that recognise the class without appearing in it,
 and of those ABCs' subclasses that recognise it. `P` is the paths through that inheritance graph,
 one per way each of the L classes can be reached, which is L unless a base is inherited more than
-once. `w` is the
-names in `assigned` when a wrapper is updated, and `u` the names in `updated` plus the entries
-across the mappings they name. Hashing and comparing one argument, one attribute lookup and one
-subclass check are treated as O(1).
+once. `w` is the names in `assigned` when a wrapper is updated, and `u` the names in `updated` plus
+the entries across the mappings they name. `r` is the characters in the text a `repr()` returns, and
+the repr of each object in it is taken as linear in the text it contributes. Hashing and comparing
+one argument, one attribute lookup and one subclass check are treated as O(1).
 
 ## Complexity Reference
 
@@ -27,20 +27,26 @@ subclass check are treated as O(1).
 |-----------|------|-------|-------|
 | `functools.lru_cache(maxsize=128, typed=False)` | O(1) to build, O(w + u) to apply | O(min(n, maxsize)) entries | Applying it copies the function's metadata as `update_wrapper` does; the cache then holds at most `maxsize` entries, every entry with `maxsize=None` and none with `maxsize=0`, each holding its key and result; `typed=True` keys `3` and `3.0` separately |
 | `functools.cache(user_function)` | O(w + u) | O(n) entries | `lru_cache(maxsize=None)`: nothing is ever evicted |
-| Calling a cached function, hit | O(a + m) | O(a + m) | The key is built from every argument and hashed before the lookup, which is then O(1) avg; keyword order is part of the key, and an unhashable argument raises `TypeError` before the function runs; with `maxsize=0` no key is built and the function is simply called |
-| Calling a cached function, miss | O(a + m + f) | O(a + m) | Stores the key and the result; with a positive `maxsize` the least recently used entry is evicted in O(1) |
+| Calling a cached function, hit, `lru_cache.__call__(*args, **keywords)` | O(a + m) | O(a + m) | The key is built from every argument and hashed before the lookup, which is then O(1) avg; keyword order is part of the key, and an unhashable argument raises `TypeError` before the function runs; with `maxsize=0` no key is built and the function is simply called |
+| Calling a cached function, miss, `lru_cache.__call__(*args, **keywords)` | O(a + m + f) | O(a + m) | Stores the key and the result; with a positive `maxsize` the least recently used entry is evicted in O(1) |
 | `cache_info()` | O(1) | O(1) | A fresh `CacheInfo` tuple of hits, misses, maxsize and currsize |
 | `cache_clear()` | O(n) | O(1) | Drops every entry and zeroes the counters |
 | `cache_parameters()` | O(1) | O(1) | A fresh dict of `maxsize` and `typed` |
 | `__wrapped__` | O(1) | O(1) | The undecorated function |
+| Reading a cached method, `lru_cache.__get__(obj, cls)` | O(1) | O(1) | A new bound method on every read, over the one cache the class holds; it passes the instance as the first argument, so the instance is part of every key. Through the class, the cached function itself |
+| `copy.copy(cached)`, `copy.deepcopy(cached)`, `lru_cache.__copy__()`, `lru_cache.__deepcopy__(memo)` | O(1) | O(1) | The cached function itself, so a copy shares its entries |
+| `lru_cache.__reduce__()` | O(1) | O(1) | The qualified name, so `pickle.dumps(cached)` stores a reference to the function and none of the entries; one that cannot be looked up under that name, such as a cached lambda, fails to pickle |
 
 ### cached_property
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `functools.cached_property(func)` | O(1) | O(1) | Builds the descriptor |
-| First access to the attribute | O(f) | O(1) | Stores the value in the instance `__dict__`, so an instance without one, such as a `__slots__` class, raises `TypeError` |
-| Later access | O(1) | O(1) | An ordinary instance attribute; `del` it to recompute |
+| First access to the attribute, `cached_property.__get__(instance)` | O(f) | O(1) | Stores the value in the instance `__dict__`, so an instance without one, such as a `__slots__` class, raises `TypeError` |
+| Later access | O(1) | O(1) | An ordinary instance attribute that shadows the descriptor, so `__get__()` does not run again; `del` it to recompute |
+| Access through the class, `cached_property.__get__(None, cls)` | O(1) | O(1) | The descriptor itself; nothing is computed |
+| `cached_property.__set_name__(owner, name)` | O(1) | O(1) | Run by the `class` statement; a second, different name is refused, and a new descriptor attached to a finished class never gets one, so reading it through an instance raises `TypeError` |
+| `functools.cached_property[int]`, `cached_property.__class_getitem__()` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
 
 ### partial
 
@@ -48,9 +54,23 @@ subclass check are treated as O(1).
 |-----------|------|-------|-------|
 | `functools.partial(func, /, *args, **keywords)` | O(p + q) | O(p + q) | Copies the bindings; wrapping another `partial` merges the two sets rather than nesting, unless the inner one has a `__dict__`, which setting an attribute on it or reading `vars()` of it creates |
 | `partial.func`, `partial.args`, `partial.keywords` | O(1) | O(1) | The stored callable, tuple and dict themselves; `keywords` is live, so mutating it changes later calls |
-| Calling a `partial` | O(p + q + a + m + f) | O(p + q + a + m) | The stored and supplied arguments are joined into one call; stored keywords are copied and merged on every call |
-| `functools.Placeholder` | O(1) | O(1) | Python 3.14+; a call's positional arguments fill the placeholders left to right within the same bound, and a call supplying fewer raises `TypeError` |
-| `functools.partialmethod(func, /, *args, **keywords)` | O(p + q) | O(p + q) | Same storage and flattening; each access through an instance builds a new `partial` around the bound method, so `obj.method` costs O(p + q) before the call, or a fresh wrapper function in O(1) when `func` has no `__get__` or its `__get__` hands back `func` itself |
+| Calling a `partial`, `partial.__call__(*args, **keywords)` | O(p + q + a + m + f) | O(p + q + a + m) | The stored and supplied arguments are joined into one call; stored keywords are copied and merged on every call |
+| `functools.Placeholder` | O(1) | O(1) | Python 3.14+; a call's positional arguments fill the placeholders left to right within the same bound, and a call supplying fewer raises `TypeError`; merging the `partial` into another fills them at construction instead |
+| `partial.__get__(obj, cls)` | O(1) | O(1) | Python 3.13+; runs when a `partial` stored on a class is read: 3.13 warns with `FutureWarning` for an instance and returns the `partial`, 3.14 returns a new bound method; read through the class, it is the `partial` itself |
+| `partial.__getattribute__(name)`, `partial.__setattr__(name, value)`, `partial.__delattr__(name)` | O(1) | O(1) | Ordinary instance attributes, except that `func`, `args` and `keywords` are read-only; deleting an attribute leaves the `__dict__` that setting it created |
+| `repr(bound)`, `partial.__repr__()` | O((p + q)·r) | O(r) | Each binding appended copies all the text before it; a `partial` met again inside its own repr prints as `...` |
+| `partial.__reduce__()` | O(1) | O(1) | Hands out the stored tuple and dicts, not copies |
+| `copy.copy(bound)`, `partial.__setstate__(state)` with a state from `__reduce__()` | O(p) | O(1) | Keeps the tuple and dicts it is given, so a copy shares `keywords`, and the instance `__dict__` if there is one, with the original and a change to either dict reaches both; O(1) before Python 3.14 |
+| `functools.partial[int]`, `partial.__class_getitem__()` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
+
+### partialmethod
+
+| Operation | Time | Space | Notes |
+|-----------|------|-------|-------|
+| `functools.partialmethod(func, /, *args, **keywords)` | O(p + q) | O(p + q) | Same storage as `partial`; wrapping another `partialmethod` always merges the two sets |
+| Accessing `obj.method`, `partialmethod.__get__(obj, cls)` | O(p + q) | O(p + q) | Every access runs `func.__get__()`, O(1) for a plain function, and builds a new `partial` around the callable it returns; a fresh wrapper function in O(1) instead when `func` has no `__get__` or its `__get__` hands back `func` itself, as a plain function's does when read through the class |
+| `repr(vars(cls)['method'])`, `partialmethod.__repr__()` | O(r) | O(r) | Joins the text once, where a `partial` recopies it per binding |
+| `functools.partialmethod[int]`, `partialmethod.__class_getitem__()` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
 
 ### update_wrapper
 
@@ -84,8 +104,10 @@ subclass check are treated as O(1).
 | `singledispatch.registry` | O(1) | O(1) | A read-only live view of the registry, not a copy |
 | `functools.singledispatchmethod(func)` | O(w + u) | O(w + u) | Wraps a `singledispatch` of `func` |
 | `singledispatchmethod.register(cls, method=None)` | O(t), plus one entry per union member | O(1) per entry | The wrapped generic function's `register()` |
-| Accessing `obj.method` | O(1) | O(1) | Python 3.14+; before 3.14 each access builds a function and copies the implementation's metadata, O(w + u) |
+| Accessing `obj.method`, `singledispatchmethod.__get__(obj, cls)` | O(1) | O(1) | Builds a new callable on every access; before Python 3.14 it is a function carrying a copy of the wrapped function's metadata, O(w + u) |
 | Calling `obj.method(arg, ...)` | O(a + m + f) after the first call per type | O(a + m) | After the access priced above: dispatches on the argument after `self`, binds the implementation and forwards the arguments |
+| Calling `cls.method(obj, arg, ...)` | O(a + m + f) after the first call per type | O(a + m) | From Python 3.15 dispatches on `arg`, as `obj.method(arg, ...)` does, when a plain function is wrapped; earlier versions dispatch on `obj` |
+| `repr(vars(cls)['method'])`, `singledispatchmethod.__repr__()` | O(r) | O(r) | Python 3.14+; names the wrapped function |
 
 ## Memoization
 
@@ -241,6 +263,7 @@ assert data.total == 499500       # first access: computes and stores in __dict_
 assert data.total == 499500       # O(1): an ordinary attribute now
 assert data.computations == 1
 assert 'total' in vars(data)
+assert Dataset.total is vars(Dataset)['total']  # O(1): through the class, the descriptor itself
 
 del data.total                    # dropping the attribute recomputes on the next access
 assert data.total == 499500
@@ -267,9 +290,10 @@ else:
 
 Building a `partial` copies its bindings once; every call then joins them with the call's own
 arguments before the function runs. Wrapping a `partial` in another merges the bindings instead
-of stacking a second call.
+of stacking a second call. A copy shares the bindings with its original.
 
 ```python
+import copy
 from functools import partial
 
 def power(base, exponent, *, modulus=None):
@@ -291,6 +315,12 @@ assert square_mod_10(7) == 9
 # keywords is the live dict: a change reaches later calls
 square.keywords['exponent'] = 3
 assert square(2) == 8
+
+# A copy holds the same dict, so the change reaches both
+clone = copy.copy(square)                     # O(p): shares args and keywords
+assert clone.keywords is square.keywords
+square.keywords['exponent'] = 4
+assert clone(2) == 16
 ```
 
 ### Placeholders
@@ -535,8 +565,8 @@ assert describe(3) == 'int'                    # an exact registration needs no 
 
 ### singledispatchmethod
 
-The method form dispatches on the first argument after `self`, then binds the implementation it
-found. Registering on it registers on the wrapped generic function, with the same cache.
+Through an instance, the method form dispatches on the first argument after `self`, then binds the
+implementation it found. Registering on it registers on the wrapped generic function, with the same cache.
 
 ```python
 from functools import singledispatchmethod
@@ -592,6 +622,7 @@ assert list(map(doubler, range(5))) == [0, 2, 4, 6, 8]  # O(p + q + a + m + f) p
 - **Python 3.12+**: `cached_property` no longer takes a lock around the first computation, so instances computed on different threads no longer serialise on one per-property lock
 - **Python 3.13+**: A `partial` stored as a class attribute stops being a plain attribute: 3.13 warns with `FutureWarning` when it is read through an instance, and 3.14 binds it as a method, passing the instance first
 - **Python 3.14+**: `Placeholder` is added; `reduce()` accepts `initial` as a keyword; reading a `singledispatchmethod` through an instance is O(1) instead of a metadata copy
+- **Python 3.15+**: a `singledispatchmethod` of a plain function called through its class dispatches on the argument after the instance, not on the instance
 - **All Python 3**: `register()` clears the whole dispatch cache, not one type's entry
 
 ## Related Modules

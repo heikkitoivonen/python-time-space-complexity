@@ -12,7 +12,7 @@ alone, counting every container, key and scalar each time it occurs. `d` is the 
 dictionary, and `s` is the bytes of the largest single string or data value. Binary output can be
 far smaller than v, because equal strings, `bytes`, numbers and dates of the same type are
 written once. Key comparison under `sort_keys` is
-treated as O(1).
+treated as O(1). A `UID` wraps an `int` below 2**64, so its operations are O(1).
 
 ## Complexity Reference
 
@@ -28,7 +28,7 @@ treated as O(1).
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `plistlib.dump(value, fp, *, fmt=FMT_XML, sort_keys=True, skipkeys=False, aware_datetime=False)` | O(n) | O(s) | Writes each element to `fp` as it reaches it, so the document is never held; plus the key sort below |
-| `plistlib.dump(value, fp, fmt=FMT_BINARY)` | O(v) | O(m + s) | Tables every object before writing any, and hashes every scalar to store equal ones once; a `bytearray` is tabled by identity |
+| `plistlib.dump(value, fp, fmt=FMT_BINARY)` | O(v) | O(m + s) | Tables every object before writing any, and hashes every scalar to store equal ones once; a `bytearray` or a `UID` is tabled by identity |
 | `plistlib.dumps(value, *, fmt=FMT_XML, skipkeys=False, sort_keys=True, aware_datetime=False)` | O(n) XML, O(v) binary | O(n) | `dump()` into a `BytesIO`; the whole plist is returned as one `bytes` |
 | `sort_keys=True` | O(d log d) per dictionary | O(d) per open dictionary | The default: each dictionary's items are sorted before it is written. `sort_keys=False` writes insertion order and skips the sort |
 | `skipkeys=True` | O(1) per skipped key | Unchanged | A key that is not a `str` is skipped instead of raising `TypeError`; versions before 3.13.16, 3.14.8 and 3.15.1 require `sort_keys=False` for mixed key types (see Version Notes) |
@@ -40,6 +40,11 @@ treated as O(1).
 |-----------|------|-------|-------|
 | `plistlib.UID(data)` | O(1) | O(1) | Wraps an `int` with `0 <= data < 2**64`: another int raises `ValueError`, a non-int `TypeError`; binary format only, the XML writer raises `TypeError` |
 | `UID.data` | O(1) | O(1) | The wrapped `int` |
+| `operator.index(uid)`, `UID.__index__()` | O(1) | O(1) | Returns `UID.data`, so `objects[uid]`, `int(uid)` and `hex(uid)` work; arithmetic and ordering with an `int` or another `UID` raise `TypeError` |
+| `uid1 == uid2`, `UID.__eq__(other)` | O(1) | O(1) | Compares the wrapped ints; a `UID` does not equal a plain `int` |
+| `hash(uid)`, `UID.__hash__()` | O(1) | O(1) | `hash(UID.data)`: equal `UID`s are one dictionary key, while `UID(7)` and `7` are two |
+| `repr(uid)`, `UID.__repr__()` | O(1) | O(1) | `UID(7)`; `str(uid)` gives the same text, not the number |
+| `pickle.dumps(uid)`, `copy.copy(uid)`, `UID.__reduce__()` | O(1) | O(1) | Holds the class and the `int`; loading or copying builds an equal, separate `UID` |
 
 ### Formats and exceptions
 
@@ -217,6 +222,8 @@ archive = {'$top': {'root': plistlib.UID(1)}, '$objects': ['$null', 'hello']}
 data = plistlib.dumps(archive, fmt=plistlib.FMT_BINARY)  # O(v)
 uid = plistlib.loads(data)['$top']['root']
 assert uid == plistlib.UID(1) and uid.data == 1  # O(1)
+assert uid != 1  # O(1) - not equal to the int it wraps
+assert archive['$objects'][uid] == 'hello'  # O(1) - but usable as an index
 
 try:
     plistlib.dumps(archive, fmt=plistlib.FMT_XML)

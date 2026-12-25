@@ -472,7 +472,9 @@ class TestPyHKEY:
         assert raw != 0 and detached.handle == 0
         winreg.CloseKey(raw)
 
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Software") as scoped:
+        entered = winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Software")
+        with entered as scoped:
+            assert scoped is entered
             assert scoped.handle != 0
         assert scoped.handle == 0
 

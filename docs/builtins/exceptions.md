@@ -16,13 +16,15 @@ without anyone putting anything in it.
 named in an `except` clause, `a` is the raised class's ancestors, `c` is the exceptions linked
 through `__context__` or `__cause__`, `m` is a group's direct children, `n` is the nodes in a
 group's whole tree — nested groups as well as leaves — and `p` is the notes attached to one
-exception, or in a group bound the most on any one of its groups. Every constructor bound here
-treats the number of arguments as fixed — it is one in
-nearly all of them — and every group bound treats a predicate call as constant. A referenced
-payload's size then reaches only one time bound on this page, the failed `decode()` below:
-`ValueError` holds the string it was given rather than a copy, so a one-megabyte message and a
-one-character message cost the same to build, raise and catch. A group's children are the
-exception, since the constructor walks the collection it is handed rather than just keeping it.
+exception, or in a group bound the most on any one of its groups. `r` is the length of the text a
+`str()` or `repr()` builds, and `k` is the entries in an instance's `__dict__`, or in the state
+handed to `__setstate__()`. Every constructor bound here treats the number of arguments as fixed —
+it is one in nearly all of them — and every group bound treats a predicate call as constant. A
+payload is referenced rather than copied unless a row says otherwise: `ValueError` holds the string
+it was given, so a one-megabyte message and a one-character message cost the same to build, raise
+and catch, and its size is paid for only by formatting that copies it, such as `repr()`. A
+group's children are the exception, since the constructor walks the collection it is handed rather
+than just keeping it.
 
 ## Complexity Reference
 
@@ -49,6 +51,11 @@ exception, since the constructor walks the collection it is handed rather than j
 | `BaseException.__notes__` | O(1) | O(p) | p = notes attached; the attribute does not exist until `add_note()` is called. Python 3.11+ |
 | `BaseException.__traceback__` | O(1) | O(d) | Reading it is a reference; keeping it is what holds the frames |
 | `BaseException.__cause__`, `.__context__`, `.__suppress_context__` | O(1) | O(1) | References. A chain of c linked exceptions is c objects held; formatting follows `__cause__` where one is set, and otherwise `__context__` unless `__suppress_context__` stops it |
+| `str(exc)`, `BaseException.__str__()` | O(r) | O(r) | `''` with no arguments, `str(args[0])` with one, and `str(args)`, the tuple's repr, with several. A single exact `str` is returned as it is, in O(1). Every class on this page uses it unless a row below gives the class its own |
+| `repr(exc)`, `BaseException.__repr__()` | O(r) | O(r) | The class name and the arguments' reprs: `ValueError('a')`, `ValueError(1, 'b')`, `ValueError()`. Only `args` is shown, so an `OSError`'s filename and the notes are not |
+| `BaseException.__reduce__()` | O(1) | O(1) | `(type(exc), args)`, with the instance's `__dict__` as a third item when it has one; both are the exception's own objects, not copies. `pickle` and `copy` call it, so the notes travel, a shallow copy shares the original's `__notes__` list, and the traceback, `__cause__` and `__context__` are left behind |
+| `BaseException.__setstate__(state)` | O(k), plus what each setter costs | O(k), plus what each setter costs | Calls `setattr()` once per key of `state`, so a key such as `args` sets that attribute, at the cost below, rather than a dict entry. `None` does nothing; any other non-dict raises `TypeError` |
+| `exc.attr`, `exc.attr = value`, `del exc.attr`, `BaseException.__getattribute__(name)`, `BaseException.__setattr__(name, value)`, `BaseException.__delattr__(name)` | O(1); O(len(value)) to set `args` | O(1); O(len(value)) | The generic attribute protocol. Setting `args` converts the value with `tuple()`, unless it is an exact tuple, which is kept as it is. `BaseException` defines `__getattribute__` itself through Python 3.13, and `__setattr__` and `__delattr__` on 3.11 only; later releases inherit `object`'s |
 | `Exception` | O(1) | O(1) | The base of everything ordinary code should catch |
 
 ### Errors that carry only their arguments
@@ -56,7 +63,8 @@ exception, since the constructor walks the collection it is handed rather than j
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `ArithmeticError`, `FloatingPointError`, `OverflowError`, `ZeroDivisionError` | O(1) | O(1) | `OverflowError` is a float result out of range or an integer too large to convert; Python integers do not overflow |
-| `LookupError`, `IndexError`, `KeyError` | O(1) | O(1) | The failed key reaches `args` by reference, so an expensive key costs nothing extra to report |
+| `LookupError`, `IndexError`, `KeyError` | O(1) | O(1) | The failed key reaches `args` by reference, so an expensive key costs nothing extra to raise or catch; displaying a `KeyError` does pay for it, below |
+| `str(error)` for a `KeyError`, `KeyError.__str__()` | O(r) | O(r) | r = the length of `repr(key)`: a single argument is shown by its repr, so `KeyError('a')` prints `'a'` with its quotes and a large key's repr is built in full each time the error is displayed. Any other number of arguments is formatted by `BaseException.__str__()` |
 | `TypeError`, `ValueError` | O(1) | O(1) | |
 | `AssertionError` | O(1) | O(1) | The `assert` that would raise it is not compiled under `-O` |
 | `BufferError` | O(1) | O(1) | Raised when an exported buffer blocks a resize |
@@ -78,7 +86,12 @@ exception, since the constructor walks the collection it is handed rather than j
 | `NameError`, `NameError.name` | O(1) | O(1) | The unresolved identifier |
 | `UnboundLocalError` | O(1) | O(1) | A `NameError` subclass; it inherits `name` but leaves it `None` |
 | `AttributeError`, `AttributeError.name`, `AttributeError.obj` | O(1) | O(1) | `obj` is a reference to the object searched, so a caught `AttributeError` keeps it alive |
+| `str(error)`, `NameError.__str__()`, `AttributeError.__str__()` | O(r) | O(r) | `BaseException.__str__()`, which both classes carry as a method of their own on Python 3.11 to 3.13; the text is the same |
+| `AttributeError.__reduce__()`, `AttributeError.__getstate__()` | O(k) | O(k) | Python 3.12+. The state is a fresh copy of the instance dict with `args`, and `name` when it is set, added. `obj` is left out, so an unpickled or copied `AttributeError` has an `obj` of `None`. On 3.11 the inherited `BaseException.__reduce__()` loses `name` as well |
 | `ImportError`, `ImportError.name`, `ImportError.path` | O(1) | O(1) | `path` is the file of the module the import reached, set when one was found — including a loaded module that simply lacks the requested name; it is `None` when nothing was found |
+| `str(error)`, `ImportError.__str__()` | O(1) for an exact `str` message; O(r) otherwise | O(1); O(r) | Returns `msg`, the argument of a one-argument error, as it is when it is an exact `str`; anything else is formatted by `BaseException.__str__()` |
+| `repr(error)`, `ImportError.__repr__()` | O(r) | O(r) | Python 3.15+: `BaseException.__repr__()` with `name=` and `path=` appended for whichever is set, as in `ImportError('m', name='x')`. Earlier releases show `args` alone |
+| `ImportError.__reduce__()` | O(k) | O(k) | `(type, args, state)`, where the state is a copy of the instance dict with `name`, `path` and, from 3.12, the undocumented `name_from` added when any of them is set. With none set, it is the instance dict itself, or absent. `ModuleNotFoundError` and `ImportCycleError` inherit all three of these rows |
 | `ModuleNotFoundError` | O(1) | O(1) | An `ImportError` subclass raised when the import found no module to load |
 | `ImportCycleError` | O(1) | O(1) | Python 3.15+. An `ImportError` subclass raised when resolving a lazy import needs that same lazy import, directly or through the modules it imports; `name` is the module the proxy stands for |
 
@@ -90,6 +103,8 @@ exception, since the constructor walks the collection it is handed rather than j
 | `OSError.errno`, `.strerror` | O(1) | O(1) | Both also appear in `args` |
 | `OSError.filename`, `.filename2` | O(1) | O(1) | Attributes only; the two-argument `args` never grows to hold them |
 | `OSError.winerror` | O(1) | O(1) | Windows only; the attribute is absent on other platforms |
+| `str(error)`, `OSError.__str__()` | O(r) | O(r) | `[Errno 2] No such file or directory: 'missing.txt'`, with ` -> 'b.txt'` added for `filename2`; filenames are shown by repr. Without a filename, `[Errno n] strerror` when `errno` and `strerror` are both set, and `BaseException.__str__()` otherwise. On Windows a `winerror` argument, even `None`, is shown as `[WinError n]` in place of the errno |
+| `OSError.__reduce__()` | O(1) | O(1) | As `BaseException.__reduce__()`, except that a set `filename` is put back into the arguments, as `(errno, strerror, filename)` or the five-argument form with `None` for `winerror`, so unpickling rebuilds the same subclass with its filenames. A `characters_written` set after construction is not carried; one passed as a third argument is in `args` |
 | `BlockingIOError`, `BlockingIOError.characters_written` | O(1) | O(1) | The attribute is unset until a partial write reports one, so reading it first raises `AttributeError` |
 | `FileExistsError`, `FileNotFoundError`, `IsADirectoryError`, `NotADirectoryError`, `PermissionError` | O(1) | O(1) | Path errors, selected by `errno` |
 | `ChildProcessError`, `InterruptedError`, `ProcessLookupError`, `TimeoutError` | O(1) | O(1) | `TimeoutError` is an `OSError`; `socket.timeout` became an alias of it in Python 3.10 and `asyncio.TimeoutError` in 3.11 |
@@ -106,6 +121,7 @@ exception, since the constructor walks the collection it is handed rather than j
 | `UnicodeEncodeError` from a failed `encode()` | O(1) | O(1) | Holds the original `str`, not a copy |
 | `UnicodeTranslateError` | O(1) | O(1) | Raised by codec error handlers during translation |
 | `UnicodeError.encoding`, `.object`, `.start`, `.end`, `.reason` | O(1) | O(1) | Reads; `object` is what keeps the input alive |
+| `str(error)`, `UnicodeDecodeError.__str__()`, `UnicodeEncodeError.__str__()`, `UnicodeTranslateError.__str__()` | O(r) | O(r) | The encoding, except for a `UnicodeTranslateError`, the position and the reason, with the offending byte or character when the span is one long. `object` is never shown, so r does not grow with it, and a failed decode of a megabyte formats as cheaply as one of a single byte |
 
 `str.encode()` gives its exception the original string, so only the failed `decode()` pays for the
 whole input. It pays for it even when the first byte is the bad one: the scan stops at the failure,
@@ -118,6 +134,7 @@ but the copy does not — the exception is given the entire buffer either way.
 | `SyntaxError` | O(1) | O(1) | Raised while parsing, so the code it describes never runs; it propagates from the `compile()`, `exec()` or `import` that started the parse |
 | `SyntaxError.msg`, `.filename`, `.lineno`, `.offset`, `.text` | O(1) | O(1) | `text` holds the offending line, not the source around it; `offset` is 1-indexed. The wording of `msg` is not stable across releases |
 | `SyntaxError.end_lineno`, `.end_offset` | O(1) | O(1) | The end of the highlighted span; `end_offset` moved by one for some errors between Python 3.11 and 3.14 |
+| `str(error)`, `SyntaxError.__str__()` | O(len(msg) + len(filename)) | O(len(msg) + len(filename)) | `msg (demo.py, line 1)`: the filename, when it is a `str`, cut to what follows its last `os.sep`, and the line number when it is an exact `int`; `text` and the offsets are not shown. With neither a filename nor a line number, `str(msg)`. `IndentationError` and `TabError` inherit it |
 | `IndentationError` | O(1) | O(1) | A `SyntaxError` subclass |
 | `TabError` | O(1) | O(1) | An `IndentationError` subclass, raised only for indentation that mixes tabs and spaces inconsistently — uneven indentation on its own is a plain `IndentationError` |
 
@@ -127,13 +144,16 @@ Available from Python 3.11.
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `BaseExceptionGroup(message, exceptions)` | O(m) | O(m) | m = direct children, each type-checked; an already-built child subtree is not walked. The result is an `ExceptionGroup` when every leaf is an `Exception`, and a `BaseExceptionGroup` otherwise |
-| `ExceptionGroup(message, exceptions)` | O(m) | O(m) | Rejects a direct child that is not an `Exception` |
+| `BaseExceptionGroup(message, exceptions)` | O(m); plus `repr(exceptions)` from another sequence type on 3.13.12+, 3.14.4+ and 3.15+ | O(m); O(m + r) | m = direct children, each type-checked; an already-built child subtree is not walked. On those releases a sequence that is neither a list nor a tuple is also passed to `repr()` and the text kept for `repr(group)`; a `deque`'s repr calls `repr()` on each child, so a child group costs what `repr(group)` below does. The result is an `ExceptionGroup` when every leaf is an `Exception`, and a `BaseExceptionGroup` otherwise |
+| `ExceptionGroup(message, exceptions)` | O(m), or as above | O(m), or as above | Rejects a direct child that is not an `Exception` |
+| `str(group)`, `BaseExceptionGroup.__str__()` | O(len(message)) | O(len(message)) | `message (m sub-exceptions)`: the count is read, and no child is formatted |
+| `repr(group)`, `BaseExceptionGroup.__repr__()` | O(h·r) | O(r) | h = the tree's nesting depth, 1 for a flat group. `ExceptionGroup('outer', [ValueError(1), ...])`, calling `repr()` on every node of the tree, so r grows with n and with every message in it, and each level copies the text built below it, so a chain of nested groups pays for its inner text once per level. Its own method from 3.13.12, 3.14.4 and 3.15, where a group built from a sequence other than a list or tuple reuses the text its constructor saved and calls no child's `repr()`; `BaseException.__repr__()` before |
+| `BaseExceptionGroup[T]`, `BaseExceptionGroup.__class_getitem__(T)` | O(1) | O(1) | A `types.GenericAlias`, for annotations; `T` is not checked |
 | `BaseExceptionGroup.message` | O(1) | O(1) | Also `args[0]` |
 | `BaseExceptionGroup.exceptions` | O(1) | O(1) | The m direct children, not the leaves |
 | `BaseExceptionGroup.subgroup(cond)` | O(n·(1 + p)) worst case | O(n·(1 + p)) | Tests the group itself first and keeps the whole subtree if it matches; otherwise descends. Returns `None` when nothing matches, having walked all n. Every group it rebuilds gets a fresh copy of that group's own notes, so p is paid once per rebuilt group rather than once overall |
 | `BaseExceptionGroup.split(cond)` | O(n·(1 + p)) worst case | O(n·(1 + p)) | The same walk and the same per-group note copying, building both halves |
-| `BaseExceptionGroup.derive(excs)` | O(len(excs)) | O(len(excs)) | Builds a sibling group with the same message and no traceback, cause, context or notes; `split()` and `subgroup()` copy all of those onto the groups they return |
+| `BaseExceptionGroup.derive(excs)` | O(len(excs)), or as the constructor for another sequence type | O(len(excs)), or as the constructor | Builds a sibling group with the same message and no traceback, cause, context or notes; `split()` and `subgroup()` copy all of those onto the groups they return |
 | `except*` | O(n·(1 + p)) worst case | O(n·(1 + p)) | Each clause splits what is left of the group, so k clauses cost up to k walks |
 
 ### Warning categories
@@ -435,7 +455,7 @@ assert hasattr(error, "winerror") == (sys.platform == "win32")
 
 `str.encode()` hands the exception the original string. `bytes.decode()` does not: the exception
 is built from the decoder's own buffer, so a failed decode holds the input twice until the
-exception is released. That is the one O(size) space term on this page.
+exception is released.
 
 ```python
 data = b"\xff" * 100_000
@@ -618,8 +638,8 @@ assert error.args == ("bad row",)  # notes are not arguments
 
 ## Exception Groups
 
-A group is a tree. Building one checks its direct children and nothing below them, so an
-already-built subtree costs nothing to nest. `split()`, `subgroup()` and `except*` are the walks:
+A group is a tree. Building one from a list or a tuple checks its direct children and nothing below
+them, so an already-built subtree costs nothing to nest. `split()`, `subgroup()` and `except*` are the walks:
 each tests a node before descending into it, so a node that matches keeps its whole subtree
 untouched, and a walk that matches nothing visits all n. Each group they rebuild is handed a copy
 of that group's traceback, context, cause and notes — the notes once per group, which is why p
@@ -805,6 +825,66 @@ with warnings.catch_warnings():
         raise AssertionError("the filter did not raise")
 ```
 
+## Formatting and Pickling
+
+`str()` and `repr()` are where an exception's payload is finally paid for: they format what
+construction only referenced. Most classes format their arguments; a few format their own attributes
+instead, and a Unicode error's `str()` and a group's show none of their bulk at all. Pickling and
+copying go through `__reduce__()`. `BaseException`'s hands over the exception's own `args` and
+`__dict__` and leaves the traceback and the chained exceptions behind; the classes that override it
+add the attributes they keep elsewhere.
+
+```python
+import copy
+import pickle
+
+message = "disk full"
+error = ValueError(message)
+assert str(error) is message  # O(1) - a single str argument is returned as it is
+assert repr(error) == "ValueError('disk full')"
+assert str(ValueError()) == "" and str(ValueError(1, "b")) == "(1, 'b')"
+
+# KeyError shows its key by repr, built in full each time
+key = tuple(range(1_000))
+assert str(KeyError("a")) == "'a'"
+assert str(KeyError(key)) == repr(key)  # O(len(repr(key)))
+
+# A Unicode error never shows its input, however large
+data = b"\xff" * 100_000
+try:
+    data.decode("utf-8")
+except UnicodeDecodeError as failure:
+    text = str(failure)  # r does not grow with data
+    assert text == "'utf-8' codec can't decode byte 0xff in position 0: invalid start byte"
+else:
+    raise AssertionError("invalid UTF-8 decoded")
+
+# A group's str() counts its children without formatting them
+group = ExceptionGroup("batch", [ValueError(n) for n in range(1_000)])
+assert str(group) == "batch (1000 sub-exceptions)"  # O(len(message))
+
+# __reduce__ hands pickle and copy the exception's own args and __dict__
+try:
+    raise error
+except ValueError:
+    error.add_note("while saving")
+cls, args, state = error.__reduce__()  # O(1)
+assert cls is ValueError and args is error.args and state is error.__dict__
+
+restored = pickle.loads(pickle.dumps(error))
+assert restored.args == ("disk full",) and restored.__notes__ == ["while saving"]
+assert error.__traceback__ is not None and restored.__traceback__ is None
+
+duplicate = copy.copy(error)
+assert duplicate.__notes__ is error.__notes__  # a shallow copy shares the list
+
+# OSError puts its filename back into the arguments it pickles
+missing = OSError(2, "No such file or directory", "missing.txt")
+assert str(missing) == "[Errno 2] No such file or directory: 'missing.txt'"
+assert missing.__reduce__()[1] == (2, "No such file or directory", "missing.txt")
+assert pickle.loads(pickle.dumps(missing)).filename == "missing.txt"
+```
+
 ## Common Patterns
 
 ### Keep the Message, Not the Exception
@@ -907,10 +987,14 @@ assert issubclass(ValidationError, AppError)
 
 ## Version Notes
 
-- **Python 3.15+**: `ImportCycleError`, for a lazy import whose resolution needs itself
+- **Python 3.15+**: `ImportCycleError`, for a lazy import whose resolution needs itself;
+  `repr()` of an `ImportError` shows `name` and `path`
+- **Python 3.13.12+, 3.14.4+ and 3.15+**: a group built from a sequence other than a list or
+  tuple formats it with `repr()` at construction instead of on each `repr(group)`
 - **Python 3.13+**: `PythonFinalizationError`, for operations blocked during interpreter shutdown;
   the operations it covered on arrival raised a plain `RuntimeError` before that, and 3.14 added
   `threading.Thread.join()` to them
+- **Python 3.12+**: pickling or copying an `AttributeError` keeps `name`, though not `obj`
 - **Python 3.11+**: `ExceptionGroup`, `BaseExceptionGroup` and `except*`;
   `BaseException.add_note()` and `__notes__`; `sys.exception()`; `asyncio.TimeoutError` became an
   alias of `TimeoutError`

@@ -154,6 +154,36 @@ Measurement scope:
   1,000,000-byte buffers: a hundredfold buffer at a fixed count, and a
   hundredfold count at a fixed buffer. `ba * 0` and `ba * -1` cost the same
   at 100,000 and 10,000,000 bytes.
+* `<` between equal 100,000- and 10,000,000-byte buffers scales. A
+  100,000-byte operand on either side costs the same against a 100,001- and
+  a 10,000,000-byte one of equal prefix on the other, and a difference at
+  the first byte costs the same at both sizes - the min(n, k) of the
+  ordering row. `3 * ba` equals `ba * 3`, and an operand that is a prefix
+  of the other orders before it.
+* `ba % values` returns a new bytearray and leaves the template unchanged,
+  and scales with a template that holds no conversion and with the one value
+  a `%s` template formats; formatting a 10,000,000-byte value traces a
+  full-size peak. `__rmod__()` returns `NotImplemented` for an int, a
+  `bytes` and a `str` operand - for an int at the same cost for both buffer
+  sizes - and formats a bytearray one with the receiver as its value; `b"<%s>" % ba` is
+  a `bytes`, and does not call the `__rmod__()` of a bytearray subclass.
+* `repr()` and `str()` give the same text, `str()` warns under `-b` and not
+  without it, and `repr()` traces a full-size peak and scales.
+  `sys.getsizeof()` and `__sizeof__()` agree, and equal an empty
+  bytearray's size plus `__alloc__()` for an empty, a small and an
+  overallocated buffer. `sys.getsizeof()`, `__sizeof__()`, `__alloc__()`
+  and looking up `ba.append` each cost the same at 100,000 and 10,000,000
+  bytes.
+* `__reduce__()` and `__reduce_ex__()` at every protocol return arguments
+  that rebuild the original contents after the bytearray is overwritten; protocol 2 and
+  `pickle.HIGHEST_PROTOCOL` each trace a full-size peak, and protocol 4
+  scales. Whether `pickle` and `copy` call it for an exact bytearray is not
+  claimed.
+* Releasing one of two views leaves the length pinned and releasing the
+  second frees it. On 3.12+, `__buffer__(0)` returns a `memoryview` sharing
+  the buffer and traces under 1,000 bytes on a 10,000,000-byte one, and
+  `__release_buffer__()` releases the view it is given; before 3.12 both are
+  asserted absent.
 * `bytearray.fromhex()` returns a bytearray that round-trips `hex()`; its
   scaling is measured in tests/test_bytearray_func_complexity.py.
 * Every fenced Python block runs in its own subprocess, and a mutated
@@ -194,6 +224,9 @@ Not settled here:
   A registered handler may return a replacement of any length, and a codec
   that rebuilds its result as it goes costs more than its output; both are
   caller-chosen and neither is measured.
+* The n term of `ba % values` is timed only on templates with no
+  conversion, whose result is as long as they are; a template whose
+  conversions emit less than they occupy is not measured.
 * Timings hold the element values fixed, all `b"a"` or zeros. The scaling
   measurements run at 100,000 and 10,000,000 bytes except for `ba * count`,
   whose result would reach 100 MB there: its ratio then prices the page
@@ -205,6 +238,7 @@ Not settled here:
 from __future__ import annotations
 
 import pathlib
+import pickle
 import re
 import subprocess
 import sys
@@ -362,6 +396,42 @@ class TestSlicesCopyViewsShare:
         view.release()
         data.append(0)
         assert data == b"Abc\x00"
+
+    def test_the_length_stays_pinned_until_no_view_remains(self) -> None:
+        data = bytearray(b"abc")
+        first, second = memoryview(data), memoryview(data)
+
+        first.release()
+        with pytest.raises(BufferError, match="cannot be re-sized"):
+            data.append(0)
+        second.release()
+        data.append(0)
+        assert data == b"abc\x00"
+
+    @pytest.mark.skipif(sys.version_info < (3, 12), reason="__buffer__() exists from 3.12")
+    def test_the_buffer_dunders_export_and_release_a_view(self) -> None:
+        data = bytearray(LARGE)
+        peak = peak_bytes(lambda: data.__buffer__(0).release())
+        view = data.__buffer__(0)
+        other = memoryview(data)
+
+        assert isinstance(view, memoryview) and view.obj is data
+        assert peak < 1_000, f"__buffer__() peaked at {peak} bytes"
+        view[0] = 1
+        assert data[0] == 1
+        data.__release_buffer__(view)
+        with pytest.raises(ValueError, match="released"):
+            view[0]
+        with pytest.raises(BufferError, match="cannot be re-sized"):
+            data.append(0)
+        data.__release_buffer__(other)
+        data.append(0)
+        assert len(data) == LARGE + 1
+
+    @pytest.mark.skipif(sys.version_info >= (3, 12), reason="__buffer__() exists from 3.12")
+    def test_the_buffer_dunders_are_absent_before_3_12(self) -> None:
+        assert not hasattr(bytearray, "__buffer__")
+        assert not hasattr(bytearray, "__release_buffer__")
 
     @pytest.mark.timing
     @FRESH_PAGES_ON_WINDOWS
@@ -1501,15 +1571,17 @@ class TestPredicatesAndConversions:
 
 
 class TestComparisonsIterationAndArithmetic:
-    """`==` | O(n), O(1) when the lengths differ; `hash()` raises; iteration
-    | O(n); `+` and `*` build a new bytearray of the result's length."""
+    """`==` | O(n), O(1) when the lengths differ; `<` | O(min(n, k));
+    `hash()` raises; iteration | O(n); `+` and `*` build a new bytearray of
+    the result's length."""
 
     def test_the_documented_results(self) -> None:
         data = bytearray(b"ab")
 
         assert data == b"ab" and data != b"abc" and data < b"b"
         assert list(data) == [97, 98]
-        assert data + b"c" == b"abc" and data * 3 == b"ababab"
+        assert data + b"c" == b"abc" and data * 3 == b"ababab" and 3 * data == data * 3
+        assert data < b"abc" and not data > b"abc" and bytearray(b"b") > b"abc"
         assert data + b"c" is not data
         data *= 2
         assert data == b"abab"
@@ -1602,6 +1674,30 @@ class TestComparisonsIterationAndArithmetic:
         assert different < CONSTANT, f"== on different lengths cost x{different:.2f} on 100x"
 
     @pytest.mark.timing
+    def test_ordering_walks_the_shorter_operand_to_the_first_difference(self) -> None:
+        """O(min(n, k)): the longer operand adds nothing, and an early
+        difference stops the walk at once."""
+        small, small_twin = bytearray(SMALL), bytearray(SMALL)
+        large, large_twin = bytearray(LARGE), bytearray(LARGE)
+        small_longer = bytearray(SMALL + 1)
+        early_small, early_large = (
+            bytearray(b"\x01" + bytes(SMALL)),
+            bytearray(b"\x01" + bytes(LARGE)),
+        )
+
+        equal = growth(lambda: small < small_twin, lambda: large < large_twin)
+        longer_other = growth(lambda: small < small_longer, lambda: small < large, inner=10)
+        longer_receiver = growth(lambda: small_longer < small, lambda: large < small, inner=10)
+        early = growth(lambda: small < early_small, lambda: large < early_large, inner=100)
+
+        assert_linear("< over equal operands", equal)
+        assert longer_other < CONSTANT, f"< against a 100x longer operand cost x{longer_other:.2f}"
+        assert longer_receiver < CONSTANT, (
+            f"< on a 100x longer receiver cost x{longer_receiver:.2f}"
+        )
+        assert early < CONSTANT, f"< with a first-byte difference cost x{early:.2f} on 100x"
+
+    @pytest.mark.timing
     @FRESH_PAGES_ON_WINDOWS
     def test_iteration_and_repetition_scale_with_their_output(self) -> None:
         small, large = letters(SMALL), letters(LARGE)
@@ -1619,6 +1715,164 @@ class TestComparisonsIterationAndArithmetic:
         assert_linear("ba * count over 100x the bytes", by_length)
         assert_linear("ba * count over 100x the count", by_count)
         assert making_an_iterator < CONSTANT, f"iter() cost x{making_an_iterator:.2f} on 100x"
+
+
+# typeshed does not declare the reflected slot bytearray defines.
+RMOD = vars(bytearray)["__rmod__"]
+
+
+class TestFormatting:
+    """`ba % values` | O(n + w) | O(n + w) as a new bytearray;
+    `bytearray.__rmod__(other)` | O(1), `NotImplemented`, for an `other`
+    that is not a bytearray, and formats a bytearray `other`."""
+
+    def test_the_documented_results(self) -> None:
+        template = bytearray(b"%d-%s")
+
+        result = template % (5, b"x")
+
+        assert result == b"5-x" and type(result) is bytearray
+        assert template == b"%d-%s"
+        plain = bytearray(b"abc")
+        assert plain % () == plain and plain % () is not plain
+
+    def test_the_reflected_operator_rejects_anything_but_a_bytearray(self) -> None:
+        data = bytearray(b"abc")
+
+        for other in (5, b"%s", "%s"):
+            assert RMOD(data, other) is NotImplemented
+        formatted = RMOD(data, bytearray(b"<%s>"))
+        assert formatted == b"<abc>" and type(formatted) is bytearray
+        with pytest.raises(TypeError):
+            5 % data  # type: ignore[operator]
+        assert b"<%s>" % data == b"<abc>"
+        assert type(b"<%s>" % data) is bytes
+
+    def test_a_bytes_template_never_calls_it(self) -> None:
+        class Refusing(bytearray):
+            def __rmod__(self, other: object) -> object:
+                raise AssertionError("bytes formatting reached __rmod__")
+
+        assert b"<%s>" % Refusing(b"abc") == b"<abc>"
+
+    @pytest.mark.timing
+    @FRESH_PAGES_ON_WINDOWS
+    def test_formatting_scales_with_the_template_and_with_the_result(self) -> None:
+        small, large = letters(SMALL), letters(LARGE)
+        template = bytearray(b"%s")
+        short, long = bytes(SMALL), bytes(LARGE)
+
+        by_template = growth(lambda: small % (), lambda: large % (), inner=3)
+        by_result = growth(lambda: template % (short,), lambda: template % (long,), inner=3)
+
+        assert_linear("ba % () over 100x the template", by_template)
+        assert_linear("ba % (value,) over 100x the result", by_result)
+
+    def test_formatting_allocates_its_result(self) -> None:
+        value = bytes(LARGE)
+
+        peak = peak_bytes(lambda: bytearray(b"%s") % (value,))
+
+        assert peak >= LARGE, f"formatting a {LARGE}-byte value peaked at {peak}"
+
+    @pytest.mark.timing
+    def test_rejecting_a_non_bytearray_does_not_scale_with_the_buffer(self) -> None:
+        small, large = letters(SMALL), letters(LARGE)
+
+        ratio = growth(lambda: RMOD(small, 5), lambda: RMOD(large, 5), inner=100)
+
+        assert ratio < CONSTANT, f"__rmod__() on 100x the buffer cost x{ratio:.2f}"
+
+
+class TestObjectProtocol:
+    """`ba.name` | O(1); `repr(ba)`, `str(ba)` | O(n) | O(n);
+    `sys.getsizeof()`, `__sizeof__()`, `__alloc__()` | O(1) and count
+    overallocation; `__reduce__()`, `__reduce_ex__()` | O(n) | O(n) copies."""
+
+    def test_str_is_repr_and_warns_under_dash_b(self) -> None:
+        data = bytearray(b"a\x00")
+        command = "str(bytearray(b'a'))"
+
+        assert repr(data) == str(data) == "bytearray(b'a\\x00')"
+        warned, quiet = (
+            subprocess.run(
+                [sys.executable, *flags, "-c", command],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            for flags in (["-b"], [])
+        )
+        assert "BytesWarning: str() on a bytearray instance" in warned.stderr
+        assert quiet.stderr == ""
+
+    def test_repr_allocates_its_text(self) -> None:
+        data = letters(LARGE)
+
+        peak = peak_bytes(lambda: repr(data))
+
+        assert peak >= LARGE, f"repr() of {LARGE} bytes peaked at {peak}"
+
+    @pytest.mark.timing
+    @FRESH_PAGES_ON_WINDOWS
+    def test_repr_scales_with_the_buffer(self) -> None:
+        small, large = letters(SMALL), letters(LARGE)
+
+        assert_linear("repr(ba)", growth(lambda: repr(small), lambda: repr(large), inner=3))
+
+    def test_the_size_counts_the_allocation_not_the_length(self) -> None:
+        data = bytearray(1_000)
+        data.append(0)
+
+        assert data.__alloc__() > len(data) + EXACT_FIT, "a modest append did not overallocate"
+        for buffer in (data, bytearray(), bytearray(b"abc")):
+            assert sys.getsizeof(buffer) == buffer.__sizeof__()
+            assert buffer.__sizeof__() == bytearray().__sizeof__() + buffer.__alloc__()
+
+    @pytest.mark.timing
+    def test_size_and_attribute_lookup_do_not_scale_with_the_buffer(self) -> None:
+        small, large = letters(SMALL), letters(LARGE)
+
+        ratios = {
+            "sys.getsizeof": growth(
+                lambda: sys.getsizeof(small), lambda: sys.getsizeof(large), inner=100
+            ),
+            "__sizeof__": growth(small.__sizeof__, large.__sizeof__, inner=100),
+            "__alloc__": growth(small.__alloc__, large.__alloc__, inner=100),
+            "ba.append": growth(lambda: small.append, lambda: large.append, inner=100),
+        }
+
+        for name, ratio in ratios.items():
+            assert ratio < CONSTANT, f"{name}: 100x the buffer cost x{ratio:.2f}"
+
+    def test_reduce_returns_a_copy_at_every_protocol(self) -> None:
+        original = b"\x00\xffabc"
+        data = bytearray(original)
+        reductions: list[Any] = [data.__reduce__()] + [
+            data.__reduce_ex__(protocol) for protocol in range(pickle.HIGHEST_PROTOCOL + 1)
+        ]
+        data[:] = b"other"
+
+        for cls, args, *_ in reductions:
+            assert cls is bytearray
+            assert cls(*args) == original, "the reduction shares the buffer"
+
+    @pytest.mark.parametrize("protocol", [2, pickle.HIGHEST_PROTOCOL])
+    def test_reduce_allocates_the_bytes_it_copies(self, protocol: int) -> None:
+        data = letters(LARGE)
+
+        peak = peak_bytes(lambda: data.__reduce_ex__(protocol))
+
+        assert peak >= LARGE, f"__reduce_ex__({protocol}) of {LARGE} bytes peaked at {peak}"
+
+    @pytest.mark.timing
+    @FRESH_PAGES_ON_WINDOWS
+    def test_reduce_scales_with_the_buffer(self) -> None:
+        small, large = letters(SMALL), letters(LARGE)
+
+        ratio = growth(lambda: small.__reduce_ex__(4), lambda: large.__reduce_ex__(4), inner=3)
+
+        assert_linear("__reduce_ex__(4)", ratio)
 
 
 def _blocks() -> list[tuple[int, str]]:

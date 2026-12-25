@@ -60,6 +60,35 @@ Measurement scope:
   one; `encode()` writes base64 and `decode()` reverses it. `DateTime()`
   holds the local time within two seconds of the call; `use_builtin_types`
   returns `bytes` and `datetime`.
+* `Binary == other` is checked from both sides against a `Binary`, `bytes`,
+  `bytearray` and `memoryview`. Equal 1,000,000-byte payloads in different
+  objects compare within 4,096 traced bytes, a difference in the last byte
+  is seen, and in a timing test a payload
+  of 2,000,000 bytes costs between 15x and 2,000x one of 20,000 (fastest of
+  5): constant predicts 1x, linear 100x and quadratic 10,000x. `str(binary)`
+  equals the Latin-1 decoding of all 256 bytes.
+* `DateTime` is compared from both sides, one day before, equal and one day
+  after, with a `DateTime`, a string, a naive `datetime`, one with 999,999
+  microseconds, an aware one and a `date`; with an `int`, `None`, a tuple and
+  `bytes`, `==` is `False` and all four orderings raise `TypeError`.
+  `str(stamp)` is the stored string object. `hash()` of either wrapper raises.
+* A canned transport that opens no connection records what a proxy sends:
+  attribute access gives a new stub for any name and sends nothing,
+  `proxy('close')` closes only when called, `proxy.close()` sends a request
+  for `close`, and a `with` block closes once, also when it raises. Over
+  loopback, a call after the block opens a second connection.
+* The same transport sees no request until `multicall()`, no entry for a stub
+  that was never called, and two equal requests from two `multicall()` calls.
+  Two loops over a result with a fault second each give the first result and
+  raise; indexing past the fault returns the parsed object itself.
+* The traced peak of `str(binary)`, and of `repr()` and `str()` of each
+  exception class, grows between 20x and 80x from 10,000 to 400,000
+  characters: linear predicts 40x. A `ProtocolError` from a loopback 404 keeps
+  the `user:password@` of the URI.
+* Leaving the `with` block of a `SimpleXMLRPCServer` or a `DocXMLRPCServer`
+  calls `server_close()` once when the block raises, and calls neither `shutdown()` nor
+  `serve_forever()`. Both inherit `socketserver.BaseServer`'s methods, which
+  tests/test_socketserver_complexity.py covers with the mix-ins.
 * `CGIXMLRPCRequestHandler.handle_request()` is driven with a request text,
   with a request on stdin and `CONTENT_LENGTH`, and with `REQUEST_METHOD=GET`
   (a 400 page), capturing standard output.
@@ -93,12 +122,21 @@ Not settled here:
 * A gzip-encoded response is read whole into memory before parsing
   (`GzipDecodedResponse`); a server decodes a gzip request with a 20 MiB cap
   (`gzip_decode`). Both are read from Lib/xmlrpc/client.py and not measured.
+* `DateTime` keeps any string it is given; its rows price the fixed-length
+  timestamp. A string is compared as text, so one in another ISO 8601
+  spelling is not compared by time; and `date` is the only type tested of
+  those compared through a `timetuple()` method. The exception rows are
+  measured on ASCII strings that `repr()` does not escape, and their time is
+  not measured; an exception built around another object renders that object
+  at its own cost.
 * Excluded from the page as internals the official documentation does not
   describe: `Marshaller`, `Unmarshaller`, `ExpatParser`, `getparser`,
   `escape`, `gzip_encode`, `gzip_decode`, `GzipDecodedResponse`, `Transport`
-  methods, `MultiCallIterator` (priced as the `MultiCall` result),
+  methods, `MultiCallIterator` (only its indexing, as the `MultiCall` result),
   `MultiPathXMLRPCServer`, `ServerHTMLDoc`, `XMLRPCDocGenerator`,
-  `resolve_dotted_attribute`, `list_public_methods`, and the attributes the
+  `resolve_dotted_attribute`, `list_public_methods`, the stub classes
+  `_Method` and `_MultiCallMethod` (priced as `proxy.name(*args)` and
+  `multicall.name(*args)`), and the attributes the
   request handlers inherit from `http.server`.
 """
 
@@ -108,6 +146,7 @@ import contextlib
 import datetime
 import gc
 import io
+import operator
 import os
 import pathlib
 import re
@@ -150,13 +189,26 @@ def best_ns(func: Callable[[], Any], repeats: int = 5, inner: int = 1) -> float:
 
 
 def peak_bytes(func: Callable[[], Any]) -> int:
-    """Peak traced allocation while func runs."""
+    """Peak traced allocation while func runs, with the cyclic GC off."""
+    gc.collect()
+    gc.disable()
     tracemalloc.start()
     try:
         func()
         return tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
+        gc.enable()
+
+
+def peak_growth(make: Callable[[int], Callable[[], Any]]) -> float:
+    """Traced peak of `make(400_000)` over that of `make(10_000)`: linear predicts 40."""
+    peaks = []
+    for size in (10_000, 400_000):
+        func = make(size)
+        func()  # warm the code objects it creates
+        peaks.append(peak_bytes(func))
+    return peaks[1] / peaks[0]
 
 
 @contextlib.contextmanager
@@ -215,6 +267,35 @@ class RecordingTransport(xmlrpc.client.Transport):
     def parse_response(self, response: Any) -> Any:
         self.encodings.append(response.getheader("Content-Encoding"))
         return super().parse_response(response)
+
+
+class CannedTransport(xmlrpc.client.Transport):
+    """Sends nothing: records each request's method and parameters and each
+    `close()`, and returns `response`."""
+
+    def __init__(self, response: Any = None) -> None:
+        super().__init__()
+        self.response = response
+        self.calls: list[tuple[str | None, Any]] = []
+        self.closes = 0
+
+    def request(self, host: Any, handler: Any, request_body: Any, verbose: bool = False) -> Any:
+        params, method = xmlrpc.client.loads(request_body)
+        self.calls.append((method, params))
+        return (self.response,)
+
+    def close(self) -> None:
+        self.closes += 1
+        super().close()
+
+
+def canned_proxy(response: Any = None) -> tuple[Any, CannedTransport]:
+    """A proxy on a `CannedTransport`, for a host nothing connects to."""
+    transport = CannedTransport(response)
+    proxy = xmlrpc.client.ServerProxy(
+        "http://user:secret@127.0.0.1:1/rpc?key=1", transport=transport
+    )
+    return proxy, transport
 
 
 def register(target: Any, function: Callable[..., Any], name: str | None = None) -> None:
@@ -389,6 +470,331 @@ class TestBinaryAndDateTime:
         assert isinstance(wrapped[0], xmlrpc.client.Binary)
         assert isinstance(wrapped[1], xmlrpc.client.DateTime)
         assert builtin == (b"raw", moment)
+
+
+class TestBinaryDunders:
+    """`binary == other` | O(b) | O(1); `str(binary)` | O(b) | O(b)."""
+
+    def test_equality_compares_the_bytes(self) -> None:
+        payload = b"\x00\xffdata"
+        binary = xmlrpc.client.Binary(payload)
+
+        for same in (
+            xmlrpc.client.Binary(bytearray(payload)),
+            bytes(bytearray(payload)),
+            bytearray(payload),
+            memoryview(payload),
+        ):
+            assert binary == same and same == binary
+        for other in (xmlrpc.client.Binary(b"\x00\xffdatA"), b"\x00\xffdatA", 5, None):
+            assert binary != other and other != binary
+
+    @pytest.mark.serial
+    def test_equality_copies_nothing(self) -> None:
+        payload = b"a" * 1_000_000
+        left, right = xmlrpc.client.Binary(payload), xmlrpc.client.Binary(bytearray(payload))
+        assert left.data is not right.data
+        assert left == right
+        assert left != payload[:-1] + b"b"
+
+        assert peak_bytes(lambda: left == right) < 4_096
+
+    @pytest.mark.timing
+    def test_equality_reads_equal_payloads_to_the_end(self) -> None:
+        durations = []
+        for size in (20_000, 200_000, 2_000_000):
+            payload = b"a" * size
+            left = xmlrpc.client.Binary(payload)
+            right = xmlrpc.client.Binary(bytearray(payload))
+            durations.append(best_ns(lambda a=left, b=right: a == b, inner=2_000_000 // size))  # type: ignore[misc]
+
+        assert 15 < durations[2] / durations[0] < 2_000, (
+            f"a 100x payload: {durations} ns; constant predicts 1x, linear 100x, quadratic 10,000x"
+        )
+
+    def test_str_decodes_latin_1(self) -> None:
+        every_byte = bytes(range(256))
+
+        assert str(xmlrpc.client.Binary(every_byte)) == every_byte.decode("latin-1")
+        assert str(xmlrpc.client.Binary("\u00e9".encode())) == "\u00c3\u00a9"
+
+    @pytest.mark.serial
+    def test_str_builds_the_whole_text(self) -> None:
+        def make(size: int) -> Callable[[], str]:
+            binary = xmlrpc.client.Binary(b"a" * size)
+            return lambda: str(binary)
+
+        assert 20 < peak_growth(make) < 80
+
+
+class TestDateTimeDunders:
+    """Comparisons accept a `DateTime`, a string, a `datetime` or a `date`;
+    `str()` is the stored string and `repr()` shows it."""
+
+    STAMP = xmlrpc.client.DateTime("20240517T00:00:00")
+    ZONE = datetime.timezone(datetime.timedelta(hours=-7))
+
+    @pytest.mark.parametrize(
+        "make",
+        [
+            lambda day: xmlrpc.client.DateTime(f"202405{day}T00:00:00"),
+            lambda day: f"202405{day}T00:00:00",
+            lambda day: datetime.datetime(2024, 5, day),
+            lambda day: datetime.datetime(2024, 5, day, microsecond=999_999),
+            lambda day: datetime.datetime(2024, 5, day, tzinfo=TestDateTimeDunders.ZONE),
+            lambda day: datetime.date(2024, 5, day),
+        ],
+        ids=["DateTime", "str", "datetime", "microseconds", "aware", "date"],
+    )
+    def test_every_comparison_works_from_both_sides(self, make: Callable[[int], Any]) -> None:
+        stamp: Any = self.STAMP
+        before, same, after = make(16), make(17), make(18)
+
+        assert stamp == same and same == stamp
+        assert stamp <= same and stamp >= same and not stamp < same and not stamp > same
+        assert stamp > before and stamp >= before and stamp != before
+        assert stamp < after and stamp <= after and stamp != after
+        assert before < stamp < after and before <= stamp <= after
+        assert after > stamp > before and after >= stamp >= before
+
+    def test_a_date_is_its_midnight(self) -> None:
+        noon: Any = xmlrpc.client.DateTime("20240517T12:00:00")
+
+        assert noon > datetime.date(2024, 5, 17)
+        assert noon < datetime.date(2024, 5, 18)
+
+    @pytest.mark.parametrize("other", [5, None, (2024, 5, 17), b"20240517T00:00:00"])
+    def test_other_types_are_unequal_and_unordered(self, other: Any) -> None:
+        stamp: Any = self.STAMP
+
+        assert not stamp == other
+        assert stamp != other
+        for compare in (operator.lt, operator.le, operator.gt, operator.ge):
+            with pytest.raises(TypeError, match="not supported between instances"):
+                compare(stamp, other)
+
+    def test_str_is_the_stored_string(self) -> None:
+        assert str(self.STAMP) is self.STAMP.value
+        assert repr(self.STAMP).startswith("<DateTime '20240517T00:00:00' at 0x")
+
+    @pytest.mark.parametrize("cls", [xmlrpc.client.Binary, xmlrpc.client.DateTime])
+    def test_neither_wrapper_is_hashable(self, cls: type[Any]) -> None:
+        with pytest.raises(TypeError, match="unhashable"):
+            hash(cls())
+
+
+class TestProxyDunders:
+    """`proxy.name` builds a stub; `proxy(attr)` hands back the close
+    function or the transport; a `with` block closes the connection."""
+
+    def test_an_attribute_is_a_new_stub_for_any_name(self) -> None:
+        proxy, transport = canned_proxy()
+
+        assert proxy.name is not proxy.name
+        assert hasattr(proxy, "no_such_method_anywhere")
+        assert transport.calls == []
+
+    def test_calling_the_proxy_returns_its_internals(self) -> None:
+        proxy, transport = canned_proxy()
+
+        assert proxy("transport") is transport
+        close = proxy("close")
+        assert transport.closes == 0
+        close()
+        assert transport.closes == 1
+        with pytest.raises(AttributeError, match="'name' not found"):
+            proxy("name")
+        assert transport.calls == []
+
+    def test_a_close_attribute_is_a_remote_method(self) -> None:
+        proxy, transport = canned_proxy()
+
+        proxy.close()
+
+        assert transport.calls == [("close", ())]
+        assert transport.closes == 0
+
+    def test_a_with_block_closes_even_when_it_raises(self) -> None:
+        proxy, transport = canned_proxy()
+
+        with proxy as entered:
+            assert entered is proxy
+            assert transport.closes == 0
+        assert transport.closes == 1
+
+        with pytest.raises(ZeroDivisionError):
+            with proxy:
+                raise ZeroDivisionError
+        assert transport.closes == 2
+        assert transport.calls == []
+
+    def test_a_closed_proxy_reconnects(self) -> None:
+        with CountingServer(LOOPBACK, requestHandler=KeepAliveHandler) as server:
+            register(server, abs)
+            with serving(server) as url:
+                with xmlrpc.client.ServerProxy(url) as proxy:
+                    proxy.abs(-1)
+                    proxy.abs(-1)
+                assert server.connections == 1
+                try:
+                    assert proxy.abs(-2) == 2
+                    assert server.connections == 2
+                finally:
+                    proxy("close")()  # an open connection would block the shutdown
+
+    def test_repr_shows_where_calls_go(self) -> None:
+        proxy, transport = canned_proxy()
+
+        assert repr(proxy) == "<ServerProxy for user:secret@127.0.0.1:1/rpc?key=1>"
+        bare = xmlrpc.client.ServerProxy("http://127.0.0.1:1")
+        assert repr(bare) == "<ServerProxy for 127.0.0.1:1/RPC2>"
+        assert transport.calls == []
+
+
+class TestMultiCallDunders:
+    """An attribute queues nothing, `multicall()` keeps its queue, and the
+    result is a sequence read by index."""
+
+    FAULT = {"faultCode": 1, "faultString": "broken"}
+
+    def test_an_attribute_queues_nothing_until_it_is_called(self) -> None:
+        proxy, transport = canned_proxy([[1]])
+        batch = xmlrpc.client.MultiCall(proxy)
+
+        assert batch.forgotten is not batch.forgotten
+        batch.queued(1)
+        assert transport.calls == []
+        batch()
+
+        assert transport.calls == [
+            ("system.multicall", ([{"methodName": "queued", "params": [1]}],))
+        ]
+
+    def test_a_second_call_sends_the_queue_again(self) -> None:
+        proxy, transport = canned_proxy([[1], [2]])
+        batch = xmlrpc.client.MultiCall(proxy)
+        batch.first()
+        batch.second()
+
+        batch()
+        batch()
+
+        assert len(transport.calls) == 2
+        assert transport.calls[0] == transport.calls[1]
+        assert [call["methodName"] for call in transport.calls[1][1][0]] == ["first", "second"]
+
+    def test_the_result_is_indexed_and_a_fault_ends_a_loop(self) -> None:
+        last = ["payload"]
+        proxy, _ = canned_proxy([[1], self.FAULT, [last]])
+        results: Any = xmlrpc.client.MultiCall(proxy)()
+        assert type(results).__name__ == "MultiCallIterator"
+
+        for _ in range(2):
+            seen = []
+            with pytest.raises(xmlrpc.client.Fault, match="broken"):
+                for result in results:
+                    seen.append(result)
+            assert seen == [1], "a loop did not start at the first result"
+
+        assert results[2] is last
+        assert results[2] is results[2]
+        with pytest.raises(TypeError, match="no len"):
+            len(results)
+
+    def test_repr_leaves_the_queue_out(self) -> None:
+        batch = xmlrpc.client.MultiCall(canned_proxy()[0])
+        for _ in range(100):
+            batch.queued("x" * 100)
+
+        assert re.fullmatch(r"<MultiCall at 0x[0-9a-f]+>", repr(batch))
+
+
+class TestExceptionText:
+    """`repr()` shows a fault string, or a URL and `errmsg`, in full;
+    `str()` is the same text."""
+
+    MAKERS: tuple[Callable[[str], xmlrpc.client.Error], ...] = (
+        lambda text: xmlrpc.client.Fault(4, text),
+        lambda text: xmlrpc.client.ProtocolError(text, 404, "Not Found", {}),
+        lambda text: xmlrpc.client.ProtocolError("host/", 404, text, {}),
+        lambda text: xmlrpc.client.Error(text),
+        lambda text: xmlrpc.client.ResponseError(text),
+    )
+    IDS = ("Fault", "ProtocolError-url", "ProtocolError-errmsg", "Error", "ResponseError")
+
+    def test_the_text(self) -> None:
+        for error, text in (
+            (xmlrpc.client.Fault(4, "it's"), '<Fault 4: "it\'s">'),
+            (
+                xmlrpc.client.ProtocolError("host/x", 404, "Not Found", {"a": "b"}),
+                "<ProtocolError for host/x: 404 Not Found>",
+            ),
+            (xmlrpc.client.Error("message"), "Error('message')"),
+            (xmlrpc.client.ResponseError(), "ResponseError()"),
+        ):
+            assert repr(error) == str(error) == text
+
+    @pytest.mark.serial
+    @pytest.mark.parametrize("render", [repr, str])
+    @pytest.mark.parametrize("make_error", MAKERS, ids=IDS)
+    def test_the_whole_text_is_built(
+        self, make_error: Callable[[str], xmlrpc.client.Error], render: Callable[[Any], str]
+    ) -> None:
+        def make(size: int) -> Callable[[], str]:
+            error = make_error("m" * size)
+            assert "m" * size in render(error)
+            return lambda: render(error)
+
+        assert 20 < peak_growth(make) < 80
+
+    def test_a_protocol_error_keeps_the_credentials_of_the_uri(self) -> None:
+        with CountingServer(LOOPBACK) as server, serving(server) as url:
+            uri = url.replace("http://", "http://user:secret@") + "elsewhere"
+            with xmlrpc.client.ServerProxy(uri) as proxy:
+                with pytest.raises(xmlrpc.client.ProtocolError) as raised:
+                    proxy.abs(-1)
+
+        assert "user:secret@" in str(raised.value)
+        assert "user:secret@" in repr(raised.value)
+
+
+class TestServerWithBlock:
+    """`with SimpleXMLRPCServer(...) as server` | O(1): the same
+    `__enter__` and `__exit__` for the documenting server, from
+    `socketserver.BaseServer`."""
+
+    @pytest.mark.parametrize(
+        "cls", [xmlrpc.server.SimpleXMLRPCServer, xmlrpc.server.DocXMLRPCServer]
+    )
+    def test_leaving_closes_the_socket_and_does_not_shut_down(
+        self, cls: type[Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        shutdowns: list[Any] = []
+        closes: list[Any] = []
+        server_close = socketserver.TCPServer.server_close
+
+        def recording_close(self: Any) -> None:
+            closes.append(self)
+            server_close(self)
+
+        monkeypatch.setattr(socketserver.TCPServer, "server_close", recording_close)
+        served: list[Any] = []
+        monkeypatch.setattr(socketserver.BaseServer, "shutdown", shutdowns.append)
+        monkeypatch.setattr(socketserver.BaseServer, "serve_forever", served.append)
+        server = cls(LOOPBACK, logRequests=False)
+
+        with pytest.raises(ZeroDivisionError):
+            with server as entered:
+                assert entered is server
+                assert server.socket.fileno() != -1
+                assert closes == []
+                raise ZeroDivisionError
+
+        assert server.socket.fileno() == -1
+        assert closes == [server]
+        assert shutdowns == [] and served == []
+        for name in ("__enter__", "__exit__"):
+            assert getattr(cls, name) is vars(socketserver.BaseServer)[name]
 
 
 class TestProxyIsLazy:

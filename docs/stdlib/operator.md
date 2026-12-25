@@ -10,8 +10,9 @@ special method (`__add__`, `__lt__`, `__getitem__`, `__len__`) or the method a c
 It is O(1) for small integers and a dict lookup, and linear in both lengths for adding two lists.
 `k` is the lookups a getter performs - one per key for `itemgetter`, one per dotted component for
 `attrgetter` - and `a` is the arguments a call passes on. `n` is the items in an iterable and `i`
-is the position of the first match. Comparing two items, and the length of a key or attribute
-name, are priced at O(1).
+is the position of the first match. `r` is the characters in the text a `repr()` returns, and the
+repr of each object in it is taken as linear in the text it contributes. Comparing two items, and
+the length of a key or attribute name, are otherwise priced at O(1).
 
 ## Complexity Reference
 
@@ -64,22 +65,38 @@ and the result must be assigned.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `operator.itemgetter(item, /, *items)` | O(k) | O(k) | Keeps the keys |
-| Calling an `itemgetter` | O(k·f) | O(k·f) | One `__getitem__` per key; one key returns the value itself, several return a k-tuple |
+| Calling an `itemgetter`, `itemgetter.__call__(obj)` | O(k·f) | O(k·f) | One item lookup per key; one key returns the value itself, several return a k-tuple |
+| `repr(getter)`, `itemgetter.__repr__()` | O(r) | O(r) | Written as a call, such as `operator.itemgetter(1, 0)`; a getter met again inside its own repr prints as `operator.itemgetter(...)` |
+| `copy.copy(getter)`, `itemgetter.__reduce__()` | O(1) | O(1) | A new getter over the same stored keys |
 
 ### attrgetter
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `operator.attrgetter(attr, /, *attrs)` | O(k) | O(k) | k counts every dotted component: `'a.b.c'` is three |
-| Calling an `attrgetter` | O(k·f) | O(k·f) | One attribute lookup per component; one name returns the value itself, several return a tuple |
+| Calling an `attrgetter`, `attrgetter.__call__(obj)` | O(k·f) | O(k·f) | One attribute lookup per component; one name returns the value itself, several return a tuple |
+| `repr(getter)`, `attrgetter.__repr__()` | O(r) | O(r) | Written as a call, such as `operator.attrgetter('name', 'parent.name')` |
+| `copy.copy(getter)`, `attrgetter.__reduce__()` | O(k) | O(k) | Joins each dotted name again, and the copy splits it again |
 
 ### methodcaller and call
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `operator.methodcaller(name, /, *args, **kwargs)` | O(a) | O(a) | Keeps the method name and the arguments |
-| Calling a `methodcaller` | O(a + f) | O(a + f) | One method lookup on the object, then one call with the kept arguments |
+| Calling a `methodcaller`, `methodcaller.__call__(obj)` | O(a + f) | O(a + f) | One method lookup on the object, then one call with the kept arguments |
+| `repr(caller)`, `methodcaller.__repr__()` | O(r) | O(r) | Written as a call, such as `operator.methodcaller('split', ',', maxsplit=1)`; a caller met again inside its own repr prints as `operator.methodcaller(...)` |
+| `copy.copy(caller)`, `methodcaller.__reduce__()` | O(a) | O(a) | A new caller with the same argument objects; when there are keyword arguments, `__reduce__()` holds them and the method name in a `functools.partial` |
 | `operator.call(obj, /, *args, **kwargs)` | O(a + f) | O(a + f) | As `obj(*args, **kwargs)`; Python 3.11+ |
+
+### Every getter and caller
+
+| Operation | Time | Space | Notes |
+|-----------|------|-------|-------|
+| `getter.name`, `itemgetter.__getattribute__(name)`, `attrgetter.__getattribute__(name)`, `methodcaller.__getattribute__(name)` | O(1) | O(1) | The ordinary attribute lookup; none of the three accepts new attributes |
+
+All three can be pickled when the keys or arguments they keep can be. Equality and hashing are by
+identity, so a copy is unequal to its original, and a getter built afresh for every call is a new
+key each time to a cache such as `functools.lru_cache`.
 
 ### Dunder aliases
 

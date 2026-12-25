@@ -26,7 +26,28 @@ Measurement scope:
   many lines costs within 2x of each other. Non-ASCII columns, which the C
   tokenizer converts from byte offsets, are not varied.
 * The shared `line` string is an identity check over every token on one
-  line, and the ENDMARKER's empty line is asserted separately.
+  line, and the ENDMARKER's empty line is asserted separately. A triple-quoted
+  string that spans two lines carries both in a `line` of its own. Over 3,201
+  such strings, each starting on the line the last one ended on, the distinct
+  `line` strings hold more than n characters and at most 3n.
+* `repr()` of a `TokenInfo` is asserted literally, `line` included. For a
+  one-character token its length is the line's plus a fixed 71 characters at 1,000 and at
+  100,000 characters, and its traced peak grows between 20x and 200x; the
+  same holds with the long text in `string`. 10x the names on a single line
+  makes the reprs of all its tokens 80x to 120x as long, which is the O(t·L).
+  A timing test takes the line from 100,000 to 1,600,000 ASCII characters and
+  asserts between 4x and 64x, against 256x for quadratic. Lines that need
+  escaping are not varied.
+* Token equality is asserted against a plain tuple and by changing each of
+  the five fields in turn. Two equal tokens with separate ten-million-character
+  lines cost more than 20x two with ten-thousand-character ones, in a timing
+  test, and comparing two with one-million-character lines traces under 1 KB.
+* `copy.copy()` and `__getnewargs__()` are identity checks on every field;
+  `_replace()` and, from 3.13, `copy.replace()` are identity checks on the
+  four fields left alone when `string` changes and when `line` does. A pickle
+  of the 1,000 tokens on one line and the ENDMARKER holds the line's text once
+  at every protocol, and the 1,000 share it again once loaded; pickled one at a
+  time, each of them holds the text.
 * `detect_encoding()` is the counting `readline` again, over ten shapes of
   header ahead of a 1.2 MB body: the calls made, the bytes handed out and the
   lines returned. A byte-order mark ahead of a blank line reads the second
@@ -68,19 +89,27 @@ Not settled here:
 
 * `tok_name` and `exact_type` are dict lookups by construction; the test
   asserts only what they return.
+* `TokenInfo` gets a directive of its own in the official documentation from
+  3.14, so the page-scoped audit checks its members, `__repr__`,
+  `__getnewargs__` and `__replace__` included, on 3.14 and later only. The
+  class and the first two methods are on every supported version, and
+  `__replace__` from 3.13.
 * The C tokenizer's per-token column conversion for non-ASCII lines is read
   from `Python/Python-tokenize.c`, which caches the byte-to-character offset
   of the current line, and is not timed.
 
-Intentionally undocumented: `Untokenizer` and the pattern helpers `group`,
+Intentionally undocumented: `Untokenizer`, `StopTokenizing` (up to 3.12),
+`main` (up to 3.13), `single_quoted`, `triple_quoted` and the pattern helpers `group`,
 `any`, `maybe`, `cookie_re`, `blank_re` and `endpats` are module-level
 implementation details outside `__all__` and the official documentation.
 """
 
 from __future__ import annotations
 
+import copy
 import io
 import pathlib
+import pickle
 import re
 import subprocess
 import sys
@@ -213,6 +242,23 @@ class TestLaziness:
         assert len(tokens) == 7
         assert all(token.line is tokens[0].line for token in tokens[:-1])
 
+    def test_a_token_that_spans_lines_has_a_line_string_of_its_own(self) -> None:
+        source = 'x = """a\nb""" + y\n'
+        tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
+        x, _, string, plus, y, *_ = tokens
+
+        assert (x.line, y.line) == ('x = """a\n', 'b""" + y\n')
+        assert string.line == source
+        assert plus.line is y.line
+
+    def test_the_distinct_line_strings_stay_linear_in_the_source(self) -> None:
+        source = "x = '''\n'''" + "; y = '''\n'''" * 3_200 + "\n"
+        tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
+
+        distinct = {id(token.line): len(token.line) for token in tokens}
+
+        assert len(source) < sum(distinct.values()) <= 3 * len(source)
+
 
 class TestSpace:
     """The peak is a line, not the source: it ignores line count and tracks line length."""
@@ -278,6 +324,163 @@ class TestTime:
             f"one line of 64,000 tokens cost x{ratio:.2f} of 16,000 lines of four "
             f"({many_ns:.0f}ns against {one_ns:.0f}ns)"
         )
+
+
+def token_on(line: str, string: str = "a") -> tokenize.TokenInfo:
+    return tokenize.TokenInfo(tokenize.NAME, string, (1, 0), (1, 1), line)
+
+
+class TestTokenInfo:
+    """`repr(token)` writes out `string` and the whole `line`; equality is a tuple's;
+    a copy, a replacement and a pickled list all share what the token shares."""
+
+    def test_the_repr_carries_the_whole_line(self) -> None:
+        tokens = list(tokenize.generate_tokens(io.StringIO("total = a + b\n").readline))
+
+        assert repr(tokens[0]) == (
+            "TokenInfo(type=1 (NAME), string='total', start=(1, 0), end=(1, 5), "
+            "line='total = a + b\\n')"
+        )
+
+    @pytest.mark.parametrize("field", ["line", "string"])
+    def test_the_repr_is_as_long_as_the_text(self, field: str) -> None:
+        small, large = (
+            token_on("x", "x")._replace(**{field: "b" * size}) for size in (1_000, 100_000)
+        )
+
+        assert len(repr(small)) - 1_000 == len(repr(large)) - 100_000 == 71
+        small_peak = peak_bytes(lambda: repr(small))
+        large_peak = peak_bytes(lambda: repr(large))
+        assert small_peak * 20 < large_peak < small_peak * 200, (
+            f"100x the {field} moved the peak from {small_peak} to {large_peak} bytes"
+        )
+
+    def test_printing_a_line_token_by_token_repeats_the_line(self) -> None:
+        def written(width: int) -> int:
+            line = " + ".join(["a"] * width) + "\n"
+            tokens = list(tokenize.generate_tokens(io.StringIO(line).readline))
+            return sum(len(repr(token)) for token in tokens)
+
+        small, large = written(1_000), written(10_000)
+
+        assert small * 80 < large < small * 120, (
+            f"10x the names on one line took the reprs from {small} to {large} characters"
+        )
+
+    @pytest.mark.timing
+    def test_the_repr_is_linear_in_the_line(self) -> None:
+        small, large = token_on("b" * 100_000), token_on("b" * 1_600_000)
+
+        small_ns = best_ns(lambda: repr(small), inner=20)
+        large_ns = best_ns(lambda: repr(large), inner=5)
+
+        ratio = large_ns / small_ns
+        assert 4 < ratio < 64, (
+            f"16x the line cost x{ratio:.2f} ({small_ns:.0f}ns to {large_ns:.0f}ns)"
+        )
+
+    def test_a_token_equals_a_plain_tuple_of_its_fields(self) -> None:
+        token = token_on("a\n")
+
+        assert token == (tokenize.NAME, "a", (1, 0), (1, 1), "a\n")
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("type", tokenize.OP),
+            ("string", "b"),
+            ("start", (2, 0)),
+            ("end", (1, 2)),
+            ("line", "a + b\n"),
+        ],
+    )
+    def test_every_field_takes_part_in_equality(self, field: str, value: Any) -> None:
+        token = token_on("a\n")
+
+        changed = token._replace(**{field: value})
+
+        assert (token == changed) is False
+
+    @staticmethod
+    def equal_pair(size: int) -> tuple[tokenize.TokenInfo, tokenize.TokenInfo]:
+        """Two equal tokens whose lines are separate strings."""
+        first, second = token_on("b" * size), token_on("b" * size)
+        assert first == second and first.line is not second.line
+        return first, second
+
+    def test_equality_allocates_nothing_that_grows(self) -> None:
+        first, second = self.equal_pair(1_000_000)
+
+        assert peak_bytes(lambda: first == second) < 1_000
+
+    @pytest.mark.timing
+    def test_equality_reads_the_line(self) -> None:
+        small, other_small = self.equal_pair(10_000)
+        large, other_large = self.equal_pair(10_000_000)
+
+        small_ns = best_ns(lambda: small == other_small, inner=1_000)
+        large_ns = best_ns(lambda: large == other_large, inner=5)
+
+        ratio = large_ns / small_ns
+        assert ratio > 20, (
+            f"1,000x the line cost x{ratio:.2f} ({small_ns:.0f}ns to {large_ns:.0f}ns)"
+        )
+
+    def test_a_copy_shares_every_field(self) -> None:
+        token = token_on("a + b\n")
+
+        args = token.__getnewargs__()  # pyright: ignore[reportAttributeAccessIssue]
+        copied = copy.copy(token)
+
+        assert type(args) is tuple
+        assert type(copied) is tokenize.TokenInfo and copied is not token
+        assert len(args) == len(copied) == 5
+        assert all(mine is its for mine, its in zip(args, token, strict=True))
+        assert all(mine is its for mine, its in zip(copied, token, strict=True))
+
+    @pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+    def test_a_pickled_list_writes_a_shared_line_once(self, protocol: int) -> None:
+        text = " + ".join(["a"] * 500)
+        tokens = list(tokenize.generate_tokens(io.StringIO(text + "\n").readline))
+        assert len(tokens) == 1_001
+
+        together = pickle.dumps(tokens, protocol)
+        apart = [pickle.dumps(token, protocol) for token in tokens[:-1]]
+
+        assert together.count(text.encode()) == 1
+        assert all(data.count(text.encode()) == 1 for data in apart)
+        loaded = pickle.loads(together)
+        assert loaded == tokens
+        assert all(type(token) is tokenize.TokenInfo for token in loaded)
+        assert all(token.line is loaded[0].line for token in loaded[:-1])
+
+    @staticmethod
+    def assert_only_one_field_changed(
+        token: tokenize.TokenInfo, changed: tokenize.TokenInfo, field: str
+    ) -> None:
+        assert type(changed) is tokenize.TokenInfo
+        assert getattr(changed, field) == "new"
+        others = {"type", "string", "start", "end", "line"} - {field}
+        assert len(others) == 4
+        for other in others:
+            assert getattr(changed, other) is getattr(token, other)
+
+    @pytest.mark.parametrize("field", ["string", "line"])
+    def test_underscore_replace_shares_the_other_fields(self, field: str) -> None:
+        token = token_on("a + b\n")
+
+        self.assert_only_one_field_changed(token, token._replace(**{field: "new"}), field)
+
+    @pytest.mark.skipif(sys.version_info < (3, 13), reason="copy.replace() added in 3.13")
+    @pytest.mark.parametrize("field", ["string", "line"])
+    def test_copy_replace_shares_the_other_fields(self, field: str) -> None:
+        token = token_on("a + b\n")
+
+        change = {field: "new"}
+        replaced = copy.replace(token, **change)  # pyright: ignore[reportAttributeAccessIssue]
+        self.assert_only_one_field_changed(token, replaced, field)
+        replaced = token.__replace__(**change)  # pyright: ignore[reportAttributeAccessIssue]
+        self.assert_only_one_field_changed(token, replaced, field)
 
 
 class TestDetectEncoding:

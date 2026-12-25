@@ -24,7 +24,9 @@ assignment and the O(k) temporary a strided side costs it (10,000,000 bytes
 traced for a 10,000,000-element strided copy, none for a contiguous one), the
 one-dimension limits on `mv[i]` and slice assignment, equality by value across
 formats and for signed zero and NaN, the read-only and released-view errors,
-the resize refusal a live view imposes on a bytearray, the hash restrictions
+the resize refusal a live view imposes on a bytearray - which outlasts
+`release()` while a slice, a cast, a `toreadonly()` view, `memoryview(mv)` or a
+second `memoryview(ba)` survives - the hash restrictions
 (writable views, non-byte formats, and a bytearray exporter, which is
 unhashable itself), the O(n) temporaries a non-contiguous view costs hash()
 and hex() (5,000,000 bytes over the contiguous case for a 5,000,000-element
@@ -33,9 +35,33 @@ cast restrictions on contiguity, byte size, byte formats and dimensions. Hash
 caching is observed on 3.12+ through a Python exporter whose bytes change
 under a view that has already been hashed.
 
+The dunder rows are checked the same way: `__getitem__` and `__setitem__` are
+the subscript operators; `__delitem__` raises `TypeError` for an item and a
+slice; `__eq__` and `__ne__` return `NotImplemented` for an `other` without a
+buffer, so the other operand's `__eq__()` or `__ne__()` decides, and the four
+orderings return it for any `other`; `==` and `!=` give opposite answers for
+each pair of shapes compared, and the shape-mismatch timing covers a view one
+byte shorter and the same bytes cast to (2, n / 2) and (n / 2, 2); two empty views of shapes (0, 3) and (0, 2) compare equal, which
+is why the page's shape-mismatch clause excepts empty views; `iter()` traces
+under a kilobyte over 10,000,000 bytes, sees a write to the exporter made after
+it was created, and refuses a 0-D view; `__enter__()` returns the view and `__exit__()` releases it, and
+both `release()` and `__exit__()` raise `BufferError` while a
+`struct.iter_unpack()` iterator holds a buffer exported from the view; on
+3.12+ `__buffer__(0)` returns a memoryview whose `obj` is the view, sees writes
+to the exporter, traces under a kilobyte over 10,000,000 bytes, and blocks
+`release()` until `__release_buffer__()` releases it; `repr()` carries
+`id(mv)` as `<memory at 0x...>` and is under 100 characters for a 10,000,000-byte view;
+`memoryview[T]` is a `types.GenericAlias` on 3.14+; and `pickle.dumps()` at
+every protocol, `copy.copy()` and `copy.deepcopy()` raise `TypeError`.
+
+From 3.15, `mv == mv` returns `True` without walking the elements when the
+format is a single native integer, `c` or `?` code (gh-144995): x1.0 for a
+hundredfold step in size on 3.15, x114 on 3.14. The page leaves that shortcut
+off, and the equality timing compares two views of one buffer rather than a
+view with itself.
+
 Timing settles the rows a call counter cannot reach, framed at a hundredfold
-step in size (100,000 to 10,000,000 bytes) on the pinned interpreter
-(aarch64, CPython 3.14):
+step in size (100,000 to 10,000,000 bytes) on aarch64, CPython 3.14:
 
 * copying rows scale: x208 for `bytes(mv)`, x102
   for `==`, x101 for a first `hash()`, x103 for iteration and `in`, x103 for
@@ -47,7 +73,12 @@ step in size (100,000 to 10,000,000 bytes) on the pinned interpreter
   `bytes` costs x100 more over a 10,000,000-byte exporter than over a
   100,000-byte one, and x0.4 once the exporter's own hash is cached;
 * view rows do not scale: x1.0 for `memoryview()`, slicing, `cast()`, a cached
-  `hash()`, and `==` between views whose shapes differ.
+  `hash()`, and `==` between views whose shapes differ;
+* nor do the constant dunder rows, on CPython 3.15: x1.0 for `del mv[0]`,
+  `__lt__()`, `iter()`, a `with memoryview(data):` block, `repr()`, attribute
+  lookup, the `pickle.dumps()` and `copy.copy()` refusals, and a
+  `__buffer__()`/`__release_buffer__()` round trip; `==` and `!=` share the
+  linear and shape-mismatch timings above.
 
 Thresholds sit at x30 to x1,000 for the linear rows and below x3 for the
 constant ones, far from the measured values and from the x10,000 a quadratic
@@ -68,14 +99,19 @@ memory_hash()'s MV_C_CONTIGUOUS check and only the strided case is measured.
 """
 
 import array
+import copy
 import math
+import operator
 import pathlib
+import pickle
 import re
+import struct
 import subprocess
 import sys
 import textwrap
 import time
 import tracemalloc
+import types
 from collections.abc import Callable
 from typing import Any
 
@@ -198,6 +234,18 @@ class TestIndexing:
         assert mv.itemsize == 4
         assert mv.nbytes == 20
 
+    def test_the_dunders_are_the_subscript_operators(self) -> None:
+        ba = bytearray(b"test")
+        mv = memoryview(ba)
+        assert memoryview.__getitem__(mv, 0) == 116
+        sliced = memoryview.__getitem__(mv, slice(1, 3))
+        assert sliced is not mv
+        assert sliced.obj is ba
+        assert sliced.tobytes() == b"es"
+        memoryview.__setitem__(mv, 0, 84)
+        memoryview.__setitem__(mv, slice(1, 3), b"EX")
+        assert ba == bytearray(b"TEXt")
+
     @pytest.mark.timing
     def test_index_time_is_flat(self, buffers: tuple[bytes, bytes]) -> None:
         small, large = memoryview(buffers[0]), memoryview(buffers[1])
@@ -310,6 +358,24 @@ class TestSliceAssignment:
         assert ratio < FLAT_CEILING, f"x100 in buffer size, same k, cost x{ratio:.2f}"
 
 
+class TestDeletion:
+    """Row: del mv[i], del mv[a:b] | O(1); raises TypeError."""
+
+    def test_deleting_raises_type_error(self) -> None:
+        mv = memoryview(bytearray(b"test"))
+        with pytest.raises(TypeError, match="cannot delete memory"):
+            del mv[0]  # pyright: ignore[reportIndexIssue]
+        with pytest.raises(TypeError, match="cannot delete memory"):
+            del mv[0:2]  # pyright: ignore[reportIndexIssue]
+        with pytest.raises(TypeError, match="cannot delete memory"):
+            memoryview.__delitem__(mv, 0)  # pyright: ignore[reportAttributeAccessIssue]
+        assert mv.tobytes() == b"test"
+
+    def test_a_read_only_view_refuses_deletion_too(self) -> None:
+        with pytest.raises(TypeError, match="read-only"):
+            del memoryview(b"test")[0]  # pyright: ignore[reportIndexIssue]
+
+
 class TestLength:
     """Row: len(mv) is the first dimension."""
 
@@ -398,6 +464,8 @@ class TestEquality:
         assert memoryview(b) == memoryview(bytearray(b))
         assert memoryview(b) == array.array("B", b)
         assert memoryview(b) != memoryview(b"hellO")
+        assert not (memoryview(b) != memoryview(bytearray(b)))
+        assert not (memoryview(array.array("i", [1, 2])) != array.array("h", [1, 2]))
 
     def test_compares_values_not_bytes(self) -> None:
         assert memoryview(array.array("i", [1, 2])) == memoryview(array.array("h", [1, 2]))
@@ -409,27 +477,92 @@ class TestEquality:
         assert nan != memoryview(array.array("d", [math.nan]))
 
     def test_different_shapes_are_unequal(self) -> None:
-        assert memoryview(b"hello") != memoryview(b"hell")
-        assert memoryview(bytes(6)) != memoryview(bytes(6)).cast("B", (2, 3))
+        pairs = [
+            (memoryview(b"hello"), memoryview(b"hell")),
+            (memoryview(bytes(6)), memoryview(bytes(6)).cast("B", (2, 3))),
+            (memoryview(bytes(6)).cast("B", (2, 3)), memoryview(bytes(6)).cast("B", (3, 2))),
+        ]
+        for a, b in pairs:
+            assert not (a == b), (a.shape, b.shape)
+            assert a != b, (a.shape, b.shape)
+
+    def test_two_empty_views_can_be_equal_across_shapes(self) -> None:
+        rows_of_three = memoryview(bytes(6)).cast("B", (2, 3))[:0]
+        rows_of_two = memoryview(bytes(6)).cast("B", (3, 2))[:0]
+        assert (rows_of_three.shape, rows_of_two.shape) == ((0, 3), (0, 2))
+        assert rows_of_three == rows_of_two
+        assert not (rows_of_three != rows_of_two)
+        flat_empty = memoryview(b"")
+        assert flat_empty.shape == (0,)
+        assert not (flat_empty == rows_of_three)
+        assert flat_empty != rows_of_three
 
     def test_ordering_is_not_defined(self) -> None:
         with pytest.raises(TypeError, match="not supported"):
             _ = memoryview(b"a") < memoryview(b"b")  # pyright: ignore[reportOperatorIssue]
 
+    def test_a_non_buffer_gets_not_implemented(self) -> None:
+        class AlwaysEqual:
+            def __eq__(self, other: object) -> bool:
+                return True
+
+            __hash__ = None  # pyright: ignore[reportAssignmentType]
+
+        class ReflectsInequality:
+            def __ne__(self, other: object) -> str:  # pyright: ignore[reportIncompatibleMethodOverride]
+                return "reflected"
+
+        mv = memoryview(b"a")
+        assert mv.__eq__(5) is NotImplemented
+        assert mv.__ne__(5) is NotImplemented
+        assert mv != 5
+        assert mv == AlwaysEqual()
+        assert (mv != ReflectsInequality()) == "reflected"
+
+    def test_orderings_return_not_implemented(self) -> None:
+        class Reflects:
+            def __gt__(self, other: object) -> str:
+                return "reflected"
+
+        mv = memoryview(b"a")
+        for name in ("__lt__", "__le__", "__gt__", "__ge__"):
+            assert getattr(mv, name)(mv) is NotImplemented, name
+        assert (mv < Reflects()) == "reflected"  # pyright: ignore[reportOperatorIssue]
+
     @pytest.mark.timing
-    def test_equal_views_cost_linear_time(self, buffers: tuple[bytes, bytes]) -> None:
+    @pytest.mark.parametrize("compare", [operator.eq, operator.ne], ids=["==", "!="])
+    def test_equal_views_cost_linear_time(
+        self, buffers: tuple[bytes, bytes], compare: Callable[[object, object], bool]
+    ) -> None:
         small, large = buffers
         small_a, small_b = memoryview(small), memoryview(small)
         large_a, large_b = memoryview(large), memoryview(large)
-        ratio = growth(lambda: small_a == small_b, lambda: large_a == large_b)
+        ratio = growth(lambda: compare(small_a, small_b), lambda: compare(large_a, large_b))
         assert LINEAR_FLOOR < ratio < LINEAR_CEILING, f"x100 in n cost x{ratio:.1f}"
 
     @pytest.mark.timing
-    def test_a_shape_mismatch_costs_flat_time(self, buffers: tuple[bytes, bytes]) -> None:
-        small, large = buffers
-        small_a, small_b = memoryview(small), memoryview(small[:-1])
-        large_a, large_b = memoryview(large), memoryview(large[:-1])
-        ratio = growth(lambda: small_a == small_b, lambda: large_a == large_b, loops=1_000)
+    @pytest.mark.parametrize("compare", [operator.eq, operator.ne], ids=["==", "!="])
+    @pytest.mark.parametrize(
+        "mismatch",
+        [
+            lambda data: (memoryview(data), memoryview(data[:-1])),
+            lambda data: (
+                memoryview(data).cast("B", (2, len(data) // 2)),
+                memoryview(data).cast("B", (len(data) // 2, 2)),
+            ),
+        ],
+        ids=["one byte shorter", "same bytes reshaped"],
+    )
+    def test_a_shape_mismatch_costs_flat_time(
+        self,
+        buffers: tuple[bytes, bytes],
+        compare: Callable[[object, object], bool],
+        mismatch: Callable[[bytes], tuple[memoryview, memoryview]],
+    ) -> None:
+        (small_a, small_b), (large_a, large_b) = (mismatch(data) for data in buffers)
+        ratio = growth(
+            lambda: compare(small_a, small_b), lambda: compare(large_a, large_b), loops=1_000
+        )
         assert ratio < FLAT_CEILING, f"x100 in n cost x{ratio:.2f} for unequal shapes"
 
 
@@ -564,6 +697,18 @@ class TestIteration:
         with pytest.raises(NotImplementedError):
             iter(grid)
 
+    def test_iter_unpacks_lazily_and_needs_one_dimension(self) -> None:
+        large = memoryview(bytes(LARGE))
+        assert traced_peak(lambda: iter(large)) < 1_000
+        ba = bytearray(b"abc")
+        it = memoryview.__iter__(memoryview(ba))
+        ba[0] = 65
+        assert next(it) == 65
+        ba[1] = 66
+        assert next(it) == 66
+        with pytest.raises(TypeError, match="0-dim"):
+            iter(memoryview(b"a").cast("B", ()))
+
     @pytest.mark.timing
     def test_iteration_and_membership_are_linear(self, buffers: tuple[bytes, bytes]) -> None:
         small, large = memoryview(buffers[0]), memoryview(buffers[1])
@@ -650,7 +795,7 @@ class TestToReadOnly:
 
 
 class TestRelease:
-    """Row: release() ends the view; until then a bytearray cannot be resized."""
+    """Row: release() ends the view; a bytearray resizes once every view of it is released."""
 
     def test_a_live_view_pins_the_size(self) -> None:
         ba = bytearray(b"test")
@@ -658,6 +803,30 @@ class TestRelease:
         with pytest.raises(BufferError, match="cannot be re-sized"):
             ba.append(33)
         mv.release()
+        ba.append(33)
+        assert ba == bytearray(b"test!")
+
+    @pytest.mark.parametrize(
+        "derive",
+        [
+            lambda mv: mv[1:],
+            lambda mv: mv.cast("B"),
+            lambda mv: mv.toreadonly(),
+            lambda mv: memoryview(mv),
+            lambda mv: memoryview(mv.obj),
+        ],
+        ids=["slice", "cast", "toreadonly", "view of the view", "second view"],
+    )
+    def test_every_view_must_be_released_before_a_resize(
+        self, derive: Callable[[memoryview], memoryview]
+    ) -> None:
+        ba = bytearray(b"test")
+        mv = memoryview(ba)
+        other = derive(mv)
+        mv.release()
+        with pytest.raises(BufferError, match="cannot be re-sized"):
+            ba.append(33)
+        other.release()
         ba.append(33)
         assert ba == bytearray(b"test!")
 
@@ -687,12 +856,148 @@ class TestRelease:
         with pytest.raises(ValueError, match="released memoryview"):
             hash(fresh)
 
+    def test_a_held_export_blocks_release(self) -> None:
+        mv = memoryview(b"test")
+        held = struct.iter_unpack("B", mv)
+        with pytest.raises(BufferError, match="1 exported buffer"):
+            mv.release()
+        with pytest.raises(BufferError, match="1 exported buffer"):
+            mv.__exit__(None, None, None)
+        assert mv[0] == 116
+        del held
+        mv.release()
+        with pytest.raises(ValueError, match="released memoryview"):
+            mv[0]
+
+    def test_enter_returns_the_view_and_exit_releases_it(self) -> None:
+        mv = memoryview(b"test")
+        assert mv.__enter__() is mv
+        assert mv.__exit__(None, None, None) is None
+        assert repr(mv).startswith("<released memory at 0x")
+
     def test_the_context_manager_releases(self) -> None:
         ba = bytearray(b"test")
         with memoryview(ba) as mv:
             assert mv[0] == 116
         ba.append(33)
         assert len(ba) == 5
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 12), reason="version: __buffer__ and __release_buffer__ are 3.12+"
+)
+class TestBufferExport:
+    """Rows: __buffer__(flags) and __release_buffer__(view) | O(1); 3.12+."""
+
+    def test_exports_a_view_of_the_same_memory(self) -> None:
+        ba = bytearray(b"test")
+        mv = memoryview(ba)
+        exported = mv.__buffer__(0)
+        assert type(exported) is memoryview
+        assert exported.obj is mv
+        ba[0] = 84
+        assert exported.tobytes() == b"Test"
+
+    def test_release_is_refused_until_the_export_is_released(self) -> None:
+        mv = memoryview(b"test")
+        exported = mv.__buffer__(0)
+        with pytest.raises(BufferError, match="1 exported buffer"):
+            mv.release()
+        mv.__release_buffer__(exported)
+        assert repr(exported).startswith("<released memory at 0x")
+        mv.release()
+
+    def test_exporting_allocates_no_copy(self, buffers: tuple[bytes, bytes]) -> None:
+        mv = memoryview(buffers[1])
+
+        def export_and_release() -> None:
+            mv.__release_buffer__(mv.__buffer__(0))
+
+        assert traced_peak(export_and_release) < 1_000
+
+
+class TestObjectProtocol:
+    """Rows: repr(mv), attribute lookup, memoryview[T] and the pickle refusal."""
+
+    def test_repr_is_the_address_not_the_contents(self) -> None:
+        mv = memoryview(b"hello")
+        address = re.fullmatch(r"<memory at 0x([0-9a-fA-F]+)>", repr(mv))
+        assert address is not None
+        assert int(address.group(1), 16) == id(mv)
+        assert str(mv) == repr(mv) == memoryview.__repr__(mv)
+        assert len(repr(memoryview(bytes(LARGE)))) < 100
+
+    def test_attribute_lookup(self) -> None:
+        mv = memoryview(b"hello")
+        assert memoryview.__getattribute__(mv, "nbytes") == 5
+
+    @pytest.mark.skipif(sys.version_info < (3, 14), reason="version: memoryview[T] is 3.14+")
+    def test_class_getitem_is_a_generic_alias(self) -> None:
+        alias = memoryview.__class_getitem__(int)  # pyright: ignore[reportAttributeAccessIssue]
+        assert isinstance(alias, types.GenericAlias)
+        assert alias.__origin__ is memoryview
+        assert alias.__args__ == (int,)
+        assert alias == memoryview[int]  # pyright: ignore[reportIndexIssue]
+
+    def test_a_view_cannot_be_pickled_or_copied(self) -> None:
+        mv = memoryview(b"hello")
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            with pytest.raises(TypeError, match="cannot pickle"):
+                pickle.dumps(mv, protocol)
+        with pytest.raises(TypeError, match="cannot pickle"):
+            copy.copy(mv)
+        with pytest.raises(TypeError, match="cannot pickle"):
+            copy.deepcopy(mv)
+
+
+def _refused(func: Callable[[], object]) -> Callable[[], None]:
+    def call() -> None:
+        try:
+            func()
+        except TypeError:
+            pass
+        else:
+            raise AssertionError("the call was not refused")
+
+    return call
+
+
+def _constant_dunders(data: bytes) -> dict[str, Callable[[], object]]:
+    """One call per constant-time dunder row, over a view of `data`."""
+    view = memoryview(data)
+    writable = memoryview(bytearray(data))
+
+    def delete() -> None:
+        del writable[0]  # pyright: ignore[reportIndexIssue]
+
+    def with_round_trip() -> None:
+        with memoryview(data) as fresh:
+            assert fresh.nbytes == len(data)
+
+    calls: dict[str, Callable[[], object]] = {
+        "del mv[0]": _refused(delete),
+        "mv < mv": lambda: view.__lt__(view),  # pyright: ignore[reportAttributeAccessIssue]
+        "iter(mv)": lambda: iter(view),
+        "with memoryview(data)": with_round_trip,
+        "repr(mv)": lambda: repr(view),
+        "mv.nbytes": lambda: view.nbytes,
+        "pickle.dumps(mv)": _refused(lambda: pickle.dumps(view)),
+        "copy.copy(mv)": _refused(lambda: copy.copy(view)),
+    }
+    if sys.version_info >= (3, 12):
+        calls["__buffer__ + __release_buffer__"] = lambda: view.__release_buffer__(
+            view.__buffer__(0)
+        )
+    return calls
+
+
+@pytest.mark.timing
+def test_the_constant_time_dunders_do_not_scale(buffers: tuple[bytes, bytes]) -> None:
+    small, large = (_constant_dunders(data) for data in buffers)
+
+    for name in small:
+        ratio = growth(small[name], large[name], loops=1_000)
+        assert ratio < FLAT_CEILING, f"{name}: x100 in buffer size cost x{ratio:.2f}"
 
 
 class TestAttributes:

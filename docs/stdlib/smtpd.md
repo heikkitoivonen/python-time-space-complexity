@@ -26,6 +26,7 @@ per-pass cost of the loop itself is on the [asyncore](asyncore.md) page.
 | `SMTPServer.process_message(peer, mailfrom, rcpttos, data, **kwargs)` | O(1) | O(1) | Must be overridden; the default raises `NotImplementedError`. Called once per message, inside the loop. With `decode_data=False`, the default, `data` is `bytes` and `mail_options` and `rcpt_options` arrive as keyword arguments, so an override that does not accept them, with `**kwargs` or by name, raises `TypeError` and the channel closes. Return `None` to reply `250 OK`, or a reply line |
 | `SMTPServer.channel_class` | O(1) | O(1) | `SMTPChannel`; set a subclass to change how connections are handled |
 | `SMTPServer.handle_accepted(conn, addr)` | O(1) | O(1) | Builds one `channel_class` per accepted connection, in the server's map |
+| `repr(server)`, `SMTPServer.__repr__()`, `repr(channel)`, `SMTPChannel.__repr__()` | O(a) | O(a) | a = length of the address as text; inherited from `asyncore.dispatcher`. A server shows `listening` and the `localaddr` it was given, so port 0 stays 0; a channel shows `connected` and the client's address |
 
 ### SMTPChannel
 

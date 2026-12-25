@@ -7,52 +7,87 @@ for the function it calls once per step, and a generic function for one
 linearisation per argument type. Call counts, identity and traced allocation
 settle most rows with no tolerance; a stopwatch is used only where a growth
 class has no counter: the miss cost of a dispatch, the per-call cost of a
-`partial`, a cache clear and the widening accumulators of `reduce`.
+`partial`, its repr and its copy, a cache clear and the widening accumulators
+of `reduce`.
 
 Measurement scope:
 
 * `lru_cache`: `fibonacci(30)` is counted at 31 misses and 28 hits, and the
-  undecorated function at more than 2**10 calls for n=20. A counting
-  `__hash__` on 5,000 positional arguments and on 2,000 keyword values shows
-  every argument hashed on a hit, and a counting `__eq__` shows each fresh
-  equal key compared once. A miss retains more than 400 KB for a
-  50,000-argument call and under 5 KB for five. `maxsize` modes: currsize is
-  10 after 100 calls at `maxsize=10`, 500 at `maxsize=None` with the first
-  key still a hit, and 0 with no key built at `maxsize=0`; eviction is
-  asserted by which key misses again; `cache()` and `lru_cache(maxsize=None)`
-  report identical statistics. Keyword order and `typed` are asserted by
-  currsize on two-argument calls, since a lone `int` or `float` is keyed as
-  the scalar or as a tuple and never shares an entry; an unhashable argument
-  by `TypeError` with the function uncalled, and by a plain call at
-  `maxsize=0`. `cache_clear()` is timed on 10 and on 100,000 entries, the
-  fastest of five fresh caches each, and asserted above 100x; `cache_info()`,
-  `cache_parameters()` and `__wrapped__` by value. Applying `cache` to a
-  function with a 20,000-entry `__dict__` peaks above 150 KB, against under
-  5 KB for a bare one. A cached method's instance is asserted alive through
-  a weak reference until `cache_clear()`. A timing test puts a hit under a
-  twentieth of a fresh miss of `sum(range(2_000_000))`.
+  undecorated function at more than 2**10 calls for n=20. A counting `__hash__`
+  on 5,000 positional arguments and on 2,000 keyword values shows every
+  argument hashed on a hit, and a counting `__eq__` shows each fresh equal key
+  compared once. A miss retains more than 400 KB for a 50,000-argument call and
+  under 5 KB for five. `maxsize` modes: currsize is 10 after 100 calls at
+  `maxsize=10`, 500 at `maxsize=None` with the first key still a hit, and 0
+  with no key built at `maxsize=0`; eviction is asserted by which key misses
+  again; `cache()` and `lru_cache(maxsize=None)` report identical statistics.
+  Keyword order and `typed` are asserted by currsize on two-argument calls,
+  since a lone `int` or `float` is keyed as the scalar or as a tuple and never
+  shares an entry; an unhashable argument by `TypeError` with the function
+  uncalled, and by a plain call at `maxsize=0`. `cache_clear()` is timed on 10
+  and on 100,000 entries, the fastest of five fresh caches each, and asserted
+  above 100x; `cache_info()`, `cache_parameters()` and `__wrapped__` by value.
+  Applying `cache` to a function with a 20,000-entry `__dict__` peaks above 150
+  KB, against under 5 KB for a bare one. A cached method's instance is asserted
+  alive through a weak reference until `cache_clear()`. For `lru_cache` and
+  `cache` alike, reading a cached method gives a distinct bound method per read
+  over one shared cache, whose calls hash the instance, and the class gives the
+  cached function itself; `copy.copy()` and `copy.deepcopy()` return the
+  function they were given; a pickle has the same bytes before and after 100
+  entries are stored and loads back to the same function, and pickling a cached
+  lambda raises. A timing test puts a hit under a twentieth of a fresh miss of
+  `sum(range(2_000_000))`.
 * `cached_property`: one call per instance across two accesses, per-instance
   values, the entry in `__dict__`, recomputation after `del`, and `TypeError`
   on a `__slots__` instance. The per-property lock is asserted present on the
-  descriptor before 3.12 and absent from 3.12.
+  descriptor before 3.12 and absent from 3.12; on 3.11 a counting lock is
+  taken once by the first access and by no later one. A counting subclass
+  shows `__get__` running once across three reads, and once more after
+  `del`; called directly on a computed value it returns that value without
+  calling the function. Reading through the class returns the descriptor
+  with the function uncalled. `__set_name__` is recorded once from a class
+  statement and refuses a second name; a new descriptor assigned to a
+  finished class raises `TypeError` on a read.
 * `partial`: `func`, `args` and `keywords` are the same objects on every
   access, and a mutation of `keywords` reaches the next call. A retained
-  construction, with the bindings prepared outside tracing, adds under 5 KB
-  for 20 bindings and above 150 KB for 20,000, positional and keyword alike,
-  and a retained merge of a 20,000-binding partial with 20,000 more adds
-  above 300 KB; an inner partial carrying an attribute, or one whose
-  `__dict__` was merely created by `vars()`, is wrapped instead of merged. Calls are timed with 20 and 20,000 stored bindings of
-  each kind and asserted above 50x; the callee's own packing of those
-  bindings is inside the measurement, since the bound prices the call as a
-  whole. `Placeholder` (3.14+) is asserted by a recording callee to fill
-  two slots left to right with surplus arguments appended, and to raise
-  `TypeError` when unfilled. A class-attribute `partial` is
-  asserted to bind on 3.14, to warn on 3.13, and to do neither before.
-* `partialmethod`: each access is a distinct `partial`, and the access peaks
-  under 5 KB for 20 stored bindings and above 150 KB for 20,000; a callable
-  instance without `__get__`, and a descriptor whose `__get__` returns
+  construction, with the bindings prepared outside tracing, adds under 5 KB for
+  20 bindings and above 150 KB for 20,000, positional and keyword alike, and a
+  retained merge of a 20,000-binding partial with 20,000 more adds above 300
+  KB; an inner partial carrying an attribute, or one whose `__dict__` was
+  merely created by `vars()`, is wrapped instead of merged. Calls are timed
+  with 20 and 20,000 stored bindings of each kind and asserted above 50x; the
+  callee's own packing of those bindings is inside the measurement, since the
+  bound prices the call as a whole. `Placeholder` (3.14+) is asserted by a
+  recording callee to fill two slots left to right with surplus arguments
+  appended, and to raise `TypeError` when unfilled; merging fills the first of
+  two placeholders and leaves the second, and surplus arguments are appended. A
+  class-attribute `partial` is asserted to bind on 3.14, to a new method per
+  read, to warn on 3.13, and to do neither before; read through the class it is
+  the stored object, with no warning. Assigning or deleting `func`, `args` or
+  `keywords` raises `AttributeError`, and an inner partial whose only attribute
+  was deleted is still wrapped, not merged.
+* `partial.__repr__`: a million characters of result spread over 20 and 1,000
+  bindings, each repr a prebuilt string, asserted above 10x where a bound in
+  the text alone predicts x1 and recopying predicts x50, measured near 40x;
+  `partialmethod.__repr__` over four million characters the same way,
+  asserted under 10x. The peak of a 1,000-binding repr stays under four times
+  the text. A partial reached through its own `keywords` prints as `...`.
+* `partial.__reduce__` and `__setstate__`: the state holds the stored tuple and
+  dicts by identity, and a `copy.copy()` holds them too, so a changed keyword
+  and a changed attribute show through both. Copying partials of 20 and 200,000
+  positional bindings is asserted above 20x from 3.14, which counts
+  placeholders, and under 5x before it; a copy of 20,000 positional and 20,000
+  keyword bindings peaks under 5 KB on every version. A pickle round trip keeps
+  the bindings.
+* `partialmethod`: each access is a distinct `partial` and runs the wrapped
+  descriptor's `__get__` once, whose own cost is the caller's to add, and the
+  access peaks under 5 KB for 20 stored bindings and above 150 KB for 20,000; a
+  callable instance without `__get__`, and a descriptor whose `__get__` returns
   itself, yield a bound method instead, each peaking under 5 KB with 20,000
-  stored bindings.
+  stored bindings. Read through the class, a plain function's `partialmethod`
+  is a fresh wrapper function under the same 5 KB.
+* Subscripting `cached_property`, `partial` and `partialmethod` returns a
+  `types.GenericAlias` with the class as its origin.
 * `update_wrapper`: names copied, `__wrapped__` set after the `__dict__`
   merge so a `__wrapped__` entry in the wrapped function's own `__dict__`
   does not survive, `__dict__` merged. A
@@ -99,8 +134,9 @@ Measurement scope:
   diamonds, whose MROs are 26 and 38 classes long, asserted above 8x where a
   cubic bound in L predicts about 3x, measured near 16x. Access through
   an instance peaks under 5 KB on 3.14 and above 150 KB before it with a
-  20,000-entry function `__dict__`, and calling with no argument raises
-  `TypeError`.
+  20,000-entry function `__dict__`, two accesses are distinct objects, and
+  calling with no argument raises `TypeError`. The descriptor's repr names the
+  wrapped function from 3.14.
 * Every fenced Python block runs in its own subprocess, and a mutated
   assertion in one of them is asserted to fail.
 
@@ -126,6 +162,15 @@ Not settled here:
   measurement, and the scan is a plain list walk with nothing to count.
 * The lock removed from `cached_property` in 3.12 is asserted by the
   descriptor's attribute, not under thread contention.
+* `partial`'s attribute access is `PyObject_GenericGetAttr` and
+  `PyObject_GenericSetAttr` in Modules/_functoolsmodule.c, so its O(1) is the
+  lookup's cost-model assumption; only the refusals are run. The state
+  `__setstate__` is priced for is the one `__reduce__` builds: a state holding
+  a tuple or dict subclass is copied into an exact one and is not measured.
+* The repr of a stored object is taken as linear in its text; one that computes
+  more than it prints adds that cost and is not measured.
+* Python 3.13.0 to 3.13.2 kept one `singledispatchmethod` callable per
+  instance; the page describes the later 3.13 releases, which do not.
 * The annotation form of `register()` is asserted to resolve a string
   annotation; the cost of that resolution is not measured.
 """
@@ -134,10 +179,12 @@ from __future__ import annotations
 
 import abc
 import contextlib
+import copy
 import gc
 import math
 import operator
 import pathlib
+import pickle
 import random
 import re
 import subprocess
@@ -145,6 +192,7 @@ import sys
 import textwrap
 import time
 import tracemalloc
+import types
 import warnings
 import weakref
 from collections.abc import Callable, Iterator
@@ -241,6 +289,20 @@ def bindings(size: int, kind: str) -> tuple[tuple, dict]:
     if kind == "positional":
         return tuple(range(size)), {}
     return (), {f"k{index}": index for index in range(size)}
+
+
+@lru_cache(maxsize=128)
+def module_level_lru_cached(n: int) -> list[int]:
+    return [n]
+
+
+@cache
+def module_level_cached(n: int) -> list[int]:
+    return [n]
+
+
+# At module level, so that only the name `<lambda>` stands in the way of a pickle.
+CACHED_LAMBDAS: list[Any] = [lru_cache(maxsize=128)(lambda n: n), cache(lambda n: n)]
 
 
 def function_with_dict_entries(entries: int) -> Callable[..., Any]:
@@ -572,6 +634,74 @@ class TestLruCacheWrapperAttributes:
         assert cached.cache_info().misses == 0, "calling __wrapped__ bypasses the cache"
 
 
+class TestCachedFunctionAsAnObject:
+    """Reading a cached method, copying a cached function and its `__reduce__()` | O(1).
+
+    Identity shows the method, the copy and the class attribute share the one
+    cached function, and equal bytes show a pickle leaves the entries out. That
+    none of them walks the entries is read from `lru_cache_descr_get`,
+    `lru_cache_copy`, `lru_cache_deepcopy` and `lru_cache_reduce` in
+    Modules/_functoolsmodule.c.
+    """
+
+    @pytest.mark.parametrize("decorate", [lru_cache(maxsize=128), cache])
+    def test_a_cached_method_is_bound_over_one_shared_cache(self, decorate: Any) -> None:
+        hashed: list[object] = []
+
+        class Report:
+            def __hash__(self) -> int:
+                hashed.append(self)
+                return 1
+
+            @decorate
+            def total(self, scale: int) -> tuple[object, int]:
+                return self, scale
+
+        owner: Any = Report
+        cached = vars(Report)["total"]
+        first, second = owner(), owner()
+
+        method = first.total
+        assert isinstance(method, types.MethodType)
+        assert method.__func__ is cached
+        assert first.total is not method
+        assert owner.total is cached
+        assert not hashed, "reading the method builds no key"
+
+        assert method(2) == (first, 2)
+        assert hashed == [first], "the call hashed the instance into its key"
+        assert second.total(2) == (second, 2)
+        assert cached.cache_info().currsize == 2, "one cache holds both instances' entries"
+        cached.cache_clear()
+
+    @pytest.mark.parametrize("cached", [module_level_lru_cached, module_level_cached])
+    def test_a_copy_is_the_cached_function_itself(self, cached: Any) -> None:
+        assert copy.copy(cached) is cached
+        assert copy.deepcopy(cached) is cached
+        assert copy.deepcopy([cached])[0] is cached
+
+    @pytest.mark.parametrize("cached", [module_level_lru_cached, module_level_cached])
+    def test_a_pickle_names_the_function_and_leaves_the_entries_out(self, cached: Any) -> None:
+        cached.cache_clear()
+        assert cached.__reduce__() == cached.__qualname__
+
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            cached.cache_clear()
+            empty = pickle.dumps(cached, protocol)
+            for n in range(100):
+                cached(n)
+            assert cached.cache_info().currsize == 100
+
+            assert pickle.dumps(cached, protocol) == empty
+            assert pickle.loads(empty) is cached
+        cached.cache_clear()
+
+    @pytest.mark.parametrize("cached", CACHED_LAMBDAS)
+    def test_a_cached_lambda_fails_to_pickle(self, cached: Any) -> None:
+        with pytest.raises(pickle.PicklingError):
+            pickle.dumps(cached)
+
+
 class TestCachedMethodsHoldTheInstance:
     """Caching Methods: `self` is part of every key, so the cache keeps the
     instance alive until its entries go."""
@@ -671,6 +801,106 @@ class TestCachedProperty:
                 return 7
 
         assert not hasattr(Widget.__dict__["value"], "lock")
+
+    @pytest.mark.skipif(sys.version_info >= (3, 12), reason="the lock was removed in 3.12")
+    def test_before_312_only_the_first_access_takes_the_lock(self) -> None:
+        taken = {"n": 0}
+
+        class CountingLock:
+            def __enter__(self) -> None:
+                taken["n"] += 1
+
+            def __exit__(self, *details: object) -> None:
+                return None
+
+        class Widget:
+            @cached_property
+            def value(self) -> int:
+                return 7
+
+        descriptor: Any = Widget.__dict__["value"]
+        descriptor.lock = CountingLock()
+        widget = Widget()
+
+        assert widget.value == 7
+        assert taken["n"] == 1
+        assert widget.value == 7
+        assert descriptor.__get__(widget) == 7
+        assert taken["n"] == 1, "a stored value is returned without the lock"
+
+    def test_get_runs_on_the_first_access_and_not_on_later_ones(self) -> None:
+        reads = {"n": 0}
+
+        class Counting(cached_property):
+            def __get__(self, instance: Any, owner: Any = None) -> Any:
+                reads["n"] += 1
+                return super().__get__(instance, owner)
+
+        class Widget:
+            value = Counting(lambda self: 7)
+
+        widget = Widget()
+        assert (widget.value, widget.value, widget.value) == (7, 7, 7)
+        assert reads["n"] == 1, "the instance attribute shadows the descriptor"
+
+        del widget.value
+        assert widget.value == 7
+        assert reads["n"] == 2
+
+    def test_get_called_directly_returns_the_stored_value(self) -> None:
+        calls = {"n": 0}
+
+        class Widget:
+            @cached_property
+            def value(self) -> list[int]:
+                calls["n"] += 1
+                return [7]
+
+        widget = Widget()
+        stored = widget.value
+
+        assert Widget.__dict__["value"].__get__(widget, Widget) is stored
+        assert calls["n"] == 1
+
+    def test_access_through_the_class_returns_the_descriptor(self) -> None:
+        calls = {"n": 0}
+
+        class Widget:
+            @cached_property
+            def value(self) -> int:
+                calls["n"] += 1
+                return 7
+
+        descriptor = Widget.__dict__["value"]
+        assert Widget.value is descriptor
+        assert descriptor.__get__(None, Widget) is descriptor
+        assert calls["n"] == 0
+
+    def test_the_class_statement_supplies_one_name(self) -> None:
+        named: list[tuple[type, str]] = []
+
+        class Recording(cached_property):
+            def __set_name__(self, owner: type[Any], name: str) -> None:
+                named.append((owner, name))
+                super().__set_name__(owner, name)
+
+        class Widget:
+            value = Recording(lambda self: 7)
+
+        assert named == [(Widget, "value")]
+        with pytest.raises(TypeError, match="two different names"):
+            Widget.__dict__["value"].__set_name__(Widget, "other")
+        assert Widget().value == 7
+
+    def test_a_descriptor_added_after_the_class_has_no_name(self) -> None:
+        class Widget:
+            pass
+
+        added: Any = Widget
+        added.value = cached_property(lambda self: 7)
+
+        with pytest.raises(TypeError, match="__set_name__"):
+            _ = added().value
 
 
 class TestPartial:
@@ -779,6 +1009,206 @@ class TestPartial:
         )
 
 
+class PrebuiltRepr:
+    """An object whose repr is one string built beforehand, so a repr of its
+    holder is priced by the copying alone."""
+
+    def __init__(self, length: int) -> None:
+        self.text = "x" * length
+
+    def __repr__(self) -> str:
+        return self.text
+
+
+def many_bindings(cls: Any, count: int, total: int, kind: str) -> Any:
+    """`count` bindings whose reprs add up to `total` characters."""
+    value = PrebuiltRepr(total // count)
+    if kind == "positional":
+        return cls(sink, *[value] * count)
+    return cls(sink, **{f"k{index}": value for index in range(count)})
+
+
+class TestPartialRepr:
+    """`repr(bound)` | O((p + q)·r) | O(r): every binding appended copies the
+    text before it; `partialmethod` joins once, O(r).
+
+    The text is held at one total and split into few or many bindings, which a
+    bound in the length of the text alone would price the same.
+    """
+
+    @pytest.mark.timing
+    @pytest.mark.parametrize("kind", ["positional", "keyword"])
+    def test_the_same_text_costs_more_split_over_more_bindings(self, kind: str) -> None:
+        few = many_bindings(partial, 20, 1_000_000, kind)
+        many = many_bindings(partial, 1_000, 1_000_000, kind)
+
+        few_ns = best_ns(lambda: repr(few))
+        many_ns = best_ns(lambda: repr(many))
+
+        assert many_ns > few_ns * 10, (
+            f"50x the {kind} bindings over the same text cost x{many_ns / few_ns:.1f} "
+            f"({few_ns:.0f}ns to {many_ns:.0f}ns); joining once would give x1"
+        )
+
+    @pytest.mark.timing
+    @pytest.mark.parametrize("kind", ["positional", "keyword"])
+    def test_a_partialmethod_joins_the_text_once(self, kind: str) -> None:
+        few = many_bindings(partialmethod, 20, 4_000_000, kind)
+        many = many_bindings(partialmethod, 1_000, 4_000_000, kind)
+
+        few_ns = best_ns(lambda: repr(few))
+        many_ns = best_ns(lambda: repr(many))
+
+        assert many_ns < few_ns * 10, (
+            f"50x the {kind} bindings over the same text cost x{many_ns / few_ns:.1f} "
+            f"({few_ns:.0f}ns to {many_ns:.0f}ns); recopying would give x50"
+        )
+
+    @pytest.mark.parametrize("cls", [partial, partialmethod])
+    def test_the_peak_tracks_the_text_not_the_copies(self, cls: Any) -> None:
+        bound = many_bindings(cls, 1_000, 1_000_000, "positional")
+        length = len(repr(bound))
+
+        peak = peak_bytes(lambda: repr(bound))
+
+        assert length <= peak < 4 * length, f"a {length:,}-character repr peaked at {peak:,} bytes"
+
+    def test_a_partial_inside_itself_prints_as_an_ellipsis(self) -> None:
+        bound = partial(int, 1)
+        bound.keywords["me"] = bound
+
+        assert repr(bound) == "functools.partial(<class 'int'>, 1, me=...)"
+        del bound.keywords["me"]
+
+    def test_a_partialmethod_repr_lists_its_bindings(self) -> None:
+        class Cell:
+            method = partialmethod(int, 1, base=2)
+
+        text = repr(vars(Cell)["method"])
+        assert text == "functools.partialmethod(<class 'int'>, 1, base=2)"
+
+
+class TestPartialCopyAndPickle:
+    """`partial.__reduce__()` | O(1); `copy.copy(bound)`,
+    `partial.__setstate__(state)` | O(p), O(1) before 3.14 | O(1).
+
+    Identity shows nothing is copied; the placeholder count from 3.14 is the
+    only walk, and has no counter, so it is timed.
+    """
+
+    @staticmethod
+    def _tagged() -> Any:
+        bound: Any = partial(sink, 1, 2, x=3)
+        bound.tag = "kept"
+        return bound
+
+    def test_reduce_hands_out_the_stored_objects(self) -> None:
+        bound = self._tagged()
+
+        cls, arguments, (func, args, keywords, namespace) = bound.__reduce__()
+
+        assert cls is partial
+        assert arguments == (sink,)
+        assert func is sink
+        assert args is bound.args
+        assert keywords is bound.keywords
+        assert namespace is vars(bound)
+
+    def test_setstate_keeps_the_objects_it_is_given(self) -> None:
+        state = (sink, (1, 2), {"x": 3}, {"tag": "kept"})
+        bound: Any = partial(len)
+
+        bound.__setstate__(state)
+
+        assert bound.func is sink
+        assert bound.args is state[1]
+        assert bound.keywords is state[2]
+        assert vars(bound) is state[3]
+
+    def test_a_copy_shares_both_dicts_with_the_original(self) -> None:
+        bound = self._tagged()
+        clone = copy.copy(bound)
+
+        assert clone is not bound
+        assert clone.args is bound.args
+        assert clone.keywords is bound.keywords
+        assert vars(clone) is vars(bound)
+        bound.keywords["x"] = 4
+        clone.tag = "changed"
+        assert clone.keywords == {"x": 4}
+        assert bound.tag == "changed"
+
+    def test_a_pickle_round_trip_keeps_the_bindings(self) -> None:
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            restored = pickle.loads(pickle.dumps(self._tagged(), protocol))
+            assert (restored.func, restored.args) == (sink, (1, 2))
+            assert (restored.keywords, restored.tag) == ({"x": 3}, "kept")
+
+    @staticmethod
+    def _copy_ratio() -> float:
+        small = partial(sink, *range(20))
+        large = partial(sink, *range(200_000))
+        small_ns = best_ns(lambda: copy.copy(small), inner=100)
+        return best_ns(lambda: copy.copy(large), inner=20) / small_ns
+
+    @pytest.mark.timing
+    @pytest.mark.skipif(sys.version_info < (3, 14), reason="placeholders are counted from 3.14")
+    def test_from_314_a_copy_walks_the_positional_bindings(self) -> None:
+        ratio = self._copy_ratio()
+        assert ratio > 20, f"10,000x the bindings cost x{ratio:.1f} to copy"
+
+    @pytest.mark.timing
+    @pytest.mark.skipif(sys.version_info >= (3, 14), reason="placeholders are counted from 3.14")
+    def test_before_314_a_copy_costs_the_same_at_any_size(self) -> None:
+        ratio = self._copy_ratio()
+        assert ratio < 5, f"10,000x the bindings cost x{ratio:.1f} to copy"
+
+    def test_a_copy_allocates_nothing_per_binding(self) -> None:
+        bound = partial(sink, *range(LARGE), **{f"k{index}": index for index in range(LARGE)})
+
+        peak = peak_bytes(lambda: copy.copy(bound))
+
+        assert peak < 5_000, f"copying a {2 * LARGE:,}-binding partial peaked at {peak} bytes"
+
+
+class TestPartialAttributes:
+    """`partial.__setattr__`, `partial.__delattr__` | O(1): ordinary attributes
+    apart from three read-only names, and a `__dict__` that outlives them."""
+
+    @pytest.mark.parametrize("name", ["func", "args", "keywords"])
+    def test_the_bindings_are_read_only(self, name: str) -> None:
+        bound = partial(sink, 1)
+
+        with pytest.raises(AttributeError):
+            setattr(bound, name, None)
+        with pytest.raises(AttributeError):
+            delattr(bound, name)
+        assert bound.args == (1,)
+
+    def test_deleting_an_attribute_leaves_the_dict_behind(self) -> None:
+        inner: Any = partial(sink, "a")
+        assert partial(inner, "b").func is sink
+
+        inner.tag = "kept"
+        del inner.tag
+
+        assert not hasattr(inner, "tag")
+        assert partial(inner, "b").func is inner
+
+
+class TestGenericAliases:
+    """`functools.partial[int]` and its two neighbours | O(1): an alias for
+    type annotations."""
+
+    @pytest.mark.parametrize("cls", [cached_property, partial, partialmethod])
+    def test_subscripting_returns_a_generic_alias(self, cls: Any) -> None:
+        alias = cls[int]
+
+        assert type(alias) is types.GenericAlias
+        assert alias.__origin__ is cls
+        assert alias.__args__ == (int,)
+
+
 class TestPlaceholder:
     """`functools.Placeholder` | O(1): a stored binding that a call's positional
     arguments fill left to right."""
@@ -814,6 +1244,16 @@ class TestPlaceholder:
         with pytest.raises(TypeError, match="missing positional arguments"):
             halve()
 
+    @pytest.mark.skipif(sys.version_info < (3, 14), reason="Placeholder was added in 3.14")
+    def test_merging_fills_placeholders_at_construction(self) -> None:
+        import functools
+
+        Placeholder: Any = functools.Placeholder  # type: ignore[attr-defined]
+        inner: Any = partial(sink, Placeholder, "b", Placeholder, "d")
+
+        assert partial(inner, "a").args == ("a", "b", Placeholder, "d")
+        assert partial(inner, "a", "c", "e").args == ("a", "b", "c", "d", "e")
+
     @pytest.mark.skipif(sys.version_info >= (3, 14), reason="Placeholder was added in 3.14")
     def test_before_314_there_is_no_placeholder(self) -> None:
         import functools
@@ -842,6 +1282,8 @@ class TestPartialAsClassAttribute:
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             assert holder.method(2) == (1, holder, 2)
+            assert isinstance(holder.method, types.MethodType)
+            assert holder.method is not holder.method
 
     @pytest.mark.skipif(sys.version_info[:2] != (3, 13), reason="the warning is 3.13's")
     def test_on_313_reading_it_warns(self) -> None:
@@ -850,6 +1292,7 @@ class TestPartialAsClassAttribute:
         with pytest.warns(FutureWarning, match="method descriptor"):
             method = holder.method
 
+        assert method is type(holder).__dict__["method"]
         assert method(2) == (1, 2)
 
     @pytest.mark.skipif(sys.version_info >= (3, 13), reason="a plain attribute before 3.13")
@@ -859,6 +1302,13 @@ class TestPartialAsClassAttribute:
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             assert holder.method(2) == (1, 2)
+
+    def test_read_through_the_class_it_is_the_stored_partial(self) -> None:
+        holder: Any = self._holder()
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert holder.method is vars(holder)["method"]
 
 
 class TestPartialmethod:
@@ -875,7 +1325,8 @@ class TestPartialmethod:
         assert Formatter().right(42) == "    42"
 
     def test_flattening_merges_both_tuples_and_both_dicts(self) -> None:
-        inner = partialmethod(sink, "a", first=1)
+        inner: Any = partialmethod(sink, "a", first=1)
+        inner.tag = "an attribute does not stop the merge, as it does for partial"
         outer = partialmethod(inner, "b", second=2)
 
         assert outer.func is sink
@@ -896,6 +1347,28 @@ class TestPartialmethod:
         assert isinstance(first, partial)
         assert first is not second
         assert first() == "on"
+
+    def test_each_access_runs_the_wrapped_descriptor_once(self) -> None:
+        reads = {"n": 0}
+
+        class Counting:
+            def __get__(self, obj: object, owner: type | None = None) -> Any:
+                reads["n"] += 1
+                return partial(sink, obj)
+
+        class Cell:
+            method: Any = partialmethod(Counting(), "on")
+
+        cell = Cell()
+        assert reads["n"] == 0
+        first = cell.method
+        assert reads["n"] == 1
+        second = cell.method
+        assert reads["n"] == 2
+
+        assert first() is None
+        assert second() is None
+        assert reads["n"] == 2, "the call reuses what the access bound"
 
     def test_a_callable_without_get_becomes_a_bound_method_instead(self) -> None:
         class Callable:
@@ -931,6 +1404,23 @@ class TestPartialmethod:
         assert not isinstance(cell.render, partial)
         assert peak < 5_000, f"reading the method peaked at {peak} bytes"
         assert cell.render()[:3] == (cell, 0, 1)
+
+    def test_a_function_read_through_the_class_takes_the_same_path(self) -> None:
+        class Cell:
+            def render(self, *args: object) -> tuple:
+                return (self, *args)
+
+            many = partialmethod(render, *range(LARGE))
+
+        cell = Cell()
+        owner: Any = Cell
+
+        peak = peak_bytes(lambda: owner.many)
+
+        assert isinstance(owner.many, types.FunctionType)
+        assert owner.many is not owner.many
+        assert peak < 5_000, f"reading the method peaked at {peak} bytes"
+        assert owner.many(cell)[:3] == (cell, 0, 1)
 
     def test_access_allocates_for_every_stored_binding(self) -> None:
         class Cell:
@@ -1792,6 +2282,23 @@ class TestSingledispatchmethod:
         assert formatter.render("x") == "'x'"
         assert formatter.render(True) == "+1"
 
+    def test_a_call_through_the_class_dispatches_on_the_argument_from_3_15(self) -> None:
+        class Formatter:
+            @singledispatchmethod
+            def render(self, value: object) -> str:
+                return "default"
+
+            @render.register
+            def _(self, value: int) -> str:
+                return "int"
+
+        through_class: Any = Formatter.render
+        through_class.register(Formatter, lambda self, value: "formatter")
+        expected = "int" if sys.version_info >= (3, 15) else "formatter"
+
+        assert Formatter().render(1) == "int"
+        assert through_class(Formatter(), 1) == expected
+
     def test_register_clears_the_shared_cache(self) -> None:
         class Handler:
             @singledispatchmethod
@@ -1815,6 +2322,19 @@ class TestSingledispatchmethod:
             dispatcher.dispatch(Unrelated)
 
         assert calls["n"] == 2
+
+    def test_each_access_builds_a_new_callable(self) -> None:
+        holder = self._holder_with_large_dict()
+
+        assert holder.method is not holder.method
+
+    @pytest.mark.skipif(sys.version_info < (3, 14), reason="the repr is 3.14+")
+    def test_from_314_the_repr_names_the_wrapped_function(self) -> None:
+        class Holder:
+            method = singledispatchmethod(sink)
+
+        text = repr(vars(Holder)["method"])
+        assert text == "<single dispatch method descriptor sink>"
 
     @staticmethod
     def _holder_with_large_dict() -> Any:

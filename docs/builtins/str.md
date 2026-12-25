@@ -18,17 +18,18 @@ holding a CJK character, is first copied at `s`'s width: O(m) extra space for th
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `len(s)` | O(1) | O(1) | The length is stored in the string, not counted |
-| `s[k]` | O(1) | O(1) | Direct indexing; the result is a one-character string |
-| `s[i:j]` (slicing) | O(j-i) | O(j-i) | With a step, O(r); `s[:]` of an exact `str` returns `s` itself |
-| `s[:]`, `str(s)`, `copy.copy(s)` | O(1) | O(1) | Return `s` itself when it is an exact `str`; a subclass instance is copied in O(n) |
-| `s + t` (concatenation) | O(n+len(t)) | O(n+len(t)) | Returns the other operand itself when one is empty; building a string by `+=` in a loop is O(r²) at worst |
-| `s * k` (repetition) | O(nk) | O(nk) | k ≤ 0 gives an empty string; `s * 1` returns `s` itself |
-| `s == t` | O(n) | O(1) | O(1) when the lengths or the character widths differ, or both are the same object |
-| `s < t`, `<=`, `>`, `>=` | O(min(n, len(t))) | O(1) | Stops at the first unequal character |
-| `hash(s)` | O(n) first call; O(1) after | O(1) | The result is kept in the string; an equal string built separately pays its own first hash |
+| `len(s)`, `str.__len__()` | O(1) | O(1) | The length is stored in the string, not counted |
+| `s[k]`, `str.__getitem__(k)` | O(1) | O(1) | Direct indexing; the result is a one-character string |
+| `s[i:j]` (slicing), `str.__getitem__(slice)` | O(j-i) | O(j-i) | With a step, O(r); `s[:]` of an exact `str` returns `s` itself |
+| `s[:]`, `str(s)`, `copy.copy(s)`, `str.__str__()` | O(1) | O(1) | Return `s` itself when it is an exact `str`; a subclass instance is copied in O(n) |
+| `s + t` (concatenation), `str.__add__(t)` | O(n+len(t)) | O(n+len(t)) | Returns the other operand itself when one is empty; building a string by `+=` in a loop is O(r²) at worst |
+| `s * k`, `k * s` (repetition), `str.__mul__(k)`, `str.__rmul__(k)` | O(nk) | O(nk) | k ≤ 0 gives an empty string; `s * 1` returns `s` itself |
+| `s == t`, `s != t`, `str.__eq__(t)`, `str.__ne__(t)` | O(n) | O(1) | O(1) when the lengths or the character widths differ, or both are the same object |
+| `s < t`, `<=`, `>`, `>=`, `str.__lt__(t)`, `str.__le__(t)`, `str.__gt__(t)`, `str.__ge__(t)` | O(min(n, len(t))) | O(1) | Stops at the first unequal character. All six comparison dunders return `NotImplemented` for a `t` that is not a `str`, and the operator then asks `t` |
+| `hash(s)`, `str.__hash__()` | O(n) first call; O(1) after | O(1) | The result is kept in the string; an equal string built separately pays its own first hash |
+| `iter(s)`, `str.__iter__()` | O(1) | O(1) | A lazy iterator; walking it is O(n) |
 | `for c in s` | O(n) | O(1) | One single-character string per step |
-| `sub in s` (substring) | O(n) | O(1), O(m) to widen | Forward search with a linear worst case; a substring longer than the string returns at once |
+| `sub in s` (substring), `str.__contains__(sub)` | O(n) | O(1), O(m) to widen | Forward search with a linear worst case; a substring longer than the string returns at once |
 | **Search** ||||
 | `find(sub, start, end)` | O(n) | O(1), O(m) to widen | Forward search; n = characters searched |
 | `rfind(sub, start, end)` | O(n·m) worst | O(1), O(m) to widen | Reverse search; O(n) on typical input |
@@ -83,9 +84,16 @@ holding a CJK character, is first copied at `s`'s width: O(m) extra space for th
 | **Formatting** ||||
 | `format(*args, **kwargs)` | O(n) + each field's `format()` | O(n) + each field's `format()` | n = template length; see [format()](format.md) |
 | `format_map(mapping)` | O(n) + each field's `format()` | O(n) + each field's `format()` | Like `format()` with a mapping |
-| `s % values` | O(n) + each conversion | O(n) + each conversion | `%s` calls `str()`; see [format()](format.md) |
+| `s % values`, `str.__mod__(values)` | O(n) + each conversion | O(n) + each conversion | `%s` calls `str()`; see [format()](format.md) |
+| `str.__rmod__(other)` | O(1), or as `other % s` when `other` is a `str` | O(1), or as `other % s` when `other` is a `str` | Returns `NotImplemented` for any other `other`, so `5 % s` raises `TypeError`; a `str` `other` is formatted with `s` as its values |
+| `format(s, spec)`, `str.__format__(spec)` | O(len(spec) + r) | O(r) | When `spec` sets no width above n and no precision below n, an empty `spec` included, an exact `s` is returned itself in O(len(spec)). A precision reads only the characters it keeps |
 | **Encoding** ||||
 | `encode(encoding)` | O(n) | O(n) | Converts to bytes; assumes a codec doing constant work per character |
+| **Object Protocol** ||||
+| `s.name`, `str.__getattribute__(name)` | O(1) | O(1) | |
+| `repr(s)`, `str.__repr__()` | O(n) | O(n) | A new string, quoted and escaped; see [repr()](repr.md) |
+| `sys.getsizeof(s)`, `str.__sizeof__()` | O(1) | O(1) | Computed from stored lengths, without reading the characters |
+| `str.__getnewargs__()` | O(n) | O(n) | A one-tuple holding an exact `str` of the same n characters, copied even from a non-empty exact `s` |
 
 ## Copying Returns the Same String
 

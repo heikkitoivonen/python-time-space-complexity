@@ -13,8 +13,9 @@ elements and string characters, counting a shared reference once for every place
 registered functions plus the attributes `dir()` finds on a registered instance, `p` is the
 dotted segments in a method name, `h` is one method's docstring characters, and `t` is the
 docstring characters of every listed method plus the server documentation text. Method-name
-lookups are dictionary lookups and count as O(1). No bound includes the network round trip or
-the work the called method itself does.
+lookups are dictionary lookups and count as O(1), and so do the characters of a URI, a method
+name and a `DateTime`'s string. No bound includes the network round trip or the work the called
+method itself does.
 
 ## Complexity Reference
 
@@ -23,11 +24,12 @@ the work the called method itself does.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `xmlrpc.client.ServerProxy(uri, transport=None, encoding=None, verbose=False, allow_none=False, use_datetime=False, use_builtin_types=False, *, headers=(), context=None)` | O(1) | O(1) | Parses the URI and builds a transport; no connection is opened until the first call |
-| `proxy.name`, `proxy.name.sub` | O(1) | O(1) | Builds a callable stub for the remote name; sends nothing |
+| `proxy.name`, `proxy.name.sub`, `ServerProxy.__getattr__(name)` | O(1) | O(1) | Builds a new callable stub for the remote name; sends nothing, so `hasattr()` is true whether or not the server has the method |
 | `proxy.name(*args)` | O(n) | O(n) | One HTTP POST, plus its round trip: the whole request is marshalled, and the whole response parsed, before the call returns |
 | `ServerProxy.system.listMethods()`, `ServerProxy.system.methodSignature(name)`, `ServerProxy.system.methodHelp(name)` | O(n) | O(n) | Ordinary calls; `SimpleXMLRPCServer` answers them after `register_introspection_functions()`, and its side is priced under `SimpleXMLRPCDispatcher` |
-| `proxy('close')()`, `with ServerProxy(...) as proxy` | O(1) | O(1) | Closes the transport's connection |
-| `proxy('transport')` | O(1) | O(1) | The transport the proxy sends through |
+| `with ServerProxy(...) as proxy`, `ServerProxy.__enter__()`, `ServerProxy.__exit__()` | O(1) | O(1) | Enters as the proxy itself, opening nothing; leaving closes the transport's connection, also when the block raises. A later call opens a new one |
+| `proxy('close')`, `proxy('transport')`, `ServerProxy.__call__(attr)` | O(1) | O(1) | The function that closes the connection, so `proxy('close')()` does it, or the transport the proxy sends through; anything else raises `AttributeError`. `proxy.close()` calls a remote method named `close` |
+| `repr(proxy)`, `ServerProxy.__repr__()` | O(1) | O(1) | The host, path and query string each call goes to, with any `user:password@`; a URI that ends at the host gets the path `/RPC2` |
 | `xmlrpc.client.Transport`, `xmlrpc.client.SafeTransport` | O(1) | O(1) | Keep one HTTP (or HTTPS) connection and send the next call over it while the server leaves it open |
 
 ### MultiCall
@@ -35,9 +37,11 @@ the work the called method itself does.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `xmlrpc.client.MultiCall(server)` | O(1) | O(1) | Wraps a `ServerProxy` |
+| `multicall.name`, `MultiCall.__getattr__(name)` | O(1) | O(1) | Builds a stub; nothing is queued until it is called |
 | `multicall.name(*args)` | O(1) | O(1) | Queues the call locally; sends nothing |
-| `multicall()` | O(n) | O(n) | Sends all c queued calls as one `system.multicall` request: one round trip instead of c |
-| Iterating the result, `result[i]` | O(1) per result | O(1) | A call that failed raises `Fault` when its position is reached; the results before it are still returned |
+| `multicall()`, `MultiCall.__call__()` | O(n) | O(n) | Sends all c queued calls as one `system.multicall` request: one round trip instead of c. The queue is kept, so a second `multicall()` sends every call again |
+| `result[i]`, `MultiCallIterator.__getitem__(i)`, iterating the result | O(1) per result | O(1) | A call that failed raises `Fault` when its position is reached, which ends a loop; index the results after it. Each loop starts at the first result, and `len()` raises `TypeError` |
+| `repr(multicall)`, `MultiCall.__repr__()` | O(1) | O(1) | The class name and address, not the queued calls |
 
 ### dumps and loads
 
@@ -54,8 +58,12 @@ the work the called method itself does.
 | `Binary.data` | O(1) | O(1) | The stored `bytes` object |
 | `Binary.encode(out)` | O(b) | O(b) | Writes the base64 form to `out.write()` |
 | `Binary.decode(bytes)` | O(b) | O(b) | Base64-decodes into `data` |
+| `binary == other`, `Binary.__eq__(other)` | O(b) | O(1) | Compares the payload with another `Binary`, a `bytes` or a `bytearray`. A `Binary` is unhashable, so it cannot be a dictionary key or a set member |
+| `str(binary)`, `Binary.__str__()` | O(b) | O(b) | Decodes the payload as Latin-1, which never fails but garbles UTF-8 text beyond ASCII |
 | `xmlrpc.client.DateTime(value=0)` | O(1) | O(1) | Stores a `YYYYMMDDTHH:MM:SS` string; the default `0` means the current local time |
 | `DateTime.decode(string)`, `DateTime.encode(out)` | O(1) | O(1) | Replace or write that string |
+| `stamp == other`, `DateTime.__eq__(other)`, `stamp < other`, `DateTime.__lt__(other)`, `DateTime.__le__(other)`, `DateTime.__gt__(other)`, `DateTime.__ge__(other)` | O(1) | O(1) | `other` can be a `DateTime`, a string, a `datetime`, whose microseconds and time zone are ignored, or a `date`, taken as its midnight. With a number, a tuple or `None`, `==` is `False` and ordering raises `TypeError`. A `DateTime` is unhashable |
+| `str(stamp)`, `DateTime.__str__()`, `repr(stamp)`, `DateTime.__repr__()` | O(1) | O(1) | `str()` is the stored string itself |
 
 ### Constants and exceptions
 
@@ -65,12 +73,15 @@ the work the called method itself does.
 | `xmlrpc.client.ProtocolError`, `ProtocolError.url`, `ProtocolError.errcode`, `ProtocolError.errmsg`, `ProtocolError.headers` | O(1) | O(1) | Raised for an HTTP status other than 200 |
 | `xmlrpc.client.MAXINT`, `xmlrpc.client.MININT` | O(1) | O(1) | Marshalling an `int` outside them raises `OverflowError` |
 | `xmlrpc.client.Error`, `xmlrpc.client.ResponseError` | O(1) | O(1) | The base class, and what `loads()` raises for XML with no XML-RPC params, fault or method name in it |
+| `repr(error)`, `Fault.__repr__()`, `ProtocolError.__repr__()` | O(m) | O(m) | m = the characters in the text, which shows the fault string, or the URL and `errmsg`, in full. The URL keeps any `user:password@` from the proxy's URI |
+| `str(error)`, `Error.__str__()`, `Fault.__str__()`, `ProtocolError.__str__()`, `ResponseError.__str__()` | O(m) | O(m) | The same text as `repr(error)`, not the message alone |
 
 ### SimpleXMLRPCServer
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `xmlrpc.server.SimpleXMLRPCServer(addr, requestHandler=SimpleXMLRPCRequestHandler, logRequests=True, allow_none=False, encoding=None, bind_and_activate=True, use_builtin_types=False)` | O(1) | O(1) | Binds and listens; serves one request at a time |
+| `with SimpleXMLRPCServer(...) as server`, `SimpleXMLRPCServer.__enter__()`, `SimpleXMLRPCServer.__exit__()` | O(1) | O(1) | Enters as the server itself and serves nothing; leaving calls `server_close()`, which closes the listening socket, and not `shutdown()`. [socketserver](socketserver.md) prices what `ThreadingMixIn` adds to it |
 | `SimpleXMLRPCServer.register_function(function=None, name=None)` | O(1) | O(1) | One dictionary entry; also usable as a decorator |
 | `SimpleXMLRPCServer.register_instance(instance, allow_dotted_names=False)` | O(1) | O(1) | Replaces any earlier instance; names are looked up on it at call time |
 | `SimpleXMLRPCServer.register_introspection_functions()` | O(1) | O(1) | Adds `system.listMethods`, `system.methodSignature` and `system.methodHelp` |
@@ -111,6 +122,7 @@ both inherit them.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `xmlrpc.server.DocXMLRPCServer(addr, requestHandler=DocXMLRPCRequestHandler, ...)`, `xmlrpc.server.DocXMLRPCRequestHandler` | O(1) | O(1) | A `SimpleXMLRPCServer` that also answers GET with an HTML page |
+| `with DocXMLRPCServer(...) as server`, `DocXMLRPCServer.__enter__()`, `DocXMLRPCServer.__exit__()` | O(1) | O(1) | As on `SimpleXMLRPCServer` |
 | `xmlrpc.server.DocCGIXMLRPCRequestHandler()` | O(1) | O(1) | The CGI equivalent |
 | `DocXMLRPCServer.set_server_title(server_title)`, `DocXMLRPCServer.set_server_name(server_name)`, `DocXMLRPCServer.set_server_documentation(server_documentation)` | O(1) | O(1) | Stored for the next page |
 | `DocCGIXMLRPCRequestHandler.set_server_title(server_title)`, `DocCGIXMLRPCRequestHandler.set_server_name(server_name)`, `DocCGIXMLRPCRequestHandler.set_server_documentation(server_documentation)` | O(1) | O(1) | Stored for the next page |
@@ -120,7 +132,7 @@ both inherit them.
 
 ### One Round Trip per Call
 
-Attribute access on a proxy costs nothing; the call is what sends. Each call marshals its
+Attribute access on a proxy sends nothing; the call is what sends. Each call marshals its
 arguments, waits for the server, and parses the complete response, so c calls are c round trips.
 A `MultiCall` queues them and sends one request.
 
@@ -301,6 +313,7 @@ assert raw == payload
 moment = datetime.datetime(2024, 5, 17, 12, 30, 0)
 stamp = DateTime(moment)  # O(1)
 assert stamp.value == '20240517T12:30:00'
+assert stamp == moment and stamp < '20250101T00:00:00'  # O(1)
 (back,), _ = loads(dumps((stamp,)), use_builtin_types=True)
 assert back == moment
 ```

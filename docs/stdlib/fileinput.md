@@ -24,16 +24,21 @@ in-place edit writes back. Opening, closing and renaming a file are priced at O(
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `fileinput.FileInput(files=None, inplace=False, backup='', *, mode='r', openhook=None, encoding=None, errors=None)` | O(f) | O(f) | Copies the file list; opens nothing yet. `files=None` reads the names in `sys.argv[1:]`, and `'-'` or an empty list means standard input |
-| Iterating a `FileInput`, `FileInput.readline()` | O(B + f²) total | O(L + f) | One line held at a time. Each move to the next file copies the remaining file list, which is the f² term; `readline()` returns `''`, or `b''` in binary mode, at the end instead of raising `StopIteration` |
+| `iter(lines)`, `FileInput.__iter__()` | O(1) | O(1) | Returns the `FileInput` itself and opens nothing, so a second loop resumes where the first stopped |
+| `next(lines)`, `FileInput.__next__()`, `FileInput.readline()` | O(L + e·f) | O(L + f) | e = names this call takes from the file list: 0 inside a file, 1 for the first line of the next one, and one more for each empty file it skips; each copies the rest of the list. At the end `next()` raises `StopIteration` and `readline()` returns `''`, or `b''` in binary mode |
+| Iterating a `FileInput` | O(B + f²) total | O(L + f) | One line held at a time; the file-list copies are the f² term |
 | `FileInput.filename()`, `FileInput.lineno()`, `FileInput.filelineno()`, `FileInput.fileno()`, `FileInput.isfirstline()`, `FileInput.isstdin()` | O(1) | O(1) | Stored counters and flags; `fileno()` is -1 when no file is open |
 | `FileInput.nextfile()` | O(1) | O(1) | No further lines are read from the current file, and the skipped ones do not count towards `lineno()` |
-| `FileInput.close()`, leaving `with FileInput(...)` | O(1) | O(1) | Closes the current file and empties the file list |
+| `with lines`, `FileInput.__enter__()` | O(1) | O(1) | Returns the `FileInput` itself; opens nothing yet |
+| `FileInput.close()`, leaving `with lines`, `FileInput.__exit__()` | O(1) | O(1) | Closes the current file and empties the file list; leaving `with` does not suppress an exception |
+| Dropping the last reference, `FileInput.__del__()` | O(1) | O(1) | Closes it as `close()` does; the module keeps a reference of its own to the instance `fileinput.input()` returns |
+| `fileinput.FileInput[str]`, `FileInput.__class_getitem__()` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
 
 ### In-place editing and open hooks
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| Iterating with `inplace=True` | O(B + W + f²) total | O(L + f) | Each file is renamed to its backup name, read from there, and rewritten through `print()`; the backup is deleted when the file is finished unless `backup` names an extension |
+| Iterating with `inplace=True` | O(B + W + f²) total | O(L + f) | Each file is renamed to its backup name, read from there, and rewritten through `print()` in text mode; the backup is deleted when the file is finished unless `backup` names an extension |
 | `fileinput.hook_encoded(encoding, errors=None)` | O(1) | O(1) | Returns an opener; each file then opens with that encoding |
 | `fileinput.hook_compressed(filename, mode, *, encoding=None, errors=None)` | O(1) | O(1) | Opens `.gz` and `.bz2` files through `gzip` and `bz2`, anything else with `open()`; decompression happens as lines are read, inside the O(B) |
 
@@ -144,10 +149,10 @@ with tempfile.TemporaryDirectory() as tmp:
 
 ## In-Place Editing
 
-With `inplace=True`, each file is renamed to a backup, read from there, and rewritten with
-whatever the loop prints, since standard output points at the new file while it is open. Reading
-and writing are both streamed, so memory still follows the longest line. Opening hooks cannot be
-combined with `inplace=True`.
+With `inplace=True` in text mode, each named file is renamed to a backup, read from there, and
+rewritten with whatever the loop prints, since standard output points at the new file while it is
+open. Reading and writing are both streamed, so memory still follows the longest line. Opening hooks
+cannot be combined with `inplace=True`.
 
 ```python
 import fileinput
@@ -196,6 +201,35 @@ with tempfile.TemporaryDirectory() as tmp:
 
     assert data.read_text(encoding='utf-8') == '1\n'  # lines 2 and 3 are gone
     assert os.listdir(tmp) == ['data.txt']  # and so is the backup
+```
+
+### Stopping Early
+
+Closing ends an in-place edit where it stands: standard output is restored, the current file keeps
+only what was written, and later files are not edited. Leaving `with` closes, and so does
+dropping the last reference to a `FileInput`. After a `break` from a bare
+`for line in fileinput.input(...)` neither happens, because the module still holds the instance:
+`print()` goes on writing into the file until `fileinput.close()`.
+
+```python
+import fileinput
+import pathlib
+import tempfile
+
+with tempfile.TemporaryDirectory() as tmp:
+    first = pathlib.Path(tmp, 'first.txt')
+    second = pathlib.Path(tmp, 'second.txt')
+    first.write_text('1\n2\n3\n', encoding='utf-8')
+    second.write_text('4\n', encoding='utf-8')
+
+    for line in fileinput.input([first, second], inplace=True, encoding='utf-8'):
+        print(line, end='')
+        break
+    print('done')  # not on the terminal: the edit is still open
+    fileinput.close()  # O(1) - restores standard output
+
+    assert first.read_text(encoding='utf-8') == '1\ndone\n'  # lines 2 and 3 are gone
+    assert second.read_text(encoding='utf-8') == '4\n'  # never reached
 ```
 
 ## Encodings and Compressed Input
@@ -281,6 +315,7 @@ with tempfile.TemporaryDirectory() as tmp:
 - Use `nextfile()` to stop reading a file early; no further lines are read from it
 - Pass `encoding=` explicitly, or text mode decodes with the locale encoding
 - Give `inplace=True` a `backup` extension unless losing the file on an error is acceptable
+- Edit in place inside `with`, so standard output is restored however the loop ends
 - Use one `FileInput` per stream when you need two at once; the module-level functions share a
   single global instance
 

@@ -10,7 +10,13 @@ on the same buffer. An exact tuple, str or bytes returns itself for a full
 slice. List assignment and deletion go through list_ass_slice. slicehash was
 added in v3.12.0 and `slice.__class_getitem__` in 3.15; PySlice_New,
 slice_indices and slice_richcompare do the same work in the v3.11.14,
-v3.12.12, v3.13.11, v3.14.2 and v3.15.0rc3 tags.
+v3.12.12, v3.13.11, v3.14.2 and v3.15.0rc3 tags. slice_richcompare returns
+NotImplemented unless both operands are slices, answers a slice compared with
+itself at once, and otherwise compares two packed 3-tuples; slice_repr
+formats the three parts with %R, and slice_reduce returns
+`(type, (start, stop, step))` with the parts themselves, unchanged from
+v3.11.0 to v3.15.0. slice sets tp_getattro to PyObject_GenericGetAttr,
+which shows up as its own `__getattribute__` on 3.11-3.13 only.
 
 Behaviour is settled by observation: identity, a recording `__getitem__`, a
 counting generator and clamping results. The bounds on `indices()` and on
@@ -28,8 +34,24 @@ Measurement scope:
   10**18 costs under x3 a length of 10.
 * comparison: over 25 pairs of int-part slices, == and < agree with their
   tuples, and a None part against an int raises TypeError as a tuple does. From
-  3.12, equal slices hash equal and an unhashable part raises TypeError;
-  before 3.12 hashing any slice raises TypeError.
+  3.12, equal slices hash equal, `hash()` and `slice.__hash__` each call
+  every part's `__hash__` once, in order, and an unhashable part raises
+  TypeError;
+  before 3.12 hashing any slice raises TypeError, as `slice.__hash__` is
+  None. Each of the six comparison dunders, called directly, agrees with the
+  tuple comparison over the same 25 pairs, and returns NotImplemented for a
+  tuple of the same parts and for an int, and for both `==` is False and `<`
+  raises.
+  `slice(1, None) < slice(2, 5)` is True without comparing None with 5.
+* object protocol: `repr()` and `str()` are `slice(start, stop, step)`, calling
+  a recording part's `__repr__` once for each; `__reduce__()` returns all
+  three parts by identity and pickles round trip; `copy.copy()` returns the slice itself and
+  `copy.deepcopy()` a new slice whose list part, and a list nested in it,
+  are new lists;
+  `slice.__getattribute__` reads the stored part, and is in `vars(slice)`
+  exactly on 3.11-3.13. From 3.15 `slice[int]` is a
+  `types.GenericAlias` of slice that still accepts a float part; before 3.15
+  subscripting slice raises TypeError.
 * copying: on a 1,000,000-item list, tuple, str, bytes and bytearray, a
   10-item slice costs under x5 what it costs on a 1,000-item sequence; on a
   list and a str of 2,000,000 items, slicing 1,000,000 costs x10-x1,000
@@ -63,8 +85,10 @@ Not settled here:
   claim and is not varied here.
 * Index arithmetic on ints wider than a machine word is not priced: the page
   treats indices as machine-size, and huge ints are not varied.
-* The cost of comparing or hashing a slice whose parts are not ints or None
-  is the parts' own; the page's cost model excludes it.
+* The cost of comparing, hashing, printing or deep-copying a slice whose
+  parts are not ints or None is the parts' own; the page's cost model
+  excludes it. The O(1) of `repr()`, `__reduce__()`, attribute reads and
+  `slice[T]` follows from that model and the C source and is not timed.
 * Not varied in the timings: element types (ints, one-byte characters), steps
   other than 1, 10 and 1,000, and the items selected from a tuple, bytes or
   bytearray (only list and str vary k). Sequence subclasses are checked only
@@ -73,12 +97,16 @@ Not settled here:
 
 from __future__ import annotations
 
+import copy
+import operator
 import pathlib
+import pickle
 import re
 import subprocess
 import sys
 import textwrap
 import time
+import types
 from collections.abc import Callable, Iterator
 from itertools import islice
 from typing import Any
@@ -86,7 +114,7 @@ from typing import Any
 import pytest
 
 PAGE = pathlib.Path(__file__).parent.parent / "docs" / "builtins" / "slice.md"
-EXPECTED_BLOCKS = 8
+EXPECTED_BLOCKS = 9
 
 
 def best_ns(func: Callable[[], Any], repeats: int = 7, inner: int = 1) -> float:
@@ -199,6 +227,31 @@ class TestComparisonAndHashing:
                 assert (left < right) == (a < b), (a, b)
                 assert (left == right) == (a == b), (a, b)
 
+    @pytest.mark.parametrize(
+        "op", [operator.eq, operator.ne, operator.lt, operator.le, operator.gt, operator.ge]
+    )
+    def test_each_dunder_follows_the_tuple(self, op: Callable[[Any, Any], Any]) -> None:
+        dunder = getattr(slice, f"__{op.__name__}__")
+        parts: list[Any] = [(1, 2, 1), (1, 3, 1), (0, 9, 2), (1, 2, 3), (2, 0, -1)]
+        for a in parts:
+            for b in parts:
+                assert dunder(slice(*a), slice(*b)) == op(a, b), (op, a, b)
+
+    @pytest.mark.parametrize("name", ["eq", "ne", "lt", "le", "gt", "ge"])
+    def test_a_non_slice_gets_not_implemented(self, name: str) -> None:
+        dunder = getattr(slice, f"__{name}__")
+        s = slice(1)
+        assert dunder(s, (None, 1, None)) is NotImplemented
+        assert dunder(s, 5) is NotImplemented
+
+    @pytest.mark.parametrize("other", [(None, 1, None), 5], ids=["tuple", "int"])
+    def test_a_tuple_or_an_int_is_not_equal(self, other: Any) -> None:
+        s: Any = slice(1)
+        assert s != other
+        assert not s == other
+        with pytest.raises(TypeError, match="not supported"):
+            _ = s < other
+
     def test_ordering_mixed_parts_raises_as_a_tuple_does(self) -> None:
         left: Any = slice(1, 2, None)
         right: Any = slice(1, 2, 3)
@@ -206,6 +259,12 @@ class TestComparisonAndHashing:
             _ = left < right
         with pytest.raises(TypeError, match="not supported"):
             _ = (1, 2, None) < (1, 2, 3)  # type: ignore[operator]
+
+    def test_the_first_differing_part_decides(self) -> None:
+        left: Any = slice(1, None)
+        right: Any = slice(2, 5)
+        assert left < right  # None against 5 is never compared
+        assert not right <= left
 
     @pytest.mark.skipif(sys.version_info < (3, 12), reason="version: slices hash from 3.12")
     def test_equal_slices_hash_equal(self) -> None:
@@ -218,10 +277,107 @@ class TestComparisonAndHashing:
         with pytest.raises(TypeError, match="unhashable"):
             hash(slice([], 1))
 
+    @pytest.mark.skipif(sys.version_info < (3, 12), reason="version: slices hash from 3.12")
+    def test_hashing_hashes_each_part_once(self) -> None:
+        calls: list[str] = []
+
+        class Part:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            def __hash__(self) -> int:
+                calls.append(self.name)
+                return 7
+
+        s = slice(Part("start"), Part("stop"), Part("step"))
+        slice_hash: Any = slice.__hash__  # None in the stubs for 3.11
+        first = hash(s)
+        assert calls == ["start", "stop", "step"]
+        calls.clear()
+        assert slice_hash(s) == first
+        assert calls == ["start", "stop", "step"]
+
     @pytest.mark.skipif(sys.version_info >= (3, 12), reason="version: slices hash from 3.12")
     def test_slices_do_not_hash_before_3_12(self) -> None:
+        assert slice.__hash__ is None
         with pytest.raises(TypeError, match="unhashable"):
             hash(slice(0, 10))
+
+
+class TestObjectProtocol:
+    """`repr()`, `__reduce__()` and attribute reads use the three parts as
+    stored; `copy.copy()` returns the slice and `copy.deepcopy()` copies the
+    parts; from 3.15 `slice[T]` is a GenericAlias."""
+
+    def test_repr_shows_each_part_by_its_repr(self) -> None:
+        calls: list[int] = []
+
+        class Part:
+            def __repr__(self) -> str:
+                calls.append(1)
+                return "P"
+
+        s = slice(1, Part(), None)
+        assert repr(s) == "slice(1, P, None)"
+        assert calls == [1]
+        calls.clear()
+        assert str(s) == "slice(1, P, None)"
+        assert calls == [1]
+        assert slice.__repr__(slice(2)) == "slice(None, 2, None)"
+
+    def test_reduce_holds_the_parts_themselves(self) -> None:
+        start, stop, step = ["a"], object(), object()
+        s = slice(start, stop, step)
+
+        cls, args = s.__reduce__()
+        assert cls is slice
+        assert args[0] is start and args[1] is stop and args[2] is step
+
+    def test_a_slice_pickles_as_its_parts(self) -> None:
+        s = slice(1, ["x"], -1)
+        assert pickle.loads(pickle.dumps(s)) == s
+
+    def test_copy_returns_it_and_deepcopy_copies_the_parts(self) -> None:
+        s = slice(["a"], None)
+        assert copy.copy(s) is s
+
+        deep = copy.deepcopy(s)
+        assert deep is not s and deep == s
+        assert deep.start is not s.start
+
+        nested = slice([["a"]], None)
+        deep_nested = copy.deepcopy(nested)
+        assert deep_nested.start == [["a"]]
+        assert deep_nested.start is not nested.start
+        assert deep_nested.start[0] is not nested.start[0]
+
+    def test_getattribute_reads_the_stored_part(self) -> None:
+        start = ["a"]
+        s = slice(start, 2)
+        assert slice.__getattribute__(s, "start") is start
+        with pytest.raises(AttributeError):
+            slice.__getattribute__(s, "missing")
+
+    def test_slice_defines_getattribute_on_3_11_to_3_13(self) -> None:
+        assert ("__getattribute__" in vars(slice)) == (sys.version_info < (3, 14))
+
+    @pytest.mark.skipif(
+        sys.version_info < (3, 15), reason="version: slice.__class_getitem__ is 3.15+"
+    )
+    def test_subscripting_slice_is_a_generic_alias(self) -> None:
+        alias: Any = slice[int]
+        assert isinstance(alias, types.GenericAlias)
+        assert alias.__origin__ is slice and alias.__args__ == (int,)
+        assert slice.__class_getitem__(int) == alias  # pyright: ignore[reportAttributeAccessIssue]
+        made: Any = slice[int](1.5)
+        assert made.stop == 1.5  # nothing checks the parts
+
+    @pytest.mark.skipif(
+        sys.version_info >= (3, 15), reason="version: slice.__class_getitem__ is 3.15+"
+    )
+    def test_slice_is_not_subscriptable_before_3_15(self) -> None:
+        with pytest.raises(TypeError, match="not subscriptable"):
+            slice[int]  # noqa: B018
 
 
 class TestCopyingFollowsTheSelection:

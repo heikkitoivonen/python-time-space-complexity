@@ -1,5 +1,5 @@
 ---
-source_sha: e5d540424cf900e9f6a380860ebd4036e31f6ee63640234552e2d102a7e0b262
+source_sha: 680014ead4465d617d5b793ec63e73930657dfc9e67092960ddb1c7e7851b912
 translated: machine
 ---
 
@@ -15,10 +15,10 @@ translated: machine
 
 | 操作 | 時間 | 空間 | 備考 |
 |-----------|------|-------|-------|
-| `len(l)` | O(1) | O(1) | 長さはリストに格納されており、数え直さない |
-| `l[k]` | O(1) | O(1) | 添字による直接アクセス |
-| `l[k] = x` | O(1) | O(1) | 1 つのスロットを置き換える |
-| `del l[k]` | O(n-k) | O(1) | k より後ろの要素を 1 つ左へずらす |
+| `len(l)`, `list.__len__()` | O(1) | O(1) | 長さはリストに格納されており、数え直さない |
+| `l[k]`, `list.__getitem__(k)` | O(1) | O(1) | 添字による直接アクセス |
+| `l[k] = x`, `list.__setitem__(k, x)` | O(1) | O(1) | 1 つのスロットを置き換える |
+| `del l[k]`, `list.__delitem__(k)` | O(n-k) | O(1) | k より後ろの要素を 1 つ左へずらす |
 | `l.append(x)` | 償却 O(1) | 償却 O(1) | |
 | `l.insert(0, x)` | O(n) | 償却 O(1) | すべての要素が 1 つ右へ移動する |
 | `l.insert(k, x)` | 償却 O(n-k) | 償却 O(1) | 添字 k 以降の要素を 1 つ右へずらす |
@@ -33,21 +33,30 @@ translated: machine
 | `l.reverse()` | O(n) | O(1) | その場で反転する |
 | `l.copy()` | O(n) | O(n) | 浅いコピー |
 | `l.extend(t)` | 償却 O(len(t)) | O(len(t)) | これに t の反復コストが加わる |
-| `l += t` | 償却 O(len(t)) | O(len(t)) | `l.extend(t)` と同じ。リストは同じオブジェクトのまま |
-| `l[i:j]`（スライス） | O(j-i) | O(j-i) | ステップ付きでは O(m) |
-| `l[i:j] = t` | len(t) == j-i なら O(j-i)、それ以外は償却 O(n-i+len(t)) | O(j-i+len(t)) | 長さが等しければその場で上書きする。そうでなければ j 以降がすべて移動する |
+| `l += t`, `list.__iadd__(t)` | 償却 O(len(t)) | O(len(t)) | `l.extend(t)` と同じ。リストは同じオブジェクトのまま |
+| `l[i:j]`（スライス）, `list.__getitem__(slice)` | O(j-i) | O(j-i) | ステップ付きでは O(m) |
+| `l[i:j] = t`, `list.__setitem__(slice, t)` | len(t) == j-i なら O(j-i)、それ以外は償却 O(n-i+len(t)) | O(j-i+len(t)) | 長さが等しければその場で上書きする。そうでなければ j 以降がすべて移動する |
 | `l[i:j:s] = t`（s ≠ 1） | O(m) | O(m) | t はちょうど m 個の要素を持たなければならないので、何も移動しない |
-| `del l[i:j]` | O(n-i) | O(j-i) | j 以降がすべて左へ移動する |
+| `del l[i:j]`, `list.__delitem__(slice)` | O(n-i) | O(j-i) | j 以降がすべて左へ移動する |
 | `del l[i:j:s]` | O(n-i) | O(m) | i 以降がすべて詰められる |
-| `l1 + l2`（連結） | O(len(l1)+len(l2)) | O(len(l1)+len(l2)) | 新しいリスト |
-| `l * k`（繰り返し） | O(nk) | O(nk) | n·k 個の参照を持つ新しいリスト。k ≤ 0 なら空のリスト |
-| `l *= k` | O(nk) | O(nk) | その場で行う。k ≤ 0 ならリストを O(n) で空にする |
-| `l1 == l2` | O(n) | O(1) | 長さが異なれば O(1)。そうでなければ最初の等しくない組で止まる |
-| `l1 < l2`, `<=`, `>`, `>=` | O(min(len(l1), len(l2))) | O(1) | 最初の等しくない組で止まる |
+| `l1 + l2`（連結）, `list.__add__(l2)` | O(len(l1)+len(l2)) | O(len(l1)+len(l2)) | 新しいリスト |
+| `l * k`, `k * l`（繰り返し）, `list.__mul__(k)`, `list.__rmul__(k)` | O(nk) | O(nk) | n·k 個の参照を持つ新しいリスト。k ≤ 0 なら空のリスト |
+| `l *= k`, `list.__imul__(k)` | O(nk) | O(nk) | その場で行う。k ≤ 0 ならリストを O(n) で空にする |
+| `l1 == l2`, `l1 != l2`, `list.__eq__(l2)`, `list.__ne__(l2)` | O(n) | O(1) | 長さが異なれば O(1)。そうでなければ最初の等しくない組で止まる |
+| `l1 < l2`, `<=`, `>`, `>=`, `list.__lt__(l2)`, `list.__le__(l2)`, `list.__gt__(l2)`, `list.__ge__(l2)` | O(min(len(l1), len(l2))) | O(1) | 最初の等しくない組で止まる。6 つの比較の特殊メソッドはいずれも、もう一方のオペランドがリストでなければ O(1) で `NotImplemented` を返す |
 | `for x in l`（反復） | O(n) | O(1) | 1 ステップあたり O(1) |
-| `reversed(l)` | O(1) | O(1) | 遅延イテレータ。走査すると O(n) |
-| `x in l`（メンバーシップ） | O(n) | O(1) | 線形探索 |
+| `iter(l)`, `reversed(l)`, `list.__iter__()`, `list.__reversed__()` | O(1) | O(1) | 遅延イテレータ。走査すると O(n) |
+| `x in l`（メンバーシップ）, `list.__contains__(x)` | O(n) | O(1) | 線形探索 |
 | `min(l)`, `max(l)` | O(n) | O(1) | 比較は n-1 回 |
+
+### オブジェクトプロトコル
+
+| 操作 | 時間 | 空間 | 備考 |
+|-----------|------|-------|-------|
+| `l.name`, `list.__getattribute__(name)` | O(1) | O(1) | |
+| `repr(l)`, `str(l)`, `list.__repr__()` | O(w) | O(w) | w = 結果の長さ。加えて各要素の `repr()` |
+| `sys.getsizeof(l)`, `list.__sizeof__()` | O(1) | O(1) | 数えるのは確保済みのスロットで、拡張用に予約された分も含む。要素は含まない |
+| `list[int]`, `list.__class_getitem__(item)` | O(1) | O(1) | 型アノテーション用の `types.GenericAlias` |
 
 ## 末尾での拡張
 

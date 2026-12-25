@@ -9,9 +9,13 @@ not is a copy, and the page marks where one happens.
 `n` is the bytes of the C object an operation creates, copies or reads - a buffer, array,
 structure, slice or NUL-terminated string - and an array's element count is proportional to it.
 `f` is the fields in a `Structure` or `Union`'s `_fields_`, `a` is the arguments of one foreign
-call or prototype, and `d` is the shared libraries loaded in the process. The work inside the C
-function a call reaches, and the dynamic loader's work in `dlopen()` and symbol lookup, belong to
-the library and the platform: every bound here is the part `ctypes` adds.
+call or prototype, and `d` is the shared libraries loaded in the process. Names - of libraries,
+symbols, types and fields - count as O(1). Wherever a `c_char_p` or `c_wchar_p` is read - `.value`,
+a field, an element, `ptr[i]`, a call's result, a callback's argument - its string is converted to
+`bytes` or `str`, and wherever a `str` is stored as `c_wchar_p` it is converted into a new buffer:
+either is O(n) in that string. The work inside the C function a call reaches, and the dynamic
+loader's work in `dlopen()` and symbol lookup, belong to the library and the platform: every bound
+here is the part `ctypes` adds.
 
 ## Complexity Reference
 
@@ -23,9 +27,12 @@ the library and the platform: every bound here is the part `ctypes` adds.
 | `ctypes.PyDLL(name, ...)` | O(1) | O(1) | A `CDLL` whose functions keep the GIL and raise a pending Python exception after the call |
 | `ctypes.pythonapi` | O(1) | O(1) | A `PyDLL` over the interpreter's C API, opened at import |
 | `ctypes.LibraryLoader(dlltype)` | O(1) | O(1) | |
-| `ctypes.cdll.<name>`, `ctypes.pydll.<name>` | O(1) | O(1) | The first access loads the library and caches it on the loader; later ones return the same object |
+| `ctypes.cdll.<name>`, `ctypes.pydll.<name>`, `LibraryLoader.__getattr__()` | O(1) | O(1) | The first access loads the library and caches it on the loader; later ones return the same object |
+| `ctypes.cdll['name']`, `LibraryLoader.__getitem__()` | O(1) | O(1) | Attribute access under another spelling, sharing its cache, for names such as `'libc.so.6'` that are not identifiers |
+| `ctypes.LibraryLoader[CDLL]`, `LibraryLoader.__class_getitem__()` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
 | `LibraryLoader.LoadLibrary(name)` | O(1) | O(1) | Loads a new library object on every call; nothing is cached |
 | `CDLL._handle`, `CDLL._name` | O(1) | O(1) | The loader's handle and the name it was given |
+| `repr(lib)`, `CDLL.__repr__()` | O(1) | O(1) | The name and the handle |
 | `ctypes.DEFAULT_MODE`, `ctypes.RTLD_GLOBAL`, `ctypes.RTLD_LOCAL` | O(1) | O(1) | `dlopen()` mode flags |
 | `ctypes.util.find_library(name)` | O(t) | O(t) | t = output of the programs it runs (`ldconfig -p` on Linux, then the compiler and linker if that fails); every call runs them again |
 | `ctypes.util.dllist()` | O(d) | O(d) | Python 3.14+, where the platform can enumerate loaded libraries |
@@ -34,15 +41,17 @@ the library and the platform: every bound here is the part `ctypes` adds.
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `lib.name` | O(1) | O(1) | The first access looks the symbol up and caches the function on the library; later ones are an attribute read |
-| `lib['name']` | O(1) | O(1) | Looks the symbol up and builds a new function object on every access |
-| Calling a foreign function | O(a + n) | O(a + n) | Converts each argument and the result, plus the C function's own cost. n = the bytes of any structure passed or returned by value, or of a `str` converted for a `c_wchar_p`; scalars and pointers are O(1) each. `CDLL` functions release the GIL while C runs |
+| `lib.name`, `CDLL.__getattr__()` | O(1) | O(1) | The first access looks the symbol up and caches the function on the library; later ones are an attribute read |
+| `lib['name']`, `CDLL.__getitem__()` | O(1) | O(1) | Looks the symbol up and builds a new function object on every access |
+| `func(*args)`, `_CFuncPtr.__call__()` | O(a + n) | O(a + n) | Converts each argument and the result, plus the C function's own cost. n = the bytes of any structure passed or returned by value, of a `str` argument, of a `c_char_p` or `c_wchar_p` result, and of each output parameter the call creates; other scalars and pointers are O(1) each. `CDLL` functions release the GIL while C runs |
 | `_CFuncPtr.argtypes` | O(a) | O(a) | Setting it checks every type; each type's `from_param()` then runs on its argument at every call |
 | `_CFuncPtr.restype` | O(1) | O(1) | Converts the C return value; `None` means `void` |
 | `_CFuncPtr.errcheck` | O(1) | O(1) | Called once per call with the result, the function and the arguments; its own cost is added to every call |
+| `bool(func)`, `_CFuncPtr.__bool__()` | O(1) | O(1) | False for a NULL function pointer |
+| `repr(func)`, `_CFuncPtr.__repr__()` | O(1) | O(1) | The type and the Python object's address, not the C function's name or address |
 | `ctypes.CFUNCTYPE(restype, *argtypes, use_errno=False, use_last_error=False)` | O(a) | O(a) | Cached by result type, argument types and flags: the same signature returns the same class |
 | `ctypes.PYFUNCTYPE(restype, *argtypes)` | O(a) | O(a) | Builds a new class on every call |
-| `prototype(callable)` | O(a) | O(a) | A C function pointer that calls back into Python; each call from C costs one Python call plus O(a) conversion |
+| `prototype(callable)` | O(a) | O(a) | A C function pointer that calls back into Python; each call from C costs one Python call plus O(a + n) conversion, n counting structures passed by value and strings |
 | `ctypes.ArgumentError` | O(1) | O(1) | Raised when an argument cannot be converted |
 
 ### Simple types
@@ -58,6 +67,13 @@ the library and the platform: every bound here is the part `ctypes` adds.
 | `c_char_p.value`, `c_wchar_p.value` | O(n) | O(n) | Reads up to the NUL and builds a new `bytes` or `str` |
 | `ctypes.py_object(obj)` | O(1) | O(1) | Holds a reference; `.value` is the same object |
 | `_SimpleCData.value`, `_SimpleCData._type_` | O(1) | O(1) | The value, and the `struct`-style type code |
+| `repr(obj)`, `_SimpleCData.__repr__()` | O(1) | O(1) | Shows the value; a subclass of `c_int` or another simple type shows its type and address instead |
+| `repr(c_char_p(value))`, `c_char_p.__repr__()`, `c_wchar_p.__repr__()` | O(1) | O(1) | Shows the address, not the string, so the string is not read |
+| `repr(py_object(obj))`, `py_object.__repr__()` | O(r) | O(r) | r = the length of `repr(obj)`, plus the cost of that call; `py_object(<NULL>)` when it holds nothing |
+| `ctypes.py_object[int]`, `py_object.__class_getitem__()` | O(1) | O(1) | Python 3.14+; a `types.GenericAlias` for type annotations |
+| `bool(obj)`, `_SimpleCData.__bool__()` | O(1) | O(1) | True when any byte of the value is nonzero, so `c_double(-0.0)` is true, and a `c_char_p` is true whenever it is not NULL, even at `b""` |
+| `_SimpleCData.__ctypes_from_outparam__()` | O(1) | O(1) | What a call returns for an output parameter of a simple type: its `.value`, O(n) for `c_char_p` and `c_wchar_p`, or, for a subclass of a simple type, the object itself |
+| `c_short.__ctype_be__`, `c_ushort.__ctype_be__`, `c_int.__ctype_be__`, `c_uint.__ctype_be__`, `c_long.__ctype_be__`, `c_ulong.__ctype_be__`, `c_longlong.__ctype_be__`, `c_ulonglong.__ctype_be__`, `c_float.__ctype_be__`, `c_double.__ctype_be__`, `c_bool.__ctype_be__`, `c_float_complex.__ctype_be__`, `c_double_complex.__ctype_be__`, and each one's `__ctype_le__` | O(1) | O(1) | The type in big- and little-endian byte order: one is the type itself, the other a byte-swapped copy of it that the endian structures give such a field. `c_bool` has them from 3.14; before, a `c_bool` field in a structure of the non-native byte order raises `TypeError` |
 
 ### Arrays and buffers
 
@@ -66,8 +82,12 @@ the library and the platform: every bound here is the part `ctypes` adds.
 | `ctypes.c_int * length`, `ctypes.ARRAY(type, length)` | O(1) | O(1) | The array type is cached per item type and length, whatever the length |
 | `ctypes.Array`, `Array._length_`, `Array._type_` | O(1) | O(1) | Base class, element count and element type |
 | `ArrayType()`, `ArrayType(*items)` | O(n) | O(n) | Zero-filled; initializers are stored one by one |
-| `array[i]`, `array[i] = value` | O(1) | O(1) | A structure or array element is read as a view sharing the array's memory, and assigned by copying its n bytes |
+| `array[i]`, `array[i] = value`, `Array.__getitem__()`, `Array.__setitem__()` | O(1) | O(1) | A structure or array element is read as a view sharing the array's memory, and assigned by copying its n bytes |
 | `array[i:j]` | O(n) | O(n) | n = the bytes read; a list, or `bytes` or `str` for a character array |
+| `array[i:j] = values` | O(n) | O(1) | n = the bytes written; `values` must have the slice's length, or `ValueError`. O(n) space where the elements keep what they are given alive, as `c_char_p` elements given `bytes` do |
+| `del array[i]`, `Array.__delitem__()` | O(1) | O(1) | Raises `TypeError`: an array's length is fixed |
+| `len(array)`, `Array.__len__()` | O(1) | O(1) | `_length_` |
+| `ctypes.Array[int]`, `Array.__class_getitem__()` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
 | Iterating an array | O(n) | O(1) | One element at a time |
 | `array.value`, `array.raw` | O(n) | O(n) | Character arrays: `.value` stops at the first NUL, `.raw` copies the whole array |
 | `ctypes.create_string_buffer(init, size=None)` | O(n) | O(n) | A zero-filled `c_char` array; `bytes` input is copied in, and the default size leaves room for a NUL |
@@ -83,10 +103,12 @@ the library and the platform: every bound here is the part `ctypes` adds.
 | `ctypes.Union` | O(f) | O(f) | The same, with every field at offset 0; O(f) on every version |
 | `Structure._fields_`, `Structure._pack_`, `Structure._align_`, `Structure._layout_`, `Structure._anonymous_` | O(1) | O(1) | Read when `_fields_` is assigned. `_anonymous_` adds a descriptor for every field of each member it names, so those fields count toward f; the others change the layout, not the bound. `_align_` is 3.13+, `_layout_` 3.14+ |
 | `S(*args, **kwargs)` | O(n) | O(n) | Zero-filled, then one field store per argument |
-| `s.field`, `s.field = value` | O(1) | O(1) | An array or structure field is read as a view into `s` and assigned by copying its n bytes; a character array field is read as `bytes` or `str`, O(n) in the field |
+| `s.field`, `s.field = value`, `CField.__get__()`, `CField.__set__()` | O(1) | O(1) | An array or structure field is read as a view into `s` and assigned by copying its n bytes; a character array field is read as `bytes` or `str`, O(n) in the field |
 | `ctypes.BigEndianStructure`, `ctypes.LittleEndianStructure`, `ctypes.BigEndianUnion`, `ctypes.LittleEndianUnion` | O(f) | O(f) | Defined as a `Structure` or `Union` is, so the two structures take O(f²) time before 3.14; fields are byte-swapped on each access, still O(1). The two unions are 3.11+ |
 | `ctypes.CField` | O(1) | O(1) | The descriptor behind each field, `S.field`; public as `ctypes.CField` in 3.14+ |
 | `CField.name`, `CField.type`, `CField.offset`, `CField.size`, `CField.byte_offset`, `CField.byte_size`, `CField.bit_offset`, `CField.bit_size`, `CField.is_bitfield`, `CField.is_anonymous` | O(1) | O(1) | Python 3.14+ except `offset` and `size` |
+| `del s.field`, `CField.__delete__()` | O(1) | O(1) | Raises `TypeError`: a field cannot be deleted |
+| `repr(S.field)`, `CField.__repr__()` | O(1) | O(1) | The field's type, offset and size |
 
 ### Pointers and references
 
@@ -95,7 +117,10 @@ the library and the platform: every bound here is the part `ctypes` adds.
 | `ctypes.POINTER(type)` | O(1) | O(1) | Cached per pointee type |
 | `ctypes.pointer(obj)` | O(1) | O(1) | A pointer instance that keeps `obj` alive |
 | `_Pointer.contents`, `_Pointer._type_` | O(1) | O(1) | `contents` builds a new object sharing the pointee's memory on every access |
-| `ptr[i]`, `ptr[i] = value` | O(1) | O(1) | Assigning a structure or array copies its n bytes |
+| `ptr[i]`, `ptr[i] = value`, `_Pointer.__getitem__()`, `_Pointer.__setitem__()` | O(1) | O(1) | Assigning a structure or array copies its n bytes |
+| `ptr[i:j]` | O(n) | O(n) | n = the bytes read; the stop is required, since a pointer has no length. A list, or `bytes` or `str` for a character pointer |
+| `del ptr[i]`, `_Pointer.__delitem__()` | O(1) | O(1) | Raises `TypeError` |
+| `bool(ptr)`, `_Pointer.__bool__()` | O(1) | O(1) | False for a NULL pointer |
 | `ctypes.byref(obj, offset=0)` | O(1) | O(1) | Builds no pointer type or instance |
 | `ctypes.cast(obj, type)` | O(1) | O(1) | Shares the address and keeps `obj` alive |
 | `ctypes.addressof(obj)`, `ctypes.sizeof(obj_or_type)`, `ctypes.alignment(obj_or_type)` | O(1) | O(1) | |
@@ -111,6 +136,11 @@ the library and the platform: every bound here is the part `ctypes` adds.
 | `_CData.in_dll(library, name)` | O(1) | O(1) | Plus a symbol lookup; shares the library's variable |
 | `_CData.from_param(obj)` | O(1) | O(1) | The per-argument conversion `argtypes` runs; O(n) for a `str` passed as `c_wchar_p` |
 | `_CData._b_base_`, `_CData._b_needsfree_`, `_CData._objects` | O(1) | O(1) | The owning object, whether this one owns its memory, and the objects kept alive |
+| `memoryview(obj)`, `_SimpleCData.__buffer__()`, `Array.__buffer__()`, `Structure.__buffer__()`, `Union.__buffer__()`, `_Pointer.__buffer__()`, `_CFuncPtr.__buffer__()` | O(1) | O(1) | A writable view sharing the object's n bytes; the view of a pointer or function pointer covers the pointer itself, not its target. The `__buffer__` methods are Python 3.12+; `memoryview()` works on every version |
+| `copy.copy(obj)`, `pickle.dumps(obj)`, `_CData.__reduce__()` | O(n) | O(n) | Copies the n bytes; an instance `__dict__` goes with them, its entries copied or pickled as any dict's are. Raises `ValueError` for a pointer, function pointer, `c_char_p`, `c_wchar_p`, `c_void_p` or `py_object`, and for any structure, union or array holding one |
+| `_CData.__setstate__(dict, data)` | O(n) | O(1) | Copies `data` over the object's bytes, at most its size, and merges `dict` into its `__dict__`, O(1) per entry |
+| `hash(obj)`, `_CData.__hash__()` | O(1) | O(1) | Raises `TypeError`: C data instances are mutable, so by default they cannot be dict keys or set members |
+| `_CData.__ctypes_from_outparam__()` | O(1) | O(1) | Returns the object itself, which is what a call returns for an output parameter of a structure, array or pointer type |
 | `ctypes.memmove(dst, src, count)`, `ctypes.memset(dst, c, count)` | O(n) | O(1) | n = count |
 | `ctypes.string_at(ptr, size=-1)`, `ctypes.wstring_at(ptr, size=-1)` | O(n) | O(n) | Copies into `bytes` or `str`; `size=-1` reads up to the NUL |
 | `ctypes.memoryview_at(ptr, size, readonly=False)` | O(1) | O(1) | Python 3.14+; a view of the memory, no copy |
@@ -131,7 +161,7 @@ the library and the platform: every bound here is the part `ctypes` adds.
 | `ctypes.wintypes` | O(1) | O(1) | Windows type names as aliases of the types above |
 | `wintypes.FILETIME`, `wintypes.MSG`, `wintypes.POINT`, `wintypes.RECT`, `wintypes.SIZE`, `wintypes.SMALL_RECT`, `wintypes.WIN32_FIND_DATAA`, `wintypes.WIN32_FIND_DATAW` | O(1) | O(1) | `Structure` subclasses with fixed fields; an instance costs its bytes, as any structure |
 | `wintypes.LPBOOL`, `wintypes.LPBYTE`, `wintypes.LPCOLORREF`, `wintypes.LPFILETIME`, `wintypes.LPHANDLE`, `wintypes.LPINT`, `wintypes.LPMSG`, `wintypes.LPPOINT`, `wintypes.LPRECT`, `wintypes.LPSIZE`, `wintypes.LPUINT`, `wintypes.LPWIN32_FIND_DATAA`, `wintypes.LPWIN32_FIND_DATAW`, `wintypes.LPWORD`, `wintypes.PCHAR`, `wintypes.PFLOAT`, `wintypes.PSHORT`, `wintypes.PSMALL_RECT`, `wintypes.PWCHAR` | O(1) | O(1) | `POINTER()` of the named type, the same cached class |
-| `wintypes.VARIANT_BOOL` | O(1) | O(1) | A 16-bit simple type of its own, not an alias of `c_short` |
+| `wintypes.VARIANT_BOOL`, `repr(variant_bool)`, `VARIANT_BOOL.__repr__()` | O(1) | O(1) | A 16-bit simple type of its own, not an alias of `c_short`; its `repr()` shows the value |
 | `wintypes.RGB(red, green, blue)` | O(1) | O(1) | Packs the three values into one `COLORREF` integer |
 
 ## Loading Libraries
@@ -211,7 +241,7 @@ else:
 ### Callbacks
 
 A prototype wrapping a Python function gives C a function pointer. Every time C calls it, that is
-a Python call and an O(a) conversion, so a C routine that calls back k times costs k Python calls
+a Python call and an O(a + n) conversion, so a C routine that calls back k times costs k Python calls
 on top of its own work. `CFUNCTYPE()` caches the prototype class, but not the callback: keep a
 reference to the callback for as long as C may call it.
 
@@ -399,6 +429,43 @@ if hasattr(ctypes, 'memoryview_at'):
     assert buffer.value == b"Zzc"
 ```
 
+### Copying and Pickling
+
+`copy.copy()` and `pickle` copy an object's n bytes. An object that holds an address refuses to be
+pickled or copied, and C data instances are unhashable by default.
+
+```python
+import copy
+import ctypes
+import pickle
+
+class Point(ctypes.Structure):
+    _fields_ = [('x', ctypes.c_int), ('y', ctypes.c_int)]
+
+point = Point(1, 2)
+twin = copy.copy(point)  # O(n) - copies the bytes
+twin.x = 9
+assert point.x == 1
+
+restored = pickle.loads(pickle.dumps(point))  # O(n)
+assert (restored.x, restored.y) == (1, 2)
+
+for holds_an_address in (ctypes.pointer(ctypes.c_int(1)), ctypes.c_char_p(b"abc")):
+    try:
+        pickle.dumps(holds_an_address)  # O(1) - refused
+    except ValueError as error:
+        assert 'pointers cannot be pickled' in str(error)
+    else:
+        raise AssertionError('an address was pickled')
+
+try:
+    hash(point)
+except TypeError as error:
+    assert 'unhashable' in str(error)
+else:
+    raise AssertionError('a ctypes instance was hashed')
+```
+
 ## Common Patterns
 
 ### Reusing One Buffer Across Calls
@@ -452,7 +519,7 @@ assert results == [b"1", b"22", b"333"]
 - **Python 3.14+**: Defining a `Structure` is O(f) in its fields, where earlier versions take
   O(f²); added `memoryview_at()`, `ctypes.util.dllist()`, `Structure._layout_`, the public
   `CField` type with its byte and bit attributes, and the complex types where libffi supports
-  them
+  them; a `c_bool` field can be given a non-native byte order
 - **Python 3.15+**: `SetPointerType` is removed
 
 ## Related Modules

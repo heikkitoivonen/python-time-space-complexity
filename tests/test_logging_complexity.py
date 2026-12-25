@@ -167,7 +167,29 @@ Measurement scope:
   listener delivers an `INFO` record to an `ERROR` handler unless
   `respect_handler_level` is set, `stop()` returns after all 100 queued
   records are handled, a second `stop()` is a no-op (3.13+), a second
-  `start()` raises (3.13.4+), and the listener is a context manager (3.14+).
+  `start()` raises (3.13.4+).
+* `repr()` of a logger, and of a `LoggerAdapter` around it, reads 90 more
+  levels at depth 100 than at depth 10 and as many again on a second call.
+  `copy.copy()`, `copy.deepcopy()` and a pickle round trip at every protocol
+  give back the registered logger itself, the root included. A pickle taken
+  from a logger with a level and an unpicklable handler loads into an empty
+  registry as a new logger with neither. A `Logger`
+  built directly refuses each of these with `PicklingError` and leaves another
+  logger registered under its name.
+* `repr()` of a `LogRecord` converts a counting `msg` once and a counting
+  argument not at all. `repr()` of a handler is compared with its exact text:
+  the class and level alone for the seven classes constructed here, the
+  stream's `name` or nothing for a `StreamHandler`, and the absolute path for
+  a delayed `FileHandler`, whose file it does not create. Handlers that inherit
+  one are checked by identity of the function on the class, `SysLogHandler`
+  and `NTEventLogHandler` only so. `Formatter` and `Filter` have their own
+  from 3.15 and `object`'s before.
+* Subscripting `StreamHandler`, the file handlers and `LoggerAdapter` gives a
+  `types.GenericAlias` over the class subscripted.
+* `QueueListener.__exit__()` is left with 100 records queued behind a handler
+  held on an event that only the join of the listener's thread sets, so none is
+  handled before the join and all 100 are when it returns, both when the block
+  finishes and when it raises, in which case that exception propagates (3.14+).
 * Every fenced Python block runs in its own subprocess and working
   directory, leaves no file behind, and a mutated assertion in one of them
   is asserted to fail.
@@ -192,6 +214,14 @@ Not settled here:
 * `BufferingFormatter.format()` as O(r + K) assumes CPython's in-place
   string concatenation keeps the repeated `+` amortized; the tests vary the
   record count at empty output and the output at one record, not both.
+* The ℓ, p, u and f terms of the `repr()` rows, and the ℓ of a pickled
+  logger, are the text each one is asserted to contain; no test times or
+  traces them. A stream `name`, or a
+  `msg` whose `str()` costs more than the text it returns, is not varied.
+* The root logger's class, `RootLogger`, has a `__reduce__()` of its own that
+  names no logger and checks no identity. The class is undocumented and the
+  page does not name it; the one root there is copies to itself like any other
+  logger.
 * `LoggerAdapter._log` appears in the official inventory and is private;
   the page does not document it.
 * Lock contention between threads sharing a handler, `%`-style formatting
@@ -201,12 +231,14 @@ Not settled here:
 
 from __future__ import annotations
 
+import copy
 import io
 import logging
 import logging.config
 import logging.handlers
 import os
 import pathlib
+import pickle
 import queue
 import re
 import smtplib
@@ -214,8 +246,10 @@ import socket
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 import tracemalloc
+import types
 import warnings
 import weakref
 from collections.abc import Callable, Iterator
@@ -673,6 +707,94 @@ class TestGetLogger:
         )
 
 
+class TestLoggerRepr:
+    """`repr(logger)` | O(a + ℓ), and `repr(adapter)` the same: the effective
+    level is looked up by walking the ancestors, and not cached."""
+
+    @pytest.mark.parametrize("wrap", [lambda leaf: leaf, lambda leaf: logging.LoggerAdapter(leaf)])
+    def test_every_repr_reads_one_level_per_ancestor(
+        self, wrap: Callable[[logging.Logger], Any]
+    ) -> None:
+        reads: dict[int, list[int]] = {}
+        for depth in (10, 100):
+            nodes = CountingLogger.chain(depth)
+            nodes[-1].setLevel(logging.ERROR)
+            subject = wrap(nodes[0])
+            reads[depth] = []
+            for _ in range(2):
+                CountingLogger.reset()
+                assert repr(subject) == f"<{type(subject).__name__} chain0 (ERROR)>"
+                reads[depth].append(CountingLogger.reads["level"])
+
+        assert reads[10][0] == reads[10][1] and reads[100][0] == reads[100][1], reads
+        assert reads[100][0] - reads[10][0] == 90, reads
+
+
+class TestCopyingAndPicklingALogger:
+    """`copy.copy(logger)`, `Logger.__reduce__()` | O(1), and
+    `pickle.dumps(logger)` | O(ℓ): a logger reduces to its name."""
+
+    REDUCERS: tuple[Callable[[Any], Any], ...] = (
+        copy.copy,
+        copy.deepcopy,
+        *(
+            lambda logger, protocol=protocol: pickle.loads(pickle.dumps(logger, protocol))
+            for protocol in range(pickle.HIGHEST_PROTOCOL + 1)
+        ),
+    )
+
+    def test_a_copy_or_a_round_trip_is_the_same_logger(
+        self, isolated_root: logging.RootLogger
+    ) -> None:
+        logger = logging.getLogger("app.db")
+
+        assert logger.__reduce__() == (logging.getLogger, ("app.db",))
+        assert isolated_root.__reduce__() == (logging.getLogger, ())
+        for reduce in self.REDUCERS:
+            assert reduce(logger) is logger
+            assert reduce(isolated_root) is isolated_root
+
+    def test_only_the_name_is_pickled(
+        self, isolated_root: logging.RootLogger, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        logger = logging.getLogger("app.db")
+        logger.setLevel(logging.ERROR)
+        handler = logging.StreamHandler(io.StringIO())
+        logger.addHandler(handler)
+        with pytest.raises(TypeError):
+            pickle.dumps(handler)
+
+        data = pickle.dumps(logger)
+        handler.close()
+        assert b"app.db" in data
+        empty = logging.Manager(isolated_root)
+        monkeypatch.setattr(logging.Logger, "manager", empty)
+        loaded = pickle.loads(data)
+
+        assert loaded is not logger
+        assert loaded is empty.loggerDict["app.db"]
+        assert (loaded.name, loaded.level, loaded.handlers) == ("app.db", logging.NOTSET, [])
+
+    def test_an_unregistered_logger_is_refused_and_its_name_registered(
+        self, isolated_root: logging.RootLogger
+    ) -> None:
+        registry = isolated_root.manager.loggerDict
+        assert not registry
+        for index, reduce in enumerate((logging.Logger.__reduce__, *self.REDUCERS)):
+            name = f"branch{index}.leaf"
+            direct = logging.Logger(name)
+
+            with pytest.raises(pickle.PicklingError, match="logger cannot be pickled"):
+                reduce(direct)
+
+            assert isinstance(registry[f"branch{index}"], logging.PlaceHolder)
+            registered = registry[name]
+            assert isinstance(registered, logging.Logger) and registered is not direct
+            with pytest.raises(pickle.PicklingError, match="logger cannot be pickled"):
+                reduce(direct)
+            assert registry[name] is registered
+
+
 class TestEmissionDimensions:
     """The same call - emitted | O(a + h + F + h·k): each accepting handler
     formats and writes independently, and each filterer's filters run once."""
@@ -878,6 +1000,13 @@ class TestLogRecord:
         assert record.getMessage() == "converted"
         assert record.getMessage() == "converted"
         assert argument.conversions == 2
+
+    def test_repr_shows_the_message_without_its_arguments(self) -> None:
+        message, argument = Converted(), Converted()
+        record = logging.LogRecord("n", logging.INFO, "dir/f.py", 7, message, (argument,), None)
+
+        assert repr(record) == '<LogRecord: n, 20, dir/f.py, 7, "converted">'
+        assert (message.conversions, argument.conversions) == (1, 0)
 
     def test_make_record_copies_extra_and_rejects_collisions(self) -> None:
         logger = logging.Logger("extra")
@@ -1094,6 +1223,112 @@ class TestStreamAndFileHandlers:
 
         assert calls == []
         assert handler.lock is None
+
+
+class TestHandlerRepr:
+    """`Handler.__repr__()` | O(1); `StreamHandler.__repr__()` and
+    `FileHandler.__repr__()` | O(p)."""
+
+    @pytest.mark.parametrize(
+        "build",
+        [
+            logging.Handler,
+            logging.NullHandler,
+            lambda: logging.handlers.SocketHandler("localhost", 0),
+            lambda: logging.handlers.DatagramHandler("localhost", 0),
+            lambda: logging.handlers.SMTPHandler("localhost", "a", "b", "c"),
+            lambda: logging.handlers.HTTPHandler("localhost", "/"),
+            lambda: logging.handlers.MemoryHandler(3),
+        ],
+    )
+    def test_the_base_repr_is_the_class_and_the_level(
+        self, build: Callable[[], logging.Handler]
+    ) -> None:
+        handler = build()
+        try:
+            handler.setLevel(logging.ERROR)
+            assert repr(handler) == f"<{type(handler).__name__} (ERROR)>"
+        finally:
+            handler.close()
+
+    def test_handlers_outside_the_stream_family_inherit_it(self) -> None:
+        for cls in (
+            logging.NullHandler,
+            logging.handlers.SocketHandler,
+            logging.handlers.DatagramHandler,
+            logging.handlers.SysLogHandler,
+            logging.handlers.SMTPHandler,
+            logging.handlers.HTTPHandler,
+            logging.handlers.NTEventLogHandler,
+            logging.handlers.BufferingHandler,
+            logging.handlers.MemoryHandler,
+            logging.handlers.QueueHandler,
+        ):
+            assert cls.__repr__ is logging.Handler.__repr__, cls
+
+    def test_a_stream_handler_adds_the_streams_name(self) -> None:
+        stream = io.StringIO()
+        handler = logging.StreamHandler(stream)
+        try:
+            assert repr(handler) == "<StreamHandler (NOTSET)>"
+            stream.name = "some/path"  # type: ignore[attr-defined]
+            assert repr(handler) == "<StreamHandler some/path (NOTSET)>"
+        finally:
+            handler.close()
+
+    def test_a_file_handler_adds_its_absolute_path(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        handler = logging.FileHandler("app.log", delay=True)
+        try:
+            assert repr(handler) == f"<FileHandler {os.path.abspath('app.log')} (NOTSET)>"
+            assert os.listdir(tmp_path) == []
+        finally:
+            handler.close()
+
+        for cls in (
+            logging.handlers.BaseRotatingHandler,
+            logging.handlers.RotatingFileHandler,
+            logging.handlers.TimedRotatingFileHandler,
+            logging.handlers.WatchedFileHandler,
+        ):
+            assert cls.__repr__ is logging.FileHandler.__repr__, cls
+
+
+class TestSubscriptedClasses:
+    """`logging.StreamHandler[str]`, `logging.LoggerAdapter[logging.Logger]`
+    | O(1): a `types.GenericAlias`."""
+
+    @pytest.mark.parametrize(
+        ("cls", "argument"),
+        [
+            (logging.StreamHandler, str),
+            (logging.FileHandler, str),
+            (logging.handlers.BaseRotatingHandler, str),
+            (logging.handlers.RotatingFileHandler, str),
+            (logging.handlers.TimedRotatingFileHandler, str),
+            (logging.handlers.WatchedFileHandler, str),
+            (logging.LoggerAdapter, logging.Logger),
+        ],
+    )
+    def test_subscripting_gives_a_generic_alias(self, cls: Any, argument: type) -> None:
+        alias = cls[argument]
+
+        assert type(alias) is types.GenericAlias
+        assert alias.__origin__ is cls and alias.__args__ == (argument,)
+
+
+class TestFormatterAndFilterRepr:
+    """`Formatter.__repr__()` | O(f) and `Filter.__repr__()` | O(ℓ), 3.15+."""
+
+    def test_they_show_the_format_and_the_name_from_3_15(self) -> None:
+        if sys.version_info >= (3, 15):
+            assert repr(logging.Formatter("%(name)s")) == "<Formatter (%(name)s)>"
+            assert repr(logging.Filter("app.db")) == "<Filter (app.db)>"
+        else:
+            assert logging.Formatter.__repr__ is object.__repr__
+            assert logging.Filter.__repr__ is object.__repr__
 
 
 class TestFormatters:
@@ -2328,7 +2563,6 @@ class TestSocketHandlers:
             handler.close()
 
     def test_the_pickle_carries_the_text_and_none_of_the_objects(self) -> None:
-        import pickle
         import struct
 
         handler = logging.handlers.SocketHandler("localhost", 1)
@@ -2711,16 +2945,56 @@ class TestQueueHandlerAndListener:
             listener.stop()
 
     @pytest.mark.skipif(sys.version_info < (3, 14), reason="the context manager is 3.14+")
-    def test_the_listener_is_a_context_manager(self) -> None:
+    def test_entering_starts_the_listener_and_returns_it(self) -> None:
+        listener: Any = logging.handlers.QueueListener(queue.Queue())
+
+        with listener as entered:
+            assert entered is listener
+            assert listener._thread.is_alive()
+            with pytest.raises(RuntimeError):
+                listener.__enter__()
+
+        assert listener._thread is None
+
+    @pytest.mark.skipif(sys.version_info < (3, 14), reason="the context manager is 3.14+")
+    @pytest.mark.parametrize("raises", [False, True])
+    def test_leaving_the_block_waits_for_every_queued_record(self, raises: bool) -> None:
+        release = threading.Event()
+
+        class Held(RecordingHandler):
+            def emit(self, record: logging.LogRecord) -> None:
+                release.wait(timeout=30)
+                super().emit(record)
+
         records: queue.Queue[logging.LogRecord] = queue.Queue()
-        target = RecordingHandler()
+        target = Held()
+        listener: Any = logging.handlers.QueueListener(records, target)
+        handled_at_join: list[int] = []
+        error = LookupError("from the block")
+        caught: LookupError | None = None
+        try:
+            with listener:
+                worker = listener._thread
+                join = worker.join
 
-        with logging.handlers.QueueListener(records, target) as listener:  # type: ignore[attr-defined]
-            assert listener._thread is not None  # type: ignore[attr-defined]
-            records.put(make_record())
+                def releasing_join() -> None:
+                    handled_at_join.append(len(target.emitted))
+                    release.set()
+                    join()
 
-        assert listener._thread is None  # type: ignore[attr-defined]
-        assert len(target.emitted) == 1
+                worker.join = releasing_join
+                for _ in range(100):
+                    records.put(make_record())
+                if raises:
+                    raise error
+        except LookupError as propagated:
+            caught = propagated
+        finally:
+            release.set()
+
+        assert handled_at_join == [0], "nothing is handled until the exit joins the thread"
+        assert len(target.emitted) == 100
+        assert caught is (error if raises else None)
         target.close()
 
 

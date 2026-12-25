@@ -14,19 +14,34 @@ Measurement scope:
   and `__eq__` to be overridden.
 * Every row priced O(1) or O(1) amortized - lookup, inserting a new key,
   deleting and reinserting, `move_to_end()` both ways, `popitem()` from
-  both ends, `pop()`, `setdefault()` on a present key, and creating a view -
-  is timed over 5,000 calls on mappings of 1,000 and 300,000 string keys;
-  the larger must cost under 10x the smaller, against the 300x a linear
-  operation would show. `od |= other` with a two-entry `other` is held to
+  both ends, `pop()`, `setdefault()` on a present key, creating a view,
+  `iter()`, `reversed()`, `__reduce__()`, `__sizeof__()`, `__lt__()`, and `==` and
+  `!=` against a shorter mapping - is timed over 5,000 calls on mappings of
+  1,000 and 300,000 string keys; the larger must cost under 10x the smaller,
+  against the 300x a linear operation would show. `od |= other` with a two-entry `other` is held to
   the same bound, which shows it does not depend on n.
 * Every row priced O(n), O(m) or O(n + m) - construction, `fromkeys()`,
-  `update()`, `copy()`, `clear()`, iteration, `reversed()`, each view's
-  iteration, `==` against an `OrderedDict` and against a `dict`, and `|` -
-  is timed at 2,000 and 20,000 string keys. The larger must cost between 3x
-  and 40x the smaller: a constant operation predicts 1x, a linear one 10x
-  and a quadratic one 100x. `update()` starts from an empty
+  `update()`, `copy()`, `copy.copy()`, `clear()`, iteration, `reversed()`,
+  each view's iteration, `==` and `!=` against an `OrderedDict` and against a
+  `dict`, `|` with the `OrderedDict` on either side, and `repr()` - is timed
+  at 2,000 and 20,000 string keys. The larger must cost between 3x and 40x
+  the smaller: a constant operation predicts 1x, a linear one 10x and a
+  quadratic one 100x. `update()` starts from an empty
   `OrderedDict`, so only m grows; for `|`, n and m grow together. `clear()`
   is timed on copies made before the clock starts.
+* The amortized insertions: growing a mapping one key at a time from 50,000
+  to 100,000 entries, by `od[key] = value`, `|=` and `update()`, allocates
+  over 100 KB in between one and four of the calls, each of which allocates
+  between 8 and 500 bytes for every entry present; deleting 50,000 keys
+  one at a time, no single deletion allocates 100 KB.
+* `==` and `!=` between two 100,000-entry mappings allocate under 1 KB, as
+  does `__reduce__()` on one. Between equal keys that are distinct objects,
+  `==` calls their `__eq__` at least n times for equal lengths and never when
+  the lengths differ by one.
+* `|` on either side, `copy.copy()` and `repr()` peak between 10x and 160x
+  higher at 80,000 entries than at 2,000, against the 40x a linear result
+  predicts; so does `repr()` of one entry whose value grows from 50,000 to
+  2,000,000 characters, which is the result's length growing at fixed n.
 * Iteration calls `__hash__` at least once on every step for `iter()`,
   `reversed()` and each of the three views, counted per `next()` on 1,000 keys with a
   counting `__hash__`; iterating a `dict` with the same keys calls it zero
@@ -45,8 +60,16 @@ Measurement scope:
   existing key keeping its position, `fromkeys()` sharing one value
   object, `copy()` being shallow, views being live and reversible,
   equality being order-sensitive only between two `OrderedDict` objects,
-  `|` placing new keys after `od`'s, and adding, removing or moving a key
-  during iteration raising `RuntimeError` while assigning to one does not.
+  `|` placing new keys after the left operand's and returning an
+  `OrderedDict` with a `dict` on the left, a `defaultdict` and a bare `dict`
+  subclass on the left running their own `|`, `|` refusing a list that `|=`
+  accepts, the four orderings returning `NotImplemented`, `repr()` following
+  the list's order and calling each key's and value's `__repr__` once,
+  `__reduce__()` carrying a live iterator that `copy.copy()` and `pickle`
+  exhaust, `copy.copy()` keeping an instance attribute that `copy()` drops,
+  `__sizeof__()` ignoring the size of the values and falling with a deletion,
+  and adding, removing or moving a key during iteration raising `RuntimeError`
+  unless the last entry has been yielded, while assigning to one does not.
 * Every fenced Python block on the page runs in its own subprocess and a
   mutated assertion in one of them is asserted to fail.
 
@@ -56,15 +79,29 @@ Not settled here:
   and `pop()` follow from Objects/odictobject.c: the table that maps a key's
   slot to its node is rebuilt, in O(n), on the first node lookup after the
   underlying `dict` resizes or rebuilds its keys, which insertions pay for.
-  The churning constant-time tests insert repeatedly and so include those
-  rebuilds in their average; they do not isolate a single one.
-* `update()` into a populated `OrderedDict`, with or without overlapping
-  keys, is not timed; its O(m) bound is read from source.
+  An insertion made through the `OrderedDict` performs that rebuild itself,
+  so the deletions measured here never meet one; a `dict.__setitem__()` call
+  on the `OrderedDict`, which skips the list, is not tested.
+* `update()` with a large `other` into a populated `OrderedDict`, with or
+  without overlapping keys, is not timed; its bound is read from source.
+* The `dict` table is not shrunk by deletion, and `==` and `clear()` walk or
+  free the table they find. Mappings left sparse by deletion are not timed;
+  tests/test_dict_complexity.py does that for `dict`.
+* The row for `other | od` is tested with a `dict`, a `defaultdict`, a bare
+  `dict` subclass and, on 3.15, a `frozendict` on the left. What another
+  subclass's own `|` costs or returns is that class's.
+* An operand that is not a `dict` or `frozendict` is answered by its own
+  reflected method. `|` with a `collections.UserDict` is asserted to reach it;
+  what `==`, `|` or an ordering then costs is that type's.
+* `frozendict` operands run on 3.15 and later only.
+* Mappings with many instance attributes are not measured for `copy.copy()`.
 * Space for `clear()` and the views is read from source, not measured.
 * Keys are strings, ints or a counting wrapper around an int throughout;
   expensive `__hash__` or `__eq__` implementations are not varied.
 
-Coverage: the official API inventory names `OrderedDict`, `move_to_end()`
+Coverage: `__getitem__`, `__contains__`, `__len__`, `__getattribute__` and
+`__class_getitem__` are `dict`'s own and are priced on docs/builtins/dict.md.
+The official API inventory names `OrderedDict`, `move_to_end()`
 and `popitem()`. The audit reports the nine `dict` methods the class
 overrides - `clear`, `copy`, `fromkeys`, `items`, `keys`, `pop`,
 `setdefault`, `update`, `values` - as needing classification; each has a row.
@@ -72,14 +109,19 @@ overrides - `clear`, `copy`, `fromkeys`, `items`, `keys`, `pop`,
 
 from __future__ import annotations
 
+import builtins
+import copy
+import gc
+import operator
 import pathlib
+import pickle
 import re
 import subprocess
 import sys
 import textwrap
 import time
 import tracemalloc
-from collections import OrderedDict
+from collections import OrderedDict, UserDict, defaultdict
 from collections.abc import Callable
 from typing import Any
 
@@ -101,14 +143,31 @@ def best_ns(func: Callable[[], Any], repeats: int = 5) -> float:
     return best
 
 
+def peak_bytes(func: Callable[[], Any]) -> int:
+    """Peak traced allocation while func runs, after a warm-up, with gc paused."""
+    func()
+    gc.collect()
+    enabled = gc.isenabled()
+    gc.disable()
+    tracemalloc.start()
+    try:
+        func()
+        return tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+        if enabled:
+            gc.enable()
+
+
 def ordered(size: int) -> OrderedDict[str, int]:
     return OrderedDict((f"k{index}", index) for index in range(size))
 
 
 class CountingKey:
-    """An int key that counts calls to its `__hash__`."""
+    """An int key that counts calls to its `__hash__` and `__eq__`."""
 
     hashes = 0
+    comparisons = 0
 
     def __init__(self, value: int) -> None:
         self.value = value
@@ -118,6 +177,7 @@ class CountingKey:
         return hash(self.value)
 
     def __eq__(self, other: object) -> bool:
+        CountingKey.comparisons += 1
         return isinstance(other, CountingKey) and other.value == self.value
 
 
@@ -150,6 +210,12 @@ def _churn_pop(od: OrderedDict[str, int]) -> None:
     od["k0"] = od.pop("k0")
 
 
+def _refused_ordering(od: Any) -> Any:
+    return od.__lt__(od)
+
+
+SHORT = ordered(SMALL - 1)
+
 CONSTANT_ROWS: dict[str, Callable[[OrderedDict[str, int]], Any]] = {
     "lookup": lambda od: od["k0"],
     "new key": _churn_new_key,
@@ -164,6 +230,13 @@ CONSTANT_ROWS: dict[str, Callable[[OrderedDict[str, int]], Any]] = {
     "values()": lambda od: od.values(),
     "items()": lambda od: od.items(),
     "|= two entries": lambda od: od.__ior__({"k0": 0, "k1": 1}),
+    "iter()": lambda od: iter(od),
+    "reversed()": lambda od: reversed(od),
+    "__reduce__()": lambda od: od.__reduce__(),
+    "__sizeof__()": lambda od: od.__sizeof__(),
+    "__lt__()": _refused_ordering,
+    "== a shorter mapping": lambda od: od == SHORT,
+    "!= a shorter mapping": lambda od: od != SHORT,
 }
 
 
@@ -203,6 +276,7 @@ def _linear_rows(size: int) -> dict[str, Callable[[], Any]]:
         "fromkeys()": lambda: OrderedDict.fromkeys(keys),
         "update()": lambda: OrderedDict().update(other),
         "copy()": od.copy,
+        "copy.copy()": lambda: copy.copy(od),
         "clear()": clear,
         "iteration": lambda: list(od),
         "reversed()": lambda: list(reversed(od)),
@@ -211,7 +285,11 @@ def _linear_rows(size: int) -> dict[str, Callable[[], Any]]:
         "items()": lambda: list(od.items()),
         "== OrderedDict": lambda: od == twin,
         "== dict": lambda: od == plain,
+        "!= OrderedDict": lambda: od != twin,
+        "!= dict": lambda: od != plain,
         "|": lambda: od | plain_other,
+        "| from the right": lambda: plain_other | od,
+        "repr()": lambda: repr(od),
     }
 
 
@@ -349,6 +427,208 @@ class TestMemory:
 
         assert ratio > 1.5, f"dict {sys.getsizeof(plain):,} OrderedDict {sys.getsizeof(od):,}"
 
+    def test_sizeof_ignores_what_the_values_refer_to(self) -> None:
+        small = OrderedDict((index, None) for index in range(100))
+        large = OrderedDict((index, bytes(10_000)) for index in range(100))
+
+        assert small.__sizeof__() == large.__sizeof__()
+
+    def test_sizeof_counts_the_linked_nodes(self) -> None:
+        od = ordered(100)
+        before = od.__sizeof__()
+        del od["k0"]
+
+        assert od.__sizeof__() < before, "the tables stay as they are, one node goes"
+
+
+GROWTHS: dict[str, Callable[[OrderedDict[str, int], str], Any]] = {
+    "od[key] = value": lambda od, key: od.__setitem__(key, 0),
+    "|=": lambda od, key: od.__ior__({key: 0}),
+    "update()": lambda od, key: od.update({key: 0}),
+}
+
+
+class TestInsertionIsAmortized:
+    """`od[key] = value`, `|=` and `update()` | amortized: a growing call rebuilds.
+
+    The tables grow geometrically, so doubling the mapping meets a rebuild at
+    least once and only a few times; a rebuild allocates at least one pointer
+    per entry. Deletion never grows them.
+    """
+
+    SIZE = 50_000
+
+    @staticmethod
+    def _large_allocations(
+        od: OrderedDict[str, int], action: Callable[[OrderedDict[str, int], str], Any]
+    ) -> list[tuple[int, int]]:
+        """(entries, bytes) for every call allocating over 100 KB, one call per key."""
+        keys = [f"k{index}" for index in range(50_000, 100_000)]
+        found: list[tuple[int, int]] = []
+        gc.collect()
+        enabled = gc.isenabled()
+        gc.disable()
+        tracemalloc.start()
+        try:
+            for key in keys:
+                before = tracemalloc.get_traced_memory()[0]
+                tracemalloc.reset_peak()
+                action(od, key)
+                peak = tracemalloc.get_traced_memory()[1] - before
+                if peak > 100_000:
+                    found.append((len(od), peak))
+        finally:
+            tracemalloc.stop()
+            if enabled:
+                gc.enable()
+        return found
+
+    @pytest.mark.parametrize("label", list(GROWTHS))
+    def test_few_insertions_rebuild_and_each_rebuild_is_linear(self, label: str) -> None:
+        od = ordered(self.SIZE)
+        rebuilds = self._large_allocations(od, GROWTHS[label])
+
+        assert len(od) == 2 * self.SIZE
+        assert 1 <= len(rebuilds) <= 4, rebuilds
+        assert all(8 < peak / entries < 500 for entries, peak in rebuilds), rebuilds
+
+    def test_no_deletion_rebuilds(self) -> None:
+        od = ordered(2 * self.SIZE)
+
+        assert self._large_allocations(od, lambda od, key: od.__delitem__(key)) == []
+        assert len(od) == self.SIZE
+
+
+class TestSpace:
+    """Rows whose space is the result's size, and rows that allocate nothing."""
+
+    @pytest.mark.parametrize("compare", [operator.eq, operator.ne], ids=["==", "!="])
+    @pytest.mark.parametrize("kind", [OrderedDict, dict])
+    def test_equality_allocates_almost_nothing(
+        self, compare: Callable[[Any, Any], bool], kind: Callable[[Any], Any]
+    ) -> None:
+        od = ordered(100_000)
+        other = kind(od)
+
+        assert compare(od, other) is (compare is operator.eq)
+        assert peak_bytes(lambda: compare(od, other)) < 1_000
+
+    def test_reduce_allocates_almost_nothing(self) -> None:
+        assert peak_bytes(ordered(100_000).__reduce__) < 1_000
+
+    @pytest.mark.parametrize(
+        "build",
+        [
+            pytest.param(lambda od, other: od | other, id="or"),
+            pytest.param(lambda od, other: other | od, id="ror"),
+            pytest.param(lambda od, other: copy.copy(od), id="copy.copy"),
+            pytest.param(lambda od, other: repr(od), id="repr"),
+        ],
+    )
+    def test_forty_times_the_entries_allocate_about_forty_times_as_much(
+        self, build: Callable[[Any, Any], Any]
+    ) -> None:
+        peaks = []
+        for size in (2_000, 80_000):
+            od = ordered(size)
+            other = {f"o{index}": index for index in range(size)}
+            peaks.append(peak_bytes(lambda od=od, other=other: build(od, other)))
+
+        ratio = peaks[1] / peaks[0]
+        assert 10 < ratio < 160, f"40x the entries allocated {ratio:.1f}x: {peaks}"
+
+    def test_repr_follows_the_length_of_the_result(self) -> None:
+        peaks = []
+        for length in (50_000, 2_000_000):
+            od = OrderedDict(k="x" * length)
+            peaks.append(peak_bytes(lambda od=od: repr(od)))
+
+        ratio = peaks[1] / peaks[0]
+        assert 10 < ratio < 160, f"40x the characters allocated {ratio:.1f}x: {peaks}"
+
+
+class CountingRepr:
+    """A key or value that counts calls to its `__repr__`."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def __repr__(self) -> str:
+        self.calls += 1
+        return "<item>"
+
+
+class TestRepr:
+    """`repr(od)` | the entries in list order, one `repr()` per key and value."""
+
+    def test_repr_follows_the_linked_list(self) -> None:
+        od = OrderedDict(first=1, second=2)
+        od.move_to_end("first")
+
+        text = repr(od)
+
+        assert text.startswith("OrderedDict(")
+        assert text.index("second") < text.index("first")
+        assert str(od) == text
+
+    def test_each_key_and_value_is_rendered_once(self) -> None:
+        items = [(CountingRepr(), CountingRepr()) for _ in range(100)]
+
+        repr(OrderedDict(items))
+
+        assert [(key.calls, value.calls) for key, value in items] == [(1, 1)] * 100
+
+
+REDUCED: list[Any] = []
+
+
+class RecordsItsReduction(OrderedDict):  # type: ignore[type-arg]
+    """Keeps the items iterator that `copy.copy()` or `pickle` was handed."""
+
+    def __reduce__(self) -> Any:
+        reduction = super().__reduce__()
+        REDUCED.append(reduction[4])
+        return reduction
+
+
+class TestReduce:
+    """`OrderedDict.__reduce__()` | a live iterator, which its callers consume."""
+
+    def test_the_items_are_not_walked(self) -> None:
+        od = OrderedDict.fromkeys(CountingKey(index) for index in range(1_000))
+        CountingKey.hashes = 0
+
+        items = od.__reduce__()[4]  # type: ignore[index]
+
+        assert CountingKey.hashes == 0
+        assert len(list(items)) == 1_000
+
+    def test_the_iterator_is_over_the_mapping_itself(self) -> None:
+        od = OrderedDict(a=1, b=2)
+        items: Any = od.__reduce__()[4]  # type: ignore[index]
+        od["c"] = 3
+
+        with pytest.raises(RuntimeError):
+            next(items)
+
+    @pytest.mark.parametrize("consume", [copy.copy, pickle.dumps], ids=["copy.copy", "pickle"])
+    def test_callers_exhaust_the_iterator(self, consume: Callable[[Any], Any]) -> None:
+        REDUCED.clear()
+
+        consume(RecordsItsReduction(a=1, b=2))
+
+        assert len(REDUCED) == 1
+        assert next(REDUCED[0], "exhausted") == "exhausted"
+
+    def test_both_copies_keep_order(self) -> None:
+        od = OrderedDict([("b", [1]), ("a", [2])])
+        copied = copy.copy(od)
+        loaded = pickle.loads(pickle.dumps(od))
+
+        assert type(copied) is OrderedDict and list(copied) == ["b", "a"]
+        assert copied["b"] is od["b"], "copy.copy() is shallow"
+        assert loaded == od and loaded["b"] is not od["b"]
+
 
 class TestReorderingAndPopping:
     """`move_to_end()` and `popitem()` in both directions, and their errors."""
@@ -408,6 +688,51 @@ class TestInsertionOrder:
         assert list(merged.items()) == [("a", 9), ("b", 2), ("c", 3)]
         assert list(od.items()) == [("a", 1), ("b", 2)]
 
+    def test_union_with_a_dict_on_the_left_is_an_ordered_dict(self) -> None:
+        merged = {"z": 0, "b": 9} | OrderedDict(a=1, b=2)
+        assert type(merged) is OrderedDict
+        assert list(merged.items()) == [("z", 0), ("b", 2), ("a", 1)]
+
+    def test_another_dict_subclass_on_the_left_runs_its_own_union(self) -> None:
+        class Plain(dict):  # type: ignore[type-arg]
+            pass
+
+        class Refuses(dict):  # type: ignore[type-arg]
+            calls = 0
+
+            def __or__(self, other: object) -> Any:
+                Refuses.calls += 1
+                return NotImplemented
+
+        od = OrderedDict(a=1)
+        assert type(defaultdict(int, z=0) | od) is defaultdict
+        assert type(Plain(z=0) | od) is dict
+        assert type(Refuses(z=0) | od) is OrderedDict and Refuses.calls == 1
+
+    @pytest.mark.skipif(sys.version_info < (3, 15), reason="version: frozendict is new in 3.15")
+    def test_a_frozendict_is_accepted_on_either_side(self) -> None:
+        frozen = vars(builtins)["frozendict"](z=0)
+        od = OrderedDict(a=1)
+
+        assert type(od | frozen) is OrderedDict and list(od | frozen) == ["a", "z"]
+        assert type(od.__ror__(frozen)) is OrderedDict
+        assert type(frozen | od) is type(frozen)
+
+    def test_union_needs_a_dict_where_in_place_union_does_not(self) -> None:
+        od: Any = OrderedDict(a=1)
+        pairs: Any = [("b", 2)]
+        with pytest.raises(TypeError):
+            operator.or_(od, pairs)
+        with pytest.raises(TypeError):
+            operator.or_(pairs, od)
+
+        other: Any = UserDict(b=2)
+        assert type(od | other) is UserDict, "left to UserDict.__ror__()"
+
+        before = od
+        od |= pairs
+        assert od is before and list(od.items()) == [("a", 1), ("b", 2)]
+
     def test_in_place_union_is_update(self) -> None:
         first, second = OrderedDict(a=1, b=2), OrderedDict(a=1, b=2)
         first |= {"c": 3, "a": 9}
@@ -424,6 +749,13 @@ class TestInsertionOrder:
         copied = od.copy()
         assert copied is not od and list(copied) == ["b", "a"]
         assert copied["b"] is od["b"]
+
+    def test_only_copy_copy_carries_instance_attributes(self) -> None:
+        od: Any = OrderedDict(a=1)
+        od.label = "kept"
+
+        assert copy.copy(od).label == "kept"
+        assert not hasattr(od.copy(), "label")
 
     def test_views_are_live_and_reversible(self) -> None:
         od = OrderedDict(a=1)
@@ -451,6 +783,13 @@ class TestMutationDuringIteration:
             for _ in od:
                 mutate(od)
 
+    def test_a_change_after_the_last_entry_goes_unnoticed(self) -> None:
+        od = OrderedDict(a=1, b=2)
+        for key in od:
+            if key == "b":
+                del od["a"]
+        assert list(od) == ["b"]
+
     def test_assigning_to_a_present_key_does_not(self) -> None:
         od = OrderedDict(a=1, b=2, c=3)
         for key in od:
@@ -462,10 +801,35 @@ class TestEqualityIsOrderSensitiveOnlyBetweenOrderedDicts:
     """`od == other` | order-sensitive against an `OrderedDict`, not a `dict`."""
 
     def test_two_ordered_dicts_compare_by_order(self) -> None:
-        assert OrderedDict([("x", 1), ("y", 2)]) != OrderedDict([("y", 2), ("x", 1)])
+        first = OrderedDict([("x", 1), ("y", 2)])
+        reordered = OrderedDict([("y", 2), ("x", 1)])
+        assert first != reordered
+        assert not first == reordered
 
     def test_against_a_plain_dict_order_is_ignored(self) -> None:
         assert OrderedDict([("x", 1), ("y", 2)]) == {"y": 2, "x": 1}
+
+    def test_a_dict_on_the_left_ignores_order_too(self) -> None:
+        plain: Any = {"y": 2, "x": 1}
+        od = OrderedDict([("x", 1), ("y", 2)])
+        assert plain == od
+        assert not plain != od
+
+    def test_different_lengths_compare_no_entry(self) -> None:
+        def build(size: int) -> OrderedDict[CountingKey, None]:
+            return OrderedDict.fromkeys(CountingKey(index) for index in range(size))
+
+        first, same, longer = build(1_000), build(1_000), build(1_001)
+
+        CountingKey.comparisons = 0
+        assert first == same
+        assert CountingKey.comparisons >= 1_000
+
+        CountingKey.comparisons = 0
+        assert first != longer
+        assert not first == longer
+        assert not first == dict(longer)
+        assert CountingKey.comparisons == 0
 
     def test_so_equality_is_not_transitive(self) -> None:
         first = OrderedDict([("x", 1), ("y", 2)])
@@ -475,6 +839,18 @@ class TestEqualityIsOrderSensitiveOnlyBetweenOrderedDicts:
         assert first == plain
         assert plain == reordered
         assert first != reordered
+
+
+class TestOrderingsAreRefused:
+    """`od < other` and the other orderings | return `NotImplemented`."""
+
+    @pytest.mark.parametrize("name", ["__lt__", "__le__", "__gt__", "__ge__"])
+    def test_an_ordering_is_not_implemented(self, name: str) -> None:
+        od = OrderedDict(a=1)
+        for other in (OrderedDict(a=2), {"a": 2}):
+            assert getattr(od, name)(other) is NotImplemented
+            with pytest.raises(TypeError):
+                getattr(operator, name)(od, other)
 
 
 def _blocks() -> list[tuple[int, str]]:

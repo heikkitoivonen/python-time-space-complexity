@@ -7,11 +7,11 @@ or `register()`, never by looking for methods. And they carry mixin methods: a `
 gets `divmod()`, `complex()` and `.real` for free, each built from the abstract methods it
 supplies.
 
-Mixins are priced in calls to the abstract methods a subclass supplies, each counted as O(1).
-For the runtime checks, `L` is the length of the checked class's MRO, and `S` and `R` are the
-subclasses and the registered classes a check can reach from the ABC, counted transitively
-through both. `register(cls)` is priced for a `cls` that is not itself an ABC.
-`d` is the digits in a rational's numerator and denominator, or in the int an integral's
+An abstract method costs what the subclass makes it cost. Mixins are priced in calls to those
+methods, each counted as O(1). For the runtime checks, `L` is the length of the checked class's
+MRO, and `S` and `R` are the subclasses and the registered classes a check can reach from the ABC,
+counted transitively through both. `register(cls)` is priced for a `cls` that is not itself an
+ABC. `d` is the digits in a rational's numerator and denominator, or in the int an integral's
 `__int__` returns.
 
 ## Complexity Reference
@@ -32,36 +32,55 @@ through both. `register(cls)` is priced for a `cls` that is not itself an ABC.
 
 ### Complex
 
+`complex` is registered here.
+
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `Complex.real`, `Complex.imag`, `Complex.conjugate()`, `__complex__`, `__add__`, `__mul__`, `__truediv__`, `__pow__`, their reflected forms, `__neg__`, `__pos__`, `__abs__`, `__eq__` | O(1) | O(1) | Abstract: the subclass supplies them. `complex` is registered here |
-| `bool(z)` (`Complex.__bool__()`) | O(1) | O(1) | One `self != 0`, which is one `__eq__` unless the subclass defines `__ne__` |
-| `z - w` (`Complex.__sub__()`), `w - z` (`Complex.__rsub__()`) | O(1) | O(1) | One negation and one addition: `self + -other` and `-self + other` |
+| `z + w`, `z * w`, `z / w`, `z ** w`, `Complex.__add__(w)`, `Complex.__mul__(w)`, `Complex.__truediv__(w)`, `Complex.__pow__(w)` | Defined by the subclass | Defined by the subclass | Abstract |
+| `w + z`, `w * z`, `w / z`, `w ** z`, `Complex.__radd__(w)`, `Complex.__rmul__(w)`, `Complex.__rtruediv__(w)`, `Complex.__rpow__(w)` | Defined by the subclass | Defined by the subclass | Abstract |
+| `-z`, `+z`, `abs(z)`, `Complex.__neg__()`, `Complex.__pos__()`, `Complex.__abs__()` | Defined by the subclass | Defined by the subclass | Abstract |
+| `z == w`, `Complex.__eq__(w)` | Defined by the subclass | Defined by the subclass | Abstract |
+| `complex(z)`, `Complex.__complex__()` | Defined by the subclass | Defined by the subclass | Abstract; the ABC's own body returns `None`, where every other abstract body in the module raises `NotImplementedError` |
+| `Complex.real`, `Complex.imag`, `Complex.conjugate()` | Defined by the subclass | Defined by the subclass | Abstract |
+| `z - w`, `Complex.__sub__(w)` | O(1) | O(1) | One negation and one addition: `self + -other` |
+| `w - z`, `Complex.__rsub__(w)` | O(1) | O(1) | One negation and one addition: `-self + other` |
+| `bool(z)`, `Complex.__bool__()` | O(1) | O(1) | One `self != 0`, which is one `__eq__` unless the subclass defines `__ne__` |
 
 ### Real
 
+On top of `Complex`'s operations. `float` is registered here.
+
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `__float__`, `__trunc__`, `__floor__`, `__ceil__`, `__round__`, `__floordiv__`, `__mod__`, their reflected forms, `__lt__`, `__le__` | O(1) | O(1) | Abstract, on top of `Complex`'s arithmetic. `float` is registered here |
+| `x // y`, `x % y`, `Real.__floordiv__(y)`, `Real.__mod__(y)` | Defined by the subclass | Defined by the subclass | Abstract |
+| `y // x`, `y % x`, `Real.__rfloordiv__(y)`, `Real.__rmod__(y)` | Defined by the subclass | Defined by the subclass | Abstract |
+| `x < y`, `x <= y`, `Real.__lt__(y)`, `Real.__le__(y)` | Defined by the subclass | Defined by the subclass | Abstract; a subclass that defines no `__gt__` or `__ge__` answers `x > y` as `y < x` and `x >= y` as `y <= x` |
+| `float(x)`, `Real.__float__()` | Defined by the subclass | Defined by the subclass | Abstract; `Rational` and `Integral` supply it |
+| `math.trunc(x)`, `math.floor(x)`, `math.ceil(x)`, `round(x, ndigits=None)`, `Real.__trunc__()`, `Real.__floor__()`, `Real.__ceil__()`, `Real.__round__(ndigits=None)` | Defined by the subclass | Defined by the subclass | Abstract |
+| `divmod(x, y)`, `Real.__divmod__(y)`, `divmod(y, x)`, `Real.__rdivmod__(y)` | O(1) | O(1) | One `//` and one `%`; override it where both come from one computation |
+| `complex(x)`, `Real.__complex__()` | O(1) | O(1) | One `__float__` |
 | `Real.real`, `Real.conjugate()` | O(1) | O(1) | One `+self` |
 | `Real.imag` | O(1) | O(1) | The constant `0` |
-| `complex(x)` (`Real.__complex__()`) | O(1) | O(1) | One `__float__` |
-| `divmod(x, y)` (`Real.__divmod__()`, `Real.__rdivmod__()`) | O(1) | O(1) | One `//` and one `%`; override it where both come from one computation |
 
 ### Rational
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `Rational.numerator`, `Rational.denominator` | O(1) | O(1) | Abstract properties, expected in lowest terms with a positive denominator |
-| `float(q)` (`Rational.__float__()`) | O(d) | O(d) | One read of each term, then an integer true division of the whole numerator by the whole denominator; `Fraction` inherits it |
+| `Rational.numerator`, `Rational.denominator` | Defined by the subclass | Defined by the subclass | Abstract properties, expected in lowest terms with a positive denominator |
+| `float(q)`, `Rational.__float__()` | O(d) | O(d) | One read and one `int()` of each term, then an integer true division of the whole numerator by the whole denominator; `Fraction` inherits it |
 
 ### Integral
 
+On top of `Rational`'s operations. `int` is registered here, which covers `bool`.
+
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `__int__`, `__pow__(exponent, modulus=None)`, `__lshift__`, `__rshift__`, `__and__`, `__xor__`, `__or__`, their reflected forms, `__invert__` | O(1) | O(1) | Abstract, on top of `Real`'s. `int` is registered here, which covers `bool` |
-| `operator.index(i)` (`Integral.__index__()`) | O(1) | O(1) | One `__int__` |
-| `float(i)` (`Integral.__float__()`) | O(d) | O(1) | One `__int__`, then `float()` of the result: O(1) for most ints, O(d) at worst, as on the [float()](../builtins/float_func.md) page |
+| `int(i)`, `Integral.__int__()` | Defined by the subclass | Defined by the subclass | Abstract |
+| `i ** exponent`, `pow(i, exponent, modulus)`, `Integral.__pow__(exponent, modulus=None)` | Defined by the subclass | Defined by the subclass | Abstract; supporting `modulus` is optional |
+| `i & j`, `i \| j`, `i ^ j`, `i << j`, `i >> j`, `~i`, `Integral.__and__(j)`, `Integral.__or__(j)`, `Integral.__xor__(j)`, `Integral.__lshift__(j)`, `Integral.__rshift__(j)`, `Integral.__invert__()` | Defined by the subclass | Defined by the subclass | Abstract |
+| `j & i`, `j \| i`, `j ^ i`, `j << i`, `j >> i`, `Integral.__rand__(j)`, `Integral.__ror__(j)`, `Integral.__rxor__(j)`, `Integral.__rlshift__(j)`, `Integral.__rrshift__(j)` | Defined by the subclass | Defined by the subclass | Abstract |
+| `operator.index(i)`, `Integral.__index__()` | O(1) | O(1) | One `__int__` |
+| `float(i)`, `Integral.__float__()` | O(d) | O(1) | One `__int__`, then `float()` of the result: O(1) for most ints, O(d) at worst, as on the [float()](../builtins/float_func.md) page |
 | `Integral.numerator` | O(1) | O(1) | One `+self` |
 | `Integral.denominator` | O(1) | O(1) | The constant `1` |
 

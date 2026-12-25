@@ -29,10 +29,13 @@ runs of consecutive tests sharing a class, in the order the suite executes; w =
 files and directories discovery visits; M = modules in `sys.modules`; A = names
 `dir()` reports on a mock's spec; q = keyword or named attributes an
 operation is given; k = calls recorded on one mock; j = calls one
-assertion expects; d = ancestors above a mock in its parent chain; C = children
+assertion expects; d = ancestors above a mock, or a chained `call`, in its parent chain; C = children
 a mock has already created, over the whole tree below it; D = entries in a
 dictionary `patch.dict` patches, before and after the patch; S = names on an
-autospec target that are functions.
+autospec target that are functions; s = characters in a test's docstring, or in
+the description a `FunctionTestCase` is given; args = positional and keyword
+arguments in one call, or in the widest of a chain. One module, class, method,
+attribute or mock name counts as O(1) characters.
 
 Every assertion row below is the cost when the assertion *passes*. A failing
 one adds the failure-message cost in the table after them, which is the larger
@@ -43,7 +46,8 @@ term for any comparison over a container.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `TestCase(methodName)` | O(1) | O(1) | Resolves the method to cache its docstring and builds a fresh six-entry type-dispatch dict per instance. A name the class does not define raises ValueError here rather than at run time, except for `runTest`, which may be absent |
-| `TestCase.run(result)` | O(t + c) | O(1) + the result's | The skip flags, `setUp`, the body, `tearDown`, then the cleanups, each under its own context manager. Builds a `defaultTestResult()` when given none |
+| Subclassing `TestCase`, `TestCase.__init_subclass__()` | O(1) | O(1) | Gives each subclass its own class-cleanup list, so a cleanup registered on one class does not run for its siblings |
+| `TestCase.run(result)`, `case(result)`, `TestCase.__call__(result)` | O(t + c) | O(1) + the result's | The skip flags, `setUp`, the body, `tearDown`, then the cleanups, each under its own context manager. Builds a `defaultTestResult()` when given none |
 | `TestCase.debug()` | O(t + c) | O(1) | The same sequence with no result object, so an exception propagates to the caller. The first raising cleanup aborts the rest, which `run` does not |
 | `TestCase.defaultTestResult()` | O(1) | O(1) | A fresh `TestResult` |
 | `TestCase.countTestCases()` | O(1) | O(1) | Always 1 |
@@ -124,7 +128,9 @@ Cleanups run last-in first-out, and they run even when `setUp` raised, which
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `TestCase.id()` | O(1) | O(1) | The module, class and method name joined |
-| `TestCase.shortDescription()` | O(s) | O(s) | s = characters in the method's docstring, which is split in full to keep its first line. `None` when there is none |
+| `str(case)`, `TestCase.__str__()`, `repr(case)`, `TestCase.__repr__()` | O(1) | O(1) | |
+| `case == other`, `TestCase.__eq__(other)`, `hash(case)`, `TestCase.__hash__()` | O(1) | O(1) | Over the exact type and the method name, so two instances of one test are equal whatever their attributes hold |
+| `TestCase.shortDescription()` | O(s) | O(s) | The method's docstring is split in full to keep its first line. `None` when there is none |
 | `TestCase.longMessage` | O(1) | O(1) | True by default, so an explicit `msg` is appended to the standard explanation rather than replacing it. Setting it False does not stop the standard explanation being built |
 | `TestCase.maxDiff` | O(1) | O(1) | Truncates a failure message after the diff has been built, so lowering it saves output but not work. `None` disables truncation |
 
@@ -151,7 +157,10 @@ rendered in full before anything is shortened.
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `FunctionTestCase(testFunc, setUp, tearDown, description)` | O(1) | O(1) | Wraps a plain function as a test. `id()` is the bare function name rather than the dotted form, and equality and hashing are over the four callables it was given |
+| `FunctionTestCase(testFunc, setUp, tearDown, description)` | O(1) | O(1) | Wraps a plain function as a test. `id()` is the bare function name rather than the dotted form |
+| `str(case)`, `FunctionTestCase.__str__()` | O(1) | O(1) | The class and the function's name |
+| `repr(case)`, `FunctionTestCase.__repr__()` | O(1) + the function's representation | the same | Embeds `testFunc` itself, so a callable object contributes its own string form |
+| `case == other`, `FunctionTestCase.__eq__(other)`, `hash(case)`, `FunctionTestCase.__hash__()` | O(s) + the callables' own | O(1) | Over the test function, `setUp`, `tearDown` and the description, where every other case goes by its method name |
 
 ### IsolatedAsyncioTestCase
 
@@ -168,6 +177,7 @@ shrink with the test body.
 | `IsolatedAsyncioTestCase.addAsyncCleanup(func, *args)` | O(1) | O(1) | Shares the one LIFO cleanup list with `addCleanup`, so sync and async cleanups unwind together |
 | `IsolatedAsyncioTestCase.enterAsyncContext(cm)` | cost of `__aenter__` | O(1) | Python 3.11+ |
 | `IsolatedAsyncioTestCase.loop_factory` | O(1) | O(1) | Python 3.13+; the callable the per-test runner builds its loop with. Setting it avoids touching the event loop policy, but not the per-test loop |
+| `IsolatedAsyncioTestCase.__del__()` | O(1), or the loop shutdown | O(1) | `run()` has already shut its loop down. `debug()` leaves the loop open when the test raises, and it stays open until the case is collected |
 
 ### TestSuite
 
@@ -183,9 +193,11 @@ Setting `_cleanup` to False keeps the tests at the price of holding them all.
 | `TestSuite.addTest(test)` | O(1) | O(1) | Appends; the argument may be a `TestCase` or another suite |
 | `TestSuite.addTests(tests)` | O(n) | O(n) | One `addTest` per item; a bare string is refused rather than iterated character by character |
 | `TestSuite.countTestCases()` | O(N) | O(h) | N = nodes in the suite tree and h = its depth, since a nested suite recurses. The same sub-suite added twice counts twice |
-| `TestSuite.run(result)` | O(n·t + g) | O(1) held by the suite | g = class transitions, each costing one `tearDownClass` and one `setUpClass`. The loop stops between tests when the result says so, which is how `failfast` and an interrupt take effect |
+| `TestSuite.run(result)`, `suite(result)`, `TestSuite.__call__(result)` | O(n·t + g) | O(1) held by the suite | g = class transitions, each costing one `tearDownClass` and one `setUpClass`. The loop stops between tests when the result says so, which is how `failfast` and an interrupt take effect |
 | `TestSuite.debug()` | O(n·t + g) | O(1) | The same sequence with fixtures but no result, so the first exception propagates |
-| `TestSuite.__iter__()` | O(1) | O(1) | Returns an iterator over the top-level entries, so walking it costs O(n). It is not flattened, and it yields `None` for entries already run |
+| `iter(suite)`, `TestSuite.__iter__()` | O(1) | O(1) | Returns an iterator over the top-level entries, so walking it costs O(n). It is not flattened, and it yields `None` for entries already run |
+| `suite == other`, `TestSuite.__eq__(other)` | O(N) + the entries' own `==` | O(N) | Copies both lists of entries before comparing them, so suites of different lengths cost that much too, then compares entry by entry up to the first difference. A suite is unhashable |
+| `repr(suite)`, `TestSuite.__repr__()` | O(R·h) + the entries' own `repr()` | O(R) + the same | R = characters in the result, which holds every nested entry's representation. Each enclosing suite copies the text of the suites inside it |
 
 `BaseTestSuite` is the same container without class and module fixture
 handling. It releases tests as it runs them exactly as `TestSuite` does, so it
@@ -219,6 +231,7 @@ nothing except its duration, which from Python 3.12 it always stores.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `TestResult()` | O(1) | O(1) | Empty lists and counters |
+| `repr(result)`, `TestResult.__repr__()` | O(1) | O(1) | The three counts - tests run, errors and failures - and none of the stored text |
 | `TestResult.startTest(test)` | O(1) | O(1) | Increments `testsRun` and redirects stdout and stderr when `buffer` is set |
 | `TestResult.stopTest(test)` | O(1), or O(o) after a failure | O(o) | Restores the streams; o = characters the test wrote, which are forwarded to the real ones only if it failed |
 | `TestResult.startTestRun()`, `TestResult.stopTestRun()` | O(1) | O(1) | Hooks called once around the run |
@@ -291,24 +304,31 @@ for each magic method on it. That makes `MagicMock` materially dearer than
 | `Mock.configure_mock(**kwargs)` | O(q log q + Σ depth) | O(q + Σ depth) | Sorts the keys by dot count so `a.b` is set after `a`, then walks each dotted name, building every mock along a path that does not exist yet. One deep keyword therefore costs more than its count suggests |
 | `Mock.attach_mock(mock, attribute)` | O(d) | O(1) | Clears the given mock's name and parent so its calls start being recorded here, then walks this mock's ancestors to refuse a cycle. Assigning an already-named mock as a plain attribute does *not* wire it in, which is what this exists for |
 | `Mock._get_child_mock(**kwargs)` | O(A) | O(1) | The hook that decides a child's class; override it to make children of a subclass. It scans the spec's coroutine names, so a large spec costs on every child creation |
-| `Mock.__getattr__(name)` | O(1), or O(A) with a spec | O(1) amortized | The first access builds and caches a child mock; later accesses are a dict hit but still go through the lookup, so they are not as cheap as a real attribute. With a spec, each access also scans the name list |
+| `mock.name`, `Mock.__getattr__(name)` | O(1), or O(A) with a spec | O(1) amortized | The first access builds and caches a child mock; later accesses are a dict hit but still go through the lookup, so they are not as cheap as a real attribute. With a spec, each access also scans the name list |
+| `mock.name = value`, `Mock.__setattr__(name, value)` | O(1), up to O(A + d) | O(1) | A plain value is only stored. `spec_set` adds a scan of the name list, as any spec does for a supported magic method. A mock with no name and no parent becomes a child whose calls are recorded here, after a walk up the d ancestors to refuse a cycle. A magic method is installed on the class built for this one mock, so no other mock gains it; `__init__`, `__getattr__` and a few more are refused with AttributeError |
+| `del mock.name`, `Mock.__delattr__(name)` | O(1) | O(1) | Marks the name as deleted, so reading it raises AttributeError where it would have built a child, until it is assigned again |
+| `repr(mock)`, `Mock.__repr__()` | O(d) | O(d) | Spells the path from the root, so it walks every ancestor |
 | `Mock.return_value` | as a child access | O(1) | Reading it before any call creates the child that the call would return, at the same cost as reaching any other attribute for the first time |
 | `Mock.side_effect` | O(1) | O(1) | A callable, an iterable or an exception; an iterable is wrapped once and advanced one item per call |
-| `Mock.__dir__()` | O((A + i) log(A + i)) | O(A + i) | i = this mock's own children, not the whole tree below it. Merges the spec names, the type's names and those children, then sorts. `FILTER_DIR` is what hides the mock's own machinery |
+| `dir(mock)`, `Mock.__dir__()` | O((A + i) log(A + i)) | O(A + i) | i = this mock's own children, assigned attributes and deleted names, not the whole tree below it. Merges the spec names, the type's names and the live ones among those, then sorts. `FILTER_DIR` is what hides the mock's own machinery |
 | `FILTER_DIR` | O(1) | O(1) | Module flag, true by default |
 
 ### unittest.mock: recording and inspecting calls
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| Calling a mock | O(d) appends, O(d²) name characters | O(d) records holding O(d²) characters | The call is appended to `mock_calls` on the mock and on every ancestor, under a name rebuilt by prefixing at each level, so the stored names lengthen with the distance as well. Nothing bounds the lists, so a mock called in a loop grows without limit until it is reset or dropped |
+| `mock(*args, **kwargs)`, `Mock.__call__(*args, **kwargs)` | O(args + d), plus O(d²) name characters | O(args + d), plus O(d²) name characters | The cost of recording; what `side_effect` or `wraps` runs is extra, as is building the default `return_value` the first time a call needs it. The call is appended to `mock_calls` on the mock and on every ancestor, under a name rebuilt by prefixing at each level, so the stored names lengthen with the distance as well. Every record shares one argument tuple and one keyword dictionary, and refers to the arguments themselves, so they stay alive and a later mutation shows in the record. Nothing bounds the lists, so a mock called in a loop grows without limit until it is reset or dropped |
+| `len(mock)`, `bool(mock)`, `iter(mock)` and the other magic methods a `MagicMock` configures | one mock call | one call's records | The first use of each also builds its child mock, as a first attribute access does. Every use is recorded in `mock_calls`, so a truth test in a loop makes the list grow too |
 | `Mock.called`, `Mock.call_count` | O(1) | O(1) | A flag and a counter |
 | `Mock.call_args` | O(1) | O(1) | The most recent call only |
 | `Mock.call_args_list` | O(1) | O(k) | Every call to this mock, in order |
 | `Mock.mock_calls` | O(1) | O(k) | Every call to this mock *and* to its descendants, which is why a parent's list is the longer one |
 | `Mock.method_calls` | O(1) | O(k) | The subset made through an attribute rather than on the mock itself. Propagation stops at the first ancestor with no parent, where `mock_calls` continues to the root |
 | `Mock.reset_mock(return_value, side_effect)` | O(C²) | O(C) | Replaces the call lists and recurses into every child and the return value. The already-visited check is a linear scan of a list, so resetting a wide mock tree is quadratic in its node count |
-| `call(*args, **kwargs)` | O(1) | O(1) | The recorded-call value. Comparing two costs the arguments, plus their parent chains when both are chained calls |
+| `call(*args, **kwargs)`, `call.__call__(*args, **kwargs)` | O(args + d) | O(args + d) | The recorded-call value. A chained one copies the dotted name before it and keeps that earlier call as its parent |
+| `call.name`, `call.__getattr__(name)`, `call.__getattribute__(name)` | O(d) | O(d) | A name the call does not have as an attribute builds a new call on every read, under the dotted name so far. The names `tuple` defines chain too: `call.count` is a call, and so is `call(1).__eq__`, so compare with the operator |
+| `call(...) == other`, `call.__eq__(other)` | O(args + d), or O(d·args + d²) for two chained calls | O(d) | Two chained calls compare their parents pairwise as well, each with its own arguments and full dotted name |
+| `repr(call(...))`, `call.__repr__()` | O(args + d) + the arguments' representations | the same | The dotted name and the last call's arguments. An earlier call in the chain shows as `()`, so two unequal calls can print the same |
 | `call.call_list()` | O(d) | O(d) | Expands a chained call into the sequence of calls it represents, keeping only the levels that were actually called |
 
 ### unittest.mock: the assert methods
@@ -384,9 +404,10 @@ function, so a test helper called in a loop pays for a new mock each time.
 | `mock_open(mock, read_data)` | O(len(read_data)) | O(len(read_data)) | Builds one stream over `read_data` and configures a handle whose `read`, `readline`, `readlines` and iteration are served from it lazily; `readline` and iteration share a position. Every `open()` call rebuilds that stream at the same cost, and every call returns the same handle |
 | `sentinel` | O(1) | O(1) | Each attribute access returns the same uniquely named object. The table is never pruned, so a distinct name is kept for the life of the process |
 | `DEFAULT` | O(1) | O(1) | The sentinel a `side_effect` returns to mean "use `return_value` anyway" |
-| `ANY` | O(1) | O(1) | Compares equal to everything, so it costs nothing and matches one argument. An operand whose own `__eq__` returns False rather than deferring only matches with `ANY` on the left, which is the order the call comparison uses |
+| `ANY`, `ANY.__eq__(other)` | O(1) | O(1) | Compares equal to everything, so it costs nothing and matches one argument. An operand whose own `__eq__` returns False rather than deferring only matches with `ANY` on the left, which is the order the call comparison uses |
 | `seal(mock)` | O(Σ over C nodes of that node's `dir()`) | O(widest `dir()` + depth) | Walks the children already created and marks the tree, listing each node's names as it goes, so a later *new* attribute raises instead of springing into existence. Children created before the seal stay usable, and lazy autospec placeholders are not forced |
-| `PropertyMock()` | one mock call per access | one call's records per access | A mock usable as a class attribute, so every access pays the per-call cost above: every read calls it and every assignment records a call with the value, so it is not free in a loop. It must be set on the class to act as a descriptor |
+| `PropertyMock()` | as `Mock` | as `Mock` | A mock usable as a class attribute. It must be set on the class to act as a descriptor |
+| `obj.name`, `PropertyMock.__get__(obj)`, `obj.name = value`, `PropertyMock.__set__(obj, value)` | one mock call | one call's records | Every read calls the mock, through the class as well as an instance, and every assignment to an instance records a call with the value, so neither is free in a loop |
 
 ## A Failed Comparison Costs More Than a Passing One
 

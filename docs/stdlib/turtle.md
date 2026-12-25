@@ -33,6 +33,9 @@ drawn, redrawing all `T` turtles, with no pause and no hop animation.
 | `turtle.Screen()` | O(1) after the first call | O(1) | The first call builds the Tk window and canvas; later calls return the same object |
 | `turtle.TurtleScreen(cv, mode='standard', colormode=1.0, delay=10)` | O(I) | O(1) | Builds the seven built-in shapes and clears the canvas of whatever it holds, which also forgets the anonymous turtle |
 | `turtle.ScrolledCanvas(master, width=500, height=350, canvwidth=600, canvheight=500)` | O(1) | O(1) | A Tk frame holding a canvas and two scrollbars; forwards canvas methods to the canvas |
+| `scrolled[key]`, `ScrolledCanvas.__getitem__()`, `scrolled[key] = value`, `ScrolledCanvas.__setitem__()` | O(n) | O(n) | n = characters of the value; one Tk call on the frame's own option, while `cget()` and `config()` reach the canvas's |
+| `str(scrolled)`, `ScrolledCanvas.__str__()` | O(1) | O(1) | The frame's stored path name |
+| `repr(scrolled)`, `ScrolledCanvas.__repr__()` | O(n) | O(n) | The class and the frame's path name, n characters, with no Tk call |
 | Module-level functions such as `turtle.forward(distance)` | As the method | As the method | Each call checks for the anonymous turtle, creating it and the screen on the first call, then delegates; `turtle.getturtle()` and `turtle.getpen()` return it |
 
 ### Moving and Turning
@@ -139,11 +142,24 @@ drawn, redrawing all `T` turtles, with no pause and no hop animation.
 | `title(titlestring)` | O(1) | O(1) | Window title |
 | `bye()`, `exitonclick()` | O(1) | O(1) | `exitonclick()` binds `bye()` to a click and enters the event loop; after `bye()` the next update raises `Terminator` |
 
-### Vectors, Exceptions and Utilities
+### Vec2D
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `turtle.Vec2D(x, y)` | O(1) | O(1) | A tuple subclass: `+`, `-` and `rotate(angle)` build a new vector, `abs()` is the length, and `*` is the dot product with a vector and scaling with a number |
+| `turtle.Vec2D(x, y)` | O(1) | O(1) | `x` and `y` are numbers of fixed size, as every bound here assumes. A subclass of [`tuple`](../builtins/tuple.md), which supplies indexing, `len()`, comparison and hashing: a vector equals the plain pair and hashes like it, and a slice of one is a plain tuple |
+| `vec + other`, `Vec2D.__add__(other)`, `vec - other`, `Vec2D.__sub__(other)` | O(1) | O(1) | A new vector, component by component. `other` may be a plain pair, on the right only: `(1, 2) + vec` concatenates into a plain tuple of four, and `(1, 2) - vec` raises `TypeError` |
+| `vec * other`, `Vec2D.__mul__(other)` | O(1) | O(1) | With a `Vec2D`, the inner product, a number; with a number, a new scaled vector. A plain pair is neither, so convert it to a `Vec2D` first |
+| `number * vec`, `Vec2D.__rmul__(number)` | O(1) | O(1) | A new scaled vector for an `int` or `float`; a `Fraction` raises `TypeError` here, so write it on the right |
+| `-vec`, `Vec2D.__neg__()` | O(1) | O(1) | A new vector |
+| `abs(vec)`, `Vec2D.__abs__()` | O(1) | O(1) | The length, a `float` |
+| `Vec2D.rotate(angle)` | O(1) | O(1) | A new vector, turned counterclockwise by `angle` degrees |
+| `repr(vec)`, `str(vec)`, `Vec2D.__repr__()` | O(1) | O(1) | Rounds each component to two decimals, as in `(3.00,4.00)`; `tuple(vec)` has the exact values |
+| `copy.copy(vec)`, `copy.deepcopy(vec)`, `pickle.dumps(vec)`, `Vec2D.__getnewargs__()` | O(1) | O(1) | `__getnewargs__()` returns the plain pair a copy is built from; the copy is a new, equal `Vec2D` |
+
+### Exceptions and Utilities
+
+| Operation | Time | Space | Notes |
+|-----------|------|-------|-------|
 | `turtle.TurtleGraphicsError` | O(1) | O(1) | A bad shape type, mode, colour, stretch factor or transform |
 | `turtle.Terminator` | O(1) | O(1) | Raised by the next screen update after the window was closed |
 | `turtle.write_docstringdict(filename='turtle_docstringdict')` | O(F) | O(F) | Writes every function's docstring to a module file; F functions |

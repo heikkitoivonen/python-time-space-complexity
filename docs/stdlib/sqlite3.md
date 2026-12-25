@@ -7,13 +7,14 @@ of it.
 
 `n` is the rows in the table a statement reads or writes, `r` the rows it returns or changes, `c`
 the columns in a result row, `p` the parameters bound to a statement, `i` the indexes on a table,
-`q` the characters of SQL text, `s` the compiled statements a connection holds, and `m` the size of a
-whole database. `v` is the TEXT and BLOB bytes a call handles: the values it binds, fetches or
-compares. Integers, floats and NULL cost O(1), and
+`q` the characters of SQL text, `s` the compiled statements a connection holds, `d` the pages an
+open transaction has changed, and `m` the size of a whole database. `v` is the TEXT and BLOB bytes a
+call handles: the values it binds, fetches or compares. Integers, floats and NULL cost O(1), and
 column names are treated as O(1) strings. Custom adapters, converters, row factories and callbacks
 add their own cost. Space bounds count Python objects; SQLite's own workspace - sort buffers, page
 lists, its page cache - is additional. Transaction rows describe the default transaction control:
-`isolation_level`, with `autocommit` (Python 3.12+) left at `LEGACY_TRANSACTION_CONTROL`.
+`isolation_level`, with `autocommit` (Python 3.12+) left at `LEGACY_TRANSACTION_CONTROL`, and a
+rollback journal rather than WAL.
 
 The query rows price SQLite's work, and a Python call pays for whatever part of it runs: `execute()`
 runs a query to its first row, and each fetch runs it to the next, so a fetch can scan many rows to
@@ -40,9 +41,12 @@ return one.
 | `sqlite3.Connection` | O(1) | O(1) | The class `connect()` builds |
 | `Connection.cursor(factory=Cursor)` | O(1) | O(1) | A cursor is a position, not a copy of anything |
 | `Connection.execute(sql, parameters=(), /)`, `Connection.executemany(sql, parameters, /)`, `Connection.executescript(sql_script, /)` | As the `Cursor` method | As the `Cursor` method | Makes a cursor, calls its method, and returns the cursor |
-| `Connection.commit()`, `Connection.rollback()` | O(d) | O(1) | d = pages the transaction changed; a commit is where a file database waits for the disk. Outside a transaction, a no-op |
-| `with connection:` | O(1) + commit | O(1) | Commits on success, rolls back on an exception; does not close |
-| `Connection.close()` | O(s) | O(1) | Finalizes the cached statements; uncommitted changes are lost, not committed |
+| `connection(sql)`, `Connection.__call__(sql)` | Compile | O(1), plus the compiled statement in SQLite | What a miss in the statement cache runs. Called directly it compiles every time and caches nothing, and no public method runs the statement object it returns |
+| `Connection.commit()`, `Connection.rollback()` | O(d) | O(1) | A commit is where a file database waits for the disk. Outside a transaction, a no-op |
+| Entering `with connection:`, `Connection.__enter__()` | O(1) | O(1) | Returns the connection and begins no transaction |
+| Leaving `with connection:`, `Connection.__exit__(type, value, traceback)` | O(d) | O(1) | Commits on success, rolls back on an exception and lets it propagate; does not close. If the commit fails, rolls back and raises its error. With `autocommit=True`, neither commits nor rolls back |
+| `Connection.close()` | O(s + h + d) | O(1) | h = blob handles the connection has ever opened. Finalizes the cached statements; uncommitted changes are rolled back, not committed. A cursor with rows left to read keeps the database open, with any lock it holds, until the cursor goes |
+| Dropping an unclosed connection, `Connection.__del__()` | As `Connection.close()` | O(1) | Closes it, rolling back uncommitted changes, but only when the garbage collector runs: the statement cache refers back to the connection. The method is Python 3.12+, and issues a `ResourceWarning` from Python 3.13 |
 | `Connection.in_transaction`, `Connection.total_changes` | O(1) | O(1) | |
 | `Connection.isolation_level`, `Connection.autocommit` | O(1), plus a commit | O(1) | `autocommit` is Python 3.12+. Setting `isolation_level` to `None`, or `autocommit` to `True`, commits an open transaction first |
 | `Connection.row_factory`, `Connection.text_factory` | O(1) | O(1) | A cursor copies `row_factory` when it is created; the factory then runs once per row, `text_factory` once per TEXT value |
@@ -58,8 +62,8 @@ return one.
 | `Connection.iterdump(*, filter=None)` | O(m) | O(e + w) | A generator: e = the total length of the schema's CREATE statements, fetched up front, w = the longest statement; each row is read as its INSERT is yielded. `filter` is Python 3.13+ |
 | `Connection.backup(target, *, pages=-1, progress=None, name='main', sleep=0.250)` | O(m) | O(1) | Copies `pages` pages per step and calls `progress` after each; the whole database in one step by default. The target holds the O(m) copy |
 | `Connection.serialize(*, name='main')` | O(m) | O(m) | Python 3.11+; the whole database as one `bytes` object |
-| `Connection.deserialize(data, /, *, name='main')` | O(m) | O(m) | Python 3.11+; copies `data` into SQLite, replacing the database |
-| `Connection.blobopen(table, column, rowid, /, *, readonly=False, name='main')` | O(log n) | O(1) | Python 3.11+; finds the row by rowid and reads none of the value |
+| `Connection.deserialize(data, /, *, name='main')` | O(m) | O(1) | Python 3.11+; replaces the database. SQLite holds the O(m) copy of `data` |
+| `Connection.blobopen(table, column, rowid, /, *, readonly=False, name='main')` | O(log n) | O(1) | Python 3.11+; finds the row by rowid and reads none of the value. The connection keeps a weak reference to every handle until it is closed, even for handles already gone |
 | `Connection.getlimit(category, /)`, `Connection.setlimit(category, limit, /)` | O(1) | O(1) | Python 3.11+; categories are the `SQLITE_LIMIT_*` constants |
 | `Connection.getconfig(op, /)`, `Connection.setconfig(op, enable=True, /)` | O(1) | O(1) | Python 3.12+; options are the `SQLITE_DBCONFIG_*` constants |
 | `Connection.Error`, `Connection.Warning`, `Connection.DatabaseError` and the other exception classes | O(1) | O(1) | The module's exception classes, reachable from a connection |
@@ -69,14 +73,15 @@ return one.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `sqlite3.Cursor` | O(1) | O(1) | Instances come from `Connection.cursor()` |
-| `Cursor.execute(sql, parameters=(), /)`, SQL text in the cache | O(p + v + c) + query work | O(p + v + c) | SQLite copies the bound values; `description` is rebuilt |
-| `Cursor.execute(sql, parameters=(), /)`, new SQL text | Compile + O(p + v + c) + query work | O(p + v + c), plus the compiled statement in SQLite | Compiling parses and plans the SQL; the compiled statement joins the cache |
+| `Cursor.execute(sql, parameters=(), /)`, SQL text in the cache, no other cursor still reading that statement | O(p + v + c) + query work | O(p + v + c) | SQLite copies the bound values; `description` is rebuilt |
+| `Cursor.execute(sql, parameters=(), /)`, new SQL text, or another cursor still reading its cached statement | Compile + O(p + v + c) + query work | O(p + v + c), plus the compiled statement in SQLite | Compiling parses and plans the SQL |
 | `Cursor.executemany(sql, seq_of_parameters, /)` | Compile + O(k·p + v) + k runs | O(p + largest set's v), plus the compiled statement in SQLite | k = parameter sets, taken from the iterable one at a time. For INSERT, UPDATE, DELETE and REPLACE; a SELECT raises `ProgrammingError` |
 | `Cursor.executescript(sql_script, /)` | O(q) + each statement's work | O(q) | In the default transaction mode, commits an open transaction first. Bypasses the statement cache, so every run compiles every statement |
 | `Cursor.fetchone()` | O(c + v) + query work | O(c + v) | One row, and the query advanced to the next |
 | `Cursor.fetchmany(size=cursor.arraysize)` | O(b·c + v) + query work | O(b·c + v) | b = rows returned; `arraysize` defaults to 1 |
 | `Cursor.fetchall()` | O(r·c + v) + query work | O(r·c + v) | Holds every remaining row |
-| Iterating a `Cursor` | O(c + v) + query work per row | O(c + v) | Only the current row, unless you keep the rows |
+| `iter(cursor)`, `Cursor.__iter__()` | O(1) | O(1) | Returns the cursor itself, so a second loop resumes where the first stopped |
+| `next(cursor)`, `Cursor.__next__()`, iterating a `Cursor` | O(c + v) + query work per row | O(c + v) | Only the current row, unless you keep the rows |
 | `Cursor.description` | O(1) | O(1) | Built by `execute()`, one seven-tuple per column; the same tuple on every access |
 | `Cursor.rowcount`, `Cursor.lastrowid`, `Cursor.arraysize` | O(1) | O(1) | |
 | `Cursor.connection`, `Cursor.row_factory` | O(1) | O(1) | `row_factory` starts as the connection's at creation |
@@ -88,23 +93,31 @@ return one.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `sqlite3.Row(cursor, data)` | O(1) | O(1) | Keeps the value tuple and the cursor's description; set `row_factory = sqlite3.Row` to get these |
-| `row[i]` | O(1) | O(1) | Tuple indexing |
-| `row[name]` | O(c) | O(1) | Compares the key with each column name in turn; ASCII letters match case-insensitively |
-| `row[i:j]`, `len(row)`, iterating a `Row` | O(j - i), O(1), O(c) | O(j - i), O(1), O(1) | |
+| `row[i]`, `Row.__getitem__(i)` | O(1) | O(1) | Tuple indexing |
+| `row[name]`, `Row.__getitem__(name)` | O(c) | O(1) | Compares the key with each column name in turn; all-ASCII names match case-insensitively. A name that is not there raises `IndexError` |
+| `row[i:j]`, `Row.__getitem__(slice)` | O(j - i) | O(j - i) | A plain tuple, not a `Row` |
+| `len(row)`, `Row.__len__()` | O(1) | O(1) | |
+| `iter(row)`, `Row.__iter__()` | O(1), O(c) to exhaust | O(1) | Iterates the values, not the names |
 | `Row.keys()` | O(c) | O(c) | A new list of the column names on every call |
-| `row == other`, `hash(row)` | O(c + v) | O(1) | Compare and hash the column names and the values |
+| `row == other`, `Row.__eq__()`, `row != other`, `Row.__ne__()` | O(c + v) | O(1) | Compares the column names, then the values; a `Row` never equals a plain tuple |
+| `hash(row)`, `Row.__hash__()` | O(c + v) | O(1) | Hashes the column names and the values. From Python 3.14 a repeat on the same row is O(1) |
+| `row < other` (and `<=`, `>`, `>=`), `Row.__lt__()`, `Row.__le__()`, `Row.__gt__()`, `Row.__ge__()` | O(1) | O(1) | Rows are not ordered: the operators raise `TypeError` |
 
 ### Blob
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `sqlite3.Blob` | O(1) | O(1) | Python 3.11+; from `Connection.blobopen()` |
-| `Blob.read(length=-1, /)` | O(k) | O(k) | k = bytes read. The first time a handle reaches offset o, by any read or write, it also walks the O(o) of pages before it; the handle remembers them |
-| `Blob.write(data, /)` | O(k) | O(1) | k = bytes written; a blob cannot change length |
+| `Blob.read(length=-1, /)` | O(k), plus O(o) on first reach | O(k) | k = bytes read. o = bytes before that place in the row, earlier columns included. The first time a handle reaches it, by any read, write or index, it walks the pages before it, and remembers them until something else writes to the table |
+| `Blob.write(data, /)` | O(k), plus O(o) on first reach | O(1) | k = bytes written; a blob cannot change length |
 | `Blob.seek(offset, origin=os.SEEK_SET, /)`, `Blob.tell()` | O(1) | O(1) | |
-| `len(blob)`, `blob[i]`, `blob[i] = byte` | O(1) | O(1) | |
-| `blob[i:j:step]`, `blob[i:j:step] = data` | O(j - i) | O(j - i) | The whole span is read even when the step skips most of it |
-| `Blob.close()` | O(1) | O(1) | Also on leaving a `with` block |
+| `len(blob)`, `Blob.__len__()` | O(1) | O(1) | |
+| `blob[i]`, `Blob.__getitem__(i)`, `blob[i] = byte`, `Blob.__setitem__(i, byte)` | O(1), plus O(o) on first reach | O(1) | The byte is an `int` |
+| `blob[i:j:step]`, `Blob.__getitem__(slice)` | O(j - i), plus O(o) on first reach | O(j - i) | The whole span is read even when the step skips most of it. A negative step raises unless the slice is empty |
+| `blob[i:j:step] = data`, `Blob.__setitem__(slice, data)` | O(j - i), plus O(o) on first reach | O(1), O(j - i) with a step | `data` must be exactly as long as the slice. With a step, the whole span is read, patched and written back |
+| `del blob[i]`, `del blob[i:j]`, `Blob.__delitem__()` | O(1) | O(1) | Raises `TypeError`: a blob cannot change length |
+| `Blob.close()` | O(1), plus a commit | O(1) | Outside a transaction, closing the last writable handle commits what was written |
+| `with blob:`, `Blob.__enter__()`, `Blob.__exit__(type, value, traceback)` | As `Blob.close()` | O(1) | Returns the handle, and closes it but not the connection on leaving. An exception propagates and undoes no write |
 
 ### Queries
 
@@ -267,7 +280,9 @@ assert counted == 20000
 
 assert streamed * 100 < collected
 
-cursor = connection.execute('SELECT id FROM t')
+cursor = connection.execute('SELECT id FROM t ORDER BY id')
+assert iter(cursor) is cursor           # O(1)
+assert next(cursor) == (0,)             # O(c + v)
 cursor.arraysize = 500
 assert len(cursor.fetchmany()) == 500   # O(b·c + v)
 
@@ -297,8 +312,9 @@ assert row[0] == 0            # O(1) - tuple indexing
 assert row['c0'] == 0         # O(c) - found on the first comparison
 assert row['c59'] == 59       # O(c) - found on the sixtieth
 assert len(row.keys()) == 60  # O(c)
+assert row[1:3] == (1, 2)     # O(j - i) - a plain tuple
 
-# ASCII names match case-insensitively
+# All-ASCII names match case-insensitively
 assert row['C0'] == 0
 
 connection.close()
@@ -418,6 +434,7 @@ with connection.blobopen('files', 'data', 1) as blob:   # O(log n) - by rowid
     blob.write(b'hello')                                # O(k)
     blob.seek(500_000)
     assert blob.read(5) == b'hello'                     # O(k)
+    assert blob[500_000] == ord('h')                    # O(1) - this handle has been there
 
 connection.close()
 ```
@@ -532,6 +549,8 @@ connection.close()
 - Index the columns you filter or sort on, and check with `EXPLAIN QUERY PLAN` rather than assuming
 - Iterate a cursor instead of calling `fetchall()` when the result may be large
 - Wrap a batch in one transaction; a commit per row waits for the disk once per row
+- Close a connection yourself, or with `contextlib.closing()`; a dropped one waits for the garbage
+  collector
 - Reuse one `Blob` handle for many reads deep into a large blob
 
 ❌ **Avoid**:
@@ -551,7 +570,8 @@ connection.close()
 - **Python 3.12+**: `Connection.autocommit` and `LEGACY_TRANSACTION_CONTROL`; `setconfig()` and
   `getconfig()` with the build-dependent `SQLITE_DBCONFIG_*` constants; `enable_shared_cache()`
   removed; `version` and `version_info` deprecated
-- **Python 3.13+**: `iterdump()` takes `filter`
+- **Python 3.13+**: `iterdump()` takes `filter`; a connection collected without `close()` issues a
+  `ResourceWarning`
 - **Python 3.14+**: `version` and `version_info` removed
 - **Python 3.15+**: `SQLITE_KEYWORDS`; every `connect()` parameter after `database` is
   keyword-only, and the leading parameters of `create_function()`, `create_aggregate()`,

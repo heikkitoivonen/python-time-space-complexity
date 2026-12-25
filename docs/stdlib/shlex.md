@@ -31,11 +31,12 @@ opens.
 | `shlex.shlex(instream=None, infile=None, posix=False, punctuation_chars=False)` | O(1); O(n) for a `str` | O(1); O(n) for a `str` | A stream is read lazily; a `str` is first copied into a `StringIO`. With no `instream` the lexer reads `sys.stdin` |
 | `shlex.get_token()` | O(c + k²) | O(k + m) | O(1) when a pushed-back token is waiting; a skipped comment is read as one line |
 | `shlex.read_token()` | O(c + k²) | O(k + m) | The raw read under `get_token()`, without pushback or source inclusion |
-| Iterating a `shlex` | O(c + k²) per token | O(k + m) per token | One `get_token()` per step, with its bounds; stops at `eof` |
+| `iter(lexer)`, `shlex.__iter__()` | O(1) | O(1) | Returns the lexer itself, so a second loop resumes where the first stopped |
+| `next(lexer)`, `shlex.__next__()`, iterating a `shlex` | O(c + k²) per token | O(k + m) per token | One `get_token()` per step, with its bounds, its pushback and its source handling; stops at `eof`, which a quoted empty string is not in either mode |
 | `shlex.push_token(tok)` | O(1) | O(1) | `get_token()` returns the most recently pushed token first |
-| `shlex.push_source(newstream, newfile=None)` | O(1); O(n) for a `str` | O(1); O(n) for a `str` | Stacks the current stream, file name and line number; reading continues from `newstream` |
+| `shlex.push_source(newstream, newfile=None)` | O(1); O(n) for a `str` | O(1); O(n) for a `str` | Stacks the current stream, file name and line number; reading continues from `newstream`. If the lexer has already reached the end of its input, the last source pushed is closed without yielding a token |
 | `shlex.pop_source()` | O(1) | O(1) | Closes the current stream and resumes the one below it; `get_token()` does this at the end of a pushed source |
-| `shlex.sourcehook(newfile)` | O(1) | O(1) | Opens `newfile`, relative to the current file's directory; `get_token()` calls it with the token after the `source` keyword. The open itself is not priced here |
+| `shlex.sourcehook(newfile)` | O(1) | O(1) | Opens `newfile`, relative to the current file's directory; `get_token()` calls it with the token after the `source` keyword. If reading that file name reaches the end of the input, as in `source inc` with nothing after it, the file is opened and closed without yielding a token. The open itself is not priced here |
 | `shlex.error_leader(infile=None, lineno=None)` | O(1) | O(1) | Formats `"file", line N: ` from the current file name and line |
 | `shlex.commenters`, `shlex.wordchars`, `shlex.whitespace`, `shlex.whitespace_split`, `shlex.quotes`, `shlex.escape`, `shlex.escapedquotes`, `shlex.punctuation_chars` | O(1) | O(1) | Settings consulted per input character; changing them changes the tokens, not the bound. `punctuation_chars` is read-only after construction |
 | `shlex.posix`, `shlex.eof`, `shlex.instream`, `shlex.infile`, `shlex.lineno`, `shlex.token`, `shlex.source`, `shlex.debug` | O(1) | O(1) | Lexer state; `eof` is `None` in POSIX mode and `''` otherwise |
@@ -116,6 +117,9 @@ assert stream.tell() < 10  # only the first token has been read
 lexer.push_token('again')  # O(1)
 assert lexer.get_token() == 'again'  # O(1) - the pushed token comes first
 assert lexer.get_token() == '--fast'
+
+assert iter(lexer) is lexer  # O(1) - a lexer is its own iterator
+assert next(lexer) == 'target'  # O(c + k²) - the next get_token()
 ```
 
 ### Punctuation Characters

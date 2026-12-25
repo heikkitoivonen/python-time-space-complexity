@@ -248,7 +248,10 @@ Only single-underscore modules such as `_thread` and `python -m` entry points
 `antigravity` are all in it. `antigravity` and `idlelib.idle` run a program on
 import, so the audit reads their names from source instead of importing them. The generic codec classes
 each `encodings` module repeats are not in the official API inventory, so they
-land under needs-classification rather than as misses.
+land under needs-classification rather than as misses. A dunder method of a
+documented class is audited like any other name, though it is found at runtime
+rather than in the inventory (see *Dunder Methods* in the
+`documenting-complexity-modules` skill).
 
 Local work and CI both run on Linux, so a module that only exists on another
 platform - `winreg`, `msvcrt`, `asyncio.windows_events` - is reported under

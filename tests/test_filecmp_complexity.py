@@ -33,6 +33,17 @@ Measurement scope:
   exactly two per common file, and every attribute is computed once. `subdirs`
   builds one object of the caller's class per common subdirectory and lists
   none of them.
+* `dircmp.__getattr__()`: on a pair holding 3 files and 2 subdirectories per
+  side, the attributes stored by the first read of each of the twelve computed
+  names are exactly its own group and the groups it depends on. An override
+  that records its calls sees one per group on the way to `same_files` and
+  none on a second read. An unknown name raises `AttributeError` on
+  directories that do not exist, with no `os.listdir` or `os.stat` call.
+* After a listing fails, a second read on the same object can succeed without
+  retrying it: with both directories missing, `common_dirs`, `same_files` and
+  `subdirs` come back empty; with only the right one missing, `left_list` comes back
+  complete and `common_dirs` empty.
+* `dircmp[str]` is a `types.GenericAlias` whose origin is `dircmp`.
 * `report()` on a tree with common subdirectories makes two `os.listdir`
   calls; `report_partial_closure()` makes two per pair at the top two levels;
   `report_full_closure()` makes two per common directory pair and none for a
@@ -83,6 +94,7 @@ import shutil
 import subprocess
 import sys
 import textwrap
+import types
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -370,6 +382,20 @@ def make_pair(root: pathlib.Path, files: int, dirs: int) -> tuple[str, str]:
     return str(root / "l"), str(root / "r")
 
 
+LISTED = {"left_list", "right_list"}
+MATCHED = LISTED | {"common", "left_only", "right_only"}
+SPLIT = MATCHED | {"common_dirs", "common_files", "common_funny"}
+COMPARED = SPLIT | {"same_files", "diff_files", "funny_files"}
+# Each computed attribute, with everything stored once it has been read.
+COMPUTED = {
+    **dict.fromkeys(LISTED, LISTED),
+    **dict.fromkeys(MATCHED - LISTED, MATCHED),
+    **dict.fromkeys(SPLIT - MATCHED, SPLIT),
+    **dict.fromkeys(COMPARED - SPLIT, COMPARED),
+    "subdirs": SPLIT | {"subdirs"},
+}
+
+
 class TestDircmpIsLazy:
     """`dircmp()` | O(1): nothing is listed or stat'ed until an attribute is
     read, each attribute pays only for the phases it needs, and each is
@@ -441,6 +467,74 @@ class TestDircmpIsLazy:
         for name in names:
             assert getattr(comparison, name) is first[name]
         assert (stats.calls, listings.calls) == counts
+
+    def test_the_groups_name_every_computed_attribute(self) -> None:
+        assert COMPUTED.keys() == filecmp.dircmp.methodmap.keys()
+
+    @pytest.mark.parametrize("name", sorted(COMPUTED))
+    def test_a_first_read_stores_its_group_and_the_groups_it_needs(
+        self, tmp_path: pathlib.Path, name: str
+    ) -> None:
+        left, right = make_pair(tmp_path, files=3, dirs=2)
+        comparison = filecmp.dircmp(left, right)
+        assert not COMPUTED.keys() & vars(comparison).keys()
+
+        getattr(comparison, name)
+
+        assert COMPUTED.keys() & vars(comparison).keys() == COMPUTED[name]
+
+    def test_getattr_runs_on_the_first_read_only(self, tmp_path: pathlib.Path) -> None:
+        asked: list[str] = []
+
+        class Recording(filecmp.dircmp):  # type: ignore[type-arg]
+            def __getattr__(self, attr: str) -> Any:
+                asked.append(attr)
+                return super().__getattr__(attr)  # type: ignore[misc]
+
+        left, right = make_pair(tmp_path, files=3, dirs=2)
+        comparison = Recording(left, right)
+
+        _ = comparison.same_files
+        assert asked == ["same_files", "common_files", "common", "left_list"]
+
+        _ = comparison.same_files, comparison.diff_files, comparison.common_dirs
+        assert len(asked) == 4
+
+    def test_an_unknown_name_raises_and_lists_nothing(
+        self, stats: CallCounter, listings: CallCounter
+    ) -> None:
+        comparison = filecmp.dircmp("/no/such/left", "/no/such/right")
+
+        with pytest.raises(AttributeError, match="no_such_name"):
+            _ = comparison.no_such_name  # type: ignore[attr-defined]
+        assert (stats.calls, listings.calls) == (0, 0)
+
+    @pytest.mark.parametrize("name", ["common_dirs", "same_files", "subdirs"])
+    def test_a_second_read_after_a_failed_listing_is_empty(self, name: str) -> None:
+        comparison = filecmp.dircmp("/no/such/left", "/no/such/right")
+        with pytest.raises(FileNotFoundError):
+            getattr(comparison, name)
+
+        assert len(getattr(comparison, name)) == 0
+
+        with pytest.raises(FileNotFoundError):
+            getattr(filecmp.dircmp("/no/such/left", "/no/such/right"), name)
+
+    def test_a_second_read_after_a_failed_listing_is_partial(self, tmp_path: pathlib.Path) -> None:
+        left, _ = make_pair(tmp_path, files=3, dirs=2)
+        comparison = filecmp.dircmp(left, str(tmp_path / "missing"))
+        with pytest.raises(FileNotFoundError):
+            _ = comparison.common_dirs
+
+        assert comparison.common_dirs == []
+        assert set(comparison.left_list) == {"f000", "f001", "f002", "d000", "d001"}
+
+    def test_subscripting_the_class_builds_an_alias(self) -> None:
+        alias = filecmp.dircmp[str]
+
+        assert isinstance(alias, types.GenericAlias)
+        assert alias.__origin__ is filecmp.dircmp
+        assert alias.__args__ == (str,)
 
     def test_subdirs_builds_children_without_listing_them(
         self, tmp_path: pathlib.Path, listings: CallCounter

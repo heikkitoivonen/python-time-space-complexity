@@ -30,10 +30,15 @@ pattern's own cost is not in the bounds.
 
 ### SortKey
 
+A `StrEnum`, so a member compares, hashes and formats as the string in its `value`.
+[The `enum` page](enum.md) prices what it shares with every enumeration: `repr()`, copying,
+pickling, `dir()`, iteration and `SortKey[name]`.
+
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `pstats.SortKey.CALLS`, `SortKey.CUMULATIVE`, `SortKey.FILENAME`, `SortKey.LINE`, `SortKey.NAME`, `SortKey.NFL`, `SortKey.PCALLS`, `SortKey.STDNAME`, `SortKey.TIME` | O(1) | O(1) | String enum members; `sort_stats()` takes them or the strings they stand for |
-| `pstats.SortKey(value)` | O(1) | O(1) | Accepts the alternative spellings too: `SortKey('ncalls') is SortKey.CALLS` |
+| `pstats.SortKey(value)` | O(1) for a spelling of a member, O(v) for any other string | O(1), or O(v) | v = the length of `value`. Accepts the alternative spellings too: `SortKey('ncalls') is SortKey.CALLS`, although that member equals only `'calls'`. Any other string, a prefix included, raises a `ValueError` that quotes it |
+| `SortKey.__new_member__(cls, *values)` | O(n) | O(n) | n = the characters in one member's spellings; makes the member while the class is built and registers every spelling after the first. `SortKey(value)` does not reach it |
 
 ### FunctionProfile and StatsProfile
 

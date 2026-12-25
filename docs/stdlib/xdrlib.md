@@ -60,6 +60,8 @@ A `Packer` row's space is the bytes it adds to the buffer, `get_buffer()`'s is i
 |-----------|------|-------|-------|
 | `xdrlib.Error` | O(1) | O(1) | Raised by `Unpacker.done()`; the message is in `.msg` |
 | `xdrlib.ConversionError` | O(1) | O(1) | A subclass of `Error`, raised for a value of the wrong type or out of range for it, and for a list marker other than 0 or 1 |
+| `repr(error)`, `Error.__repr__()` | O(m) | O(m) | m = the message's length. The `repr()` of the message alone, without the class name; `ConversionError` inherits it |
+| `str(error)`, `Error.__str__()` | O(1) | O(1) | The message itself, `.msg`; `ConversionError` inherits it |
 
 ## Packing and Unpacking
 

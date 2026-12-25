@@ -103,6 +103,30 @@ Measurement scope:
   characters keeps each 4x step under 8x, one attempt as for `match()`.
 * `re.PatternError` is `re.error` from 3.13, and absent before; `pos`,
   `lineno` and `colno` locate the error in a multi-line pattern.
+* Comparing, hashing and showing a `Pattern`, over `[ab]` repeated 500, 5,000
+  and 50,000 times: each 10x step costs `hash()` between 4x and 40x and `==`
+  between two compiles 4x to 60x, wider because the programs, 12 KB to 1.2 MB,
+  outgrow the CPU's faster caches; `pattern == pattern` at the largest size
+  costs under 1/20 of comparing two compiles. Two compiles either side of
+  `purge()` are equal with equal hashes; a changed flag, a changed group name,
+  `(?:a)` for `a`, or `bytes` for `str` makes them unequal. A `str` subclass
+  counting `__hash__` calls is hashed on both of two `hash(pattern)` calls, so
+  the `Pattern` keeps no hash of its own. Neither `==` nor `hash()` allocates
+  over 2,000 bytes at 200,000 characters. `repr()` of a 20,000-character
+  pattern is under 250 characters, yet peaks over 20,000 bytes, and between 5x
+  and 20x that at 200,000.
+* `repr()` of a `Match` is under 110 characters for matches of 100,000 and
+  1,000,000 characters. Its peak is over twice the match's length where the
+  match is part of the subject, for the copy and the copy's `repr()`, and
+  between one and one and a half times it where the match is the whole subject,
+  which is not copied. `match[group]` returns what `group(group)`
+  does, by number and by name; a name is hashed once and compared once among
+  1,000 named groups.
+* `copy.copy()` and `copy.deepcopy()` of a `Pattern` and of a `Match` return the
+  object itself. The reducer registered for `Pattern` gives the text and the
+  flags as its only arguments, and loading a pickled one calls the compiler.
+  Pickling a `Match` raises `TypeError` from protocol 2 up; protocols 0 and 1
+  write bytes that raise `TypeError` when loaded.
 * Every fenced Python block runs in its own subprocess, on every supported
   version, and a mutated assertion in one of them is asserted to fail. The
   catastrophic-backtracking block is asserted to run its nested pattern only
@@ -126,6 +150,12 @@ Not settled here:
   `Pattern.flags`, `Pattern.groups`, `Match.pos`, `Match.endpos` and
   `PatternError.msg` and `.pattern` are stored attributes, read from
   Modules/_sre/sre.c and Lib/re/_constants.py; only their values are asserted.
+* The pattern text was a `str` in every comparison and hash that is timed. That
+  the compiled program compared and hashed is O(n) words is the Space bound of
+  `re.compile`, read from Lib/re/_compiler.py: a class compiles to at most a
+  fixed number of words.
+* The operators and other dunders `RegexFlag` takes from `enum` are settled in
+  tests/test_enum_complexity.py; only its `str()` and `repr()` are asserted.
 * `re.Scanner`, `Pattern.scanner` and `Match.regs` are undocumented and not on
   the page.
 * Nesting depth: a pattern nested 500 groups deep raises
@@ -135,8 +165,11 @@ Not settled here:
 
 from __future__ import annotations
 
+import copy
+import copyreg
 import operator
 import pathlib
+import pickle
 import re
 import subprocess
 import sys
@@ -937,6 +970,263 @@ class TestPatternAttributes:
         assert many_time < one_time * 3, f"1 group {one_time:.0f} ns, 2,000 {many_time:.0f} ns"
 
 
+class CountingStr(str):
+    """A string that counts the calls to its own hash and equality."""
+
+    hashes = 0
+    comparisons = 0
+
+    def __hash__(self) -> int:
+        self.hashes += 1
+        return super().__hash__()
+
+    def __eq__(self, other: object) -> bool:
+        self.comparisons += 1
+        return super().__eq__(other)
+
+
+def compile_afresh(pattern: Any, flags: int = 0) -> re.Pattern[Any]:
+    """A `Pattern` the cache did not supply."""
+    re.purge()
+    return re.compile(pattern, flags)
+
+
+@pytest.mark.usefixtures("clean_pattern_cache")
+class TestPatternsCompareAndHash:
+    """`pattern1 == pattern2` | O(n), O(1) for the same object; `hash(pattern)`
+    | O(n), not cached; ordering refused.
+
+    The timings take the fastest of 100 samples, most well under a
+    millisecond, so that a busy machine leaves some of them undisturbed."""
+
+    REPEATS = (500, 5_000, 50_000)
+
+    def test_two_compiles_of_one_text_are_equal(self) -> None:
+        first = compile_afresh(r"(?P<word>\w+)-\d")
+        second = compile_afresh(r"(?P<word>\w+)-\d")
+
+        assert first is not second
+        assert first == second and not first != second
+        assert hash(first) == hash(second)
+
+    def test_the_text_and_the_flags_both_count(self) -> None:
+        plain = re.compile("a")
+
+        assert plain != re.compile("a", re.IGNORECASE)
+        assert plain != re.compile("a", re.MULTILINE), "no anchor, so only the flag differs"
+        assert re.compile("(?i)a") != re.compile("a", re.IGNORECASE), "same flags, another text"
+        assert plain != re.compile("(?:a)"), "the same language, another text"
+        assert re.compile("(?P<x>a)") != re.compile("(?P<y>a)")
+        assert plain != re.compile(b"a")
+        assert plain != "a"
+
+    @pytest.mark.timing
+    def test_comparing_two_compiles_is_linear_and_one_with_itself_is_not(self) -> None:
+        times = []
+        for repeat in self.REPEATS:
+            first, second = compile_afresh("[ab]" * repeat), compile_afresh("[ab]" * repeat)
+            assert first == second and first.pattern is not second.pattern
+            inner = 50_000 // repeat
+            times.append(best_ns(lambda a=first, b=second: a == b, repeats=100, inner=inner))
+        longest = compile_afresh("[ab]" * self.REPEATS[-1])
+        same = best_ns(lambda: longest == longest, repeats=100, inner=100)
+
+        steps = [later / earlier for earlier, later in zip(times, times[1:], strict=False)]
+        assert all(4 < step < 60 for step in steps), f"10x the pattern: {times} ns, steps {steps}"
+        assert same * 20 < times[-1], f"itself {same:.0f} ns, another compile {times[-1]:.0f} ns"
+
+    @pytest.mark.timing
+    def test_every_hash_is_linear(self) -> None:
+        """Each pattern is hashed once before the clock starts, so a cached
+        hash would cost the same at every size."""
+        times = []
+        for repeat in self.REPEATS:
+            pattern = compile_afresh("[ab]" * repeat)
+            hash(pattern)
+            inner = max(1, 5_000 // repeat)
+            times.append(best_ns(lambda p=pattern: hash(p), repeats=100, inner=inner))
+
+        steps = [later / earlier for earlier, later in zip(times, times[1:], strict=False)]
+        assert all(4 < step < 40 for step in steps), f"10x the pattern: {times} ns, steps {steps}"
+
+    def test_the_pattern_keeps_no_hash_of_its_own(self) -> None:
+        text = CountingStr("ab")
+        pattern = re.compile(text)
+        assert pattern.pattern is text
+        text.hashes = 0
+
+        first = hash(pattern)
+        assert text.hashes == 1
+        assert hash(pattern) == first
+        assert text.hashes == 2
+
+        table = {pattern: 1}
+        assert text.hashes == 3, "one more to store the key"
+        assert table[pattern] == 1
+        assert text.hashes == 4, "and one to look it up"
+
+    def test_neither_allocates_with_the_pattern(self) -> None:
+        first, second = compile_afresh("x" * 200_000), compile_afresh("x" * 200_000)
+
+        def compare_and_hash() -> bool:
+            return first == second and hash(first) == hash(second)
+
+        assert compare_and_hash()  # warm
+        peak = peak_bytes(compare_and_hash)
+
+        assert peak < 2_000, f"200,000 characters peaked at {peak} bytes"
+
+    def test_ordering_is_refused(self) -> None:
+        first, second = re.compile("a"), re.compile("b")
+
+        for name in ("lt", "le", "gt", "ge"):
+            assert getattr(first, f"__{name}__")(second) is NotImplemented
+            with pytest.raises(TypeError, match="not supported between instances"):
+                getattr(operator, name)(first, second)
+
+
+@pytest.mark.usefixtures("clean_pattern_cache")
+class TestReprsBuildMoreThanTheyShow:
+    """`repr(pattern)` | O(n) | O(n) and `repr(match)` | O(g) | O(g): a
+    bounded result cut from a `repr()` of the whole text."""
+
+    def test_a_pattern_shows_its_flags_and_200_characters(self) -> None:
+        flags = re.IGNORECASE | re.MULTILINE
+
+        assert re.compile("a.b").flags == re.UNICODE
+        assert repr(re.compile("a.b")) == "re.compile('a.b')"
+        assert repr(re.compile("a.b", re.UNICODE)) == "re.compile('a.b')"
+        assert repr(re.compile("a.b", flags)) == "re.compile('a.b', re.IGNORECASE|re.MULTILINE)"
+        cut = repr("x" * 1_000)[:200]
+        assert repr(re.compile("x" * 1_000)) == f"re.compile({cut})"
+        assert repr(re.compile("x" * 1_000, re.I)) == f"re.compile({cut}, re.IGNORECASE)"
+
+    def test_a_match_shows_its_span_and_50_characters(self) -> None:
+        short = re.search("b+", "abbc")
+        long = re.search("x+", "a" + "x" * 1_000)
+
+        assert repr(short) == "<re.Match object; span=(1, 3), match='bb'>"
+        cut = repr("x" * 1_000)[:50]
+        assert repr(long) == f"<re.Match object; span=(1, 1001), match={cut}>"
+
+    def test_a_pattern_s_whole_text_is_formatted(self) -> None:
+        small, large = re.compile("x" * 20_000), re.compile("x" * 200_000)
+        repr(small)  # warm
+
+        small_peak = peak_bytes(lambda: repr(small))
+        large_peak = peak_bytes(lambda: repr(large))
+
+        assert len(repr(small)) < 250 and len(repr(large)) < 250
+        assert small_peak > 20_000, f"20,000 characters peaked at {small_peak} bytes"
+        assert 5 < large_peak / small_peak < 20, f"{small_peak} bytes, then {large_peak}"
+
+    def test_a_match_s_whole_text_is_formatted(self) -> None:
+        pattern = re.compile("x+")
+        small, large = pattern.match("x" * 100_000 + "-"), pattern.match("x" * 1_000_000 + "-")
+        repr(small)  # warm
+
+        small_peak = peak_bytes(lambda: repr(small))
+        large_peak = peak_bytes(lambda: repr(large))
+
+        assert len(repr(small)) < 110 and len(repr(large)) < 110
+        assert small_peak > 2 * 100_000, f"a copy and its repr() peaked at {small_peak} bytes"
+        assert large_peak > 2 * 1_000_000, f"a copy and its repr() peaked at {large_peak} bytes"
+        assert 5 < large_peak / small_peak < 20, f"{small_peak} bytes, then {large_peak}"
+
+    def test_a_match_of_the_whole_subject_is_formatted_without_a_copy(self) -> None:
+        found = re.compile("x+").match("x" * 1_000_000)
+        repr(found)  # warm
+
+        peak = peak_bytes(lambda: repr(found))
+
+        assert 1_000_000 < peak < 1_500_000, f"1,000,000 characters peaked at {peak} bytes"
+
+
+class TestMatchSubscription:
+    """`match[group]`, `Match.__getitem__(group)`: `group()` with one argument."""
+
+    def test_it_answers_as_group_does(self) -> None:
+        found = re.fullmatch(r"(?P<head>a+)(b)?", "aaa")
+        assert found is not None
+
+        for group in (0, 1, 2, "head"):
+            assert found[group] == found.group(group)
+        assert found[0] is found["head"] is found.string, "the whole of an exact str subject"
+        assert found[2] is None, "a group that took no part"
+
+    def test_an_unknown_group_raises(self) -> None:
+        found = re.fullmatch(r"(?P<head>a+)", "aaa")
+        assert found is not None
+
+        for group in (2, -1, "tail"):
+            with pytest.raises(IndexError, match="no such group"):
+                found[group]
+
+    def test_a_name_is_looked_up_rather_than_searched_for(self) -> None:
+        pattern = re.compile("".join(f"(?P<g{index}>a)" for index in range(1_000)))
+        found = pattern.match("a" * 1_000)
+        assert found is not None
+        name = CountingStr("g999")
+
+        assert found[name] == "a"
+        assert name.hashes == 1 and name.comparisons == 1
+
+
+@pytest.mark.usefixtures("clean_pattern_cache")
+class TestCopyingAndPickling:
+    """Copying returns the object; a `Pattern` pickles as text and flags, and
+    a `Match` does not pickle."""
+
+    def test_a_copy_is_the_object_itself(self) -> None:
+        pattern = re.compile(r"(?P<word>\w+)")
+        found = pattern.search(bytes(8).hex())
+        assert found is not None
+
+        for original in (pattern, found):
+            assert copy.copy(original) is original
+            assert copy.deepcopy(original) is original
+
+    def test_a_pattern_pickles_as_its_text_and_flags(self) -> None:
+        pattern = re.compile("[ab]+", re.IGNORECASE)
+
+        reduced: Any = copyreg.dispatch_table[re.Pattern](pattern)
+
+        assert reduced[1:] == (("[ab]+", re.IGNORECASE | re.UNICODE),)
+
+    def test_loading_a_pattern_compiles_it(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        compiler = compiler_module()
+        real = compiler.compile
+        calls: list[object] = []
+
+        def counting(pattern: object, flags: int) -> object:
+            calls.append(pattern)
+            return real(pattern, flags)
+
+        pattern = re.compile("ab", re.IGNORECASE)
+        data = pickle.dumps(pattern)
+        re.purge()
+        monkeypatch.setattr(compiler, "compile", counting)
+
+        loaded = pickle.loads(data)
+
+        assert calls == ["ab"]
+        assert loaded == pattern and loaded is not pattern
+        assert pickle.loads(data) is loaded, "a second load hits the cache"
+
+    def test_a_match_does_not_pickle(self) -> None:
+        found = re.match("a", "a")
+
+        with pytest.raises(TypeError, match="cannot pickle"):
+            pickle.dumps(found)
+        for protocol in range(2, pickle.HIGHEST_PROTOCOL + 1):
+            with pytest.raises(TypeError, match="cannot pickle"):
+                pickle.dumps(found, protocol)
+        for protocol in (0, 1):
+            data = pickle.dumps(found, protocol)
+            with pytest.raises(TypeError):
+                pickle.loads(data)
+
+
 class TestEscape:
     """`re.escape(pattern)` | O(n) | O(n)."""
 
@@ -1021,6 +1311,19 @@ class TestFlagsAndExceptions:
         assert re.L is re.LOCALE
         assert isinstance(re.I | re.M, re.RegexFlag)
         assert isinstance(re.DEBUG, re.RegexFlag)
+
+    def test_a_flag_s_str_is_its_names(self) -> None:
+        both = re.IGNORECASE | re.MULTILINE
+
+        assert str(re.IGNORECASE) == repr(re.IGNORECASE) == "re.IGNORECASE"
+        assert str(both) == repr(both) == "re.IGNORECASE|re.MULTILINE"
+
+    def test_the_types_subscript_to_a_generic_alias(self) -> None:
+        classes: list[Any] = [re.Pattern, re.Match]
+        for cls in classes:
+            alias = cls[str]
+            assert type(alias) is types.GenericAlias
+            assert alias.__origin__ is cls and alias.__args__ == (str,)
 
     def test_noflag_is_zero(self) -> None:
         assert re.NOFLAG == 0

@@ -28,19 +28,28 @@ Measurement scope:
   assignment and deletion; a name in first position costs one for the three
   lookups; `add_header()` costs none. The list passed in is asserted to be the
   one mutated, `items()` a copy, and a non-str value in the last pair to be
-  rejected at construction.
+  rejected at construction. Names that count their `lower()` calls show the
+  same h and one for the scans, and none for `len()`, `str()`, `bytes()`,
+  `repr()` and `add_header()`. `len()` does not iterate at 10 and 10,000
+  headers; `str()`, `bytes()` and `repr()` render every pair in order, and
+  their traced peaks grow more than 100x between those sizes.
 * `FileWrapper` over a counting file: 25,000 bytes at a 10,000-byte block are
   four `read(10000)` calls, the last returning nothing. Through
   `SimpleHandler`, whose `sendfile()` returns `False`, a wrapped file is read
-  in the same blocks.
+  in the same blocks. `iter()` returns the wrapper and reads nothing, and a
+  loop after a `next()` starts at the second block. The peak of one `next()`
+  grows more than 100x from a 2,000-byte block to a 2,000,000-byte one, and
+  stays under 3,000,000 bytes there: one block, not two.
 * `shift_path_info()` and `request_uri()`: traced peak grows more than 100x
   from a 10-segment `PATH_INFO` to a 10,000-segment one. `setup_testing_defaults()`
   adds the same keys to an empty environ and to one with 10,000 unrelated
   entries, and leaves existing values alone.
 * Server: `WSGIServer` is an `HTTPServer` and not a `ThreadingMixIn`;
-  `make_server()` calls `socket.getfqdn()` once; over loopback a request is
-  answered as HTTP/1.0 with the connection closed, and a 70,000-byte request
-  line gets a 414 without the application being called. `get_environ()` on a
+  `make_server()` calls `socket.getfqdn()` once; `with` yields the server
+  itself and closes its socket, also when the block raises; over loopback a
+  request is answered as HTTP/1.0 with the connection closed, and a
+  70,000-byte request line gets a 414 without the application being called.
+  `get_environ()` on a
   handler with 10 and 1,000 distinct request headers returns a copy of the
   base environ plus one `HTTP_*` entry per header; a repeated header merges
   into one comma-separated entry, and `Content-Type` and `Content-Length` go
@@ -59,6 +68,15 @@ Measurement scope:
   from 10 to 10,000 response headers at 10 extra entries: `check_environ()`
   and `check_headers()` format the environ and header list into their
   assertion messages before testing the condition.
+* `wsgiref.types`: the protocols' own methods return `None`, a subclass that
+  defines nothing can be instantiated and returns `None` from each, and the
+  protocols refuse instantiation, subscription, `isinstance()` and
+  `issubclass()`. `InputStream.__subclasshook__()` refuses on 3.11; from 3.12
+  a metaclass whose `__mro__` counts what is read from it shows each of the
+  four methods searched for in every one of 51 and 501 classes. From 3.14 it
+  also asks whether the class is a `Generic` once per class lacking a method,
+  each a walk of the MRO; before that it leaves an empty `__annotations__` on
+  each of those classes, which is the O(L) space.
 * Every fenced Python block runs in its own subprocess, and a mutated
   assertion in one of them is asserted to fail.
 
@@ -68,6 +86,13 @@ Not settled here:
   and `serve_forever()` are read from Lib/wsgiref/handlers.py and
   simple_server.py; the tests observe their parts (one write per chunk, one
   environ entry per header) rather than timing the whole.
+* That each `issubclass(C, Generic)` in the 3.14 hook walks the MRO is read
+  from Objects/typeobject.c; the calls are counted, not timed. The O(1) of
+  subclassing a protocol is read from `Protocol.__init_subclass__` in
+  Lib/typing.py, for a class with that one base and no type variables. The
+  hook is not measured on a class that annotates a method without defining it.
+* The classes `validator()` wraps iterators and streams in are undocumented;
+  only what a wrapped application's caller sees of them is covered.
 * Network and resolver costs: what `socket.getfqdn()` costs depends on the
   local resolver; only that `make_server()` calls it is observed. That a slow
   application delays other clients follows from the missing `ThreadingMixIn`
@@ -81,12 +106,14 @@ Not settled here:
   on Windows; no test here exercises them.
 * `log_exception()`'s O(f) and `demo_app()`'s O(e log e) are read from source;
   only the frame cap and the one-line-per-entry output are observed.
-* Header name and value lengths, environ value lengths and request bodies are
+* Header name and value lengths, which `lower()` and rendering read in full,
+  environ value lengths and request bodies are
   not varied; the page prices them as O(1) or leaves them to the application.
 """
 
 from __future__ import annotations
 
+import gc
 import http.client
 import importlib
 import io
@@ -99,6 +126,7 @@ import sys
 import textwrap
 import threading
 import tracemalloc
+import typing
 from collections.abc import Callable, Iterable, Iterator
 from http.server import HTTPServer
 from typing import Any
@@ -134,6 +162,19 @@ def peak_bytes(func: Callable[[], Any]) -> int:
         return tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
+
+
+def quiet_peak_bytes(func: Callable[[], Any]) -> int:
+    """`peak_bytes` of a warmed callable, with no collection inside the trace."""
+    func()
+    enabled = gc.isenabled()
+    gc.collect()
+    gc.disable()
+    try:
+        return peak_bytes(func)
+    finally:
+        if enabled:
+            gc.enable()
 
 
 def request_environ(**extra: Any) -> dict[str, Any]:
@@ -514,6 +555,16 @@ class CountingList(list[tuple[str, str]]):
             yield pair
 
 
+class CountingName(str):
+    """A header name that counts how often any of them is lower-cased."""
+
+    lowered = 0
+
+    def lower(self) -> str:
+        CountingName.lowered += 1
+        return super().lower()
+
+
 class TestHeadersScanTheList:
     """`Headers` rows: lookups, assignment and deletion are O(h) scans of the
     wrapped list; `add_header()` appends without one."""
@@ -557,6 +608,59 @@ class TestHeadersScanTheList:
         self.FIRST_MATCH[name](wrapped)
 
         assert counting.yielded == 1
+
+    @pytest.mark.parametrize("size", [10, 10_000])
+    def test_a_scan_lower_cases_each_name_it_reaches(self, size: int) -> None:
+        def lowered(operation: Callable[[Headers], Any]) -> int:
+            wrapped = Headers()
+            pairs = [(CountingName(f"X-{index}"), "v") for index in range(size)]
+            wrapped._headers = pairs  # type: ignore[attr-defined]  # noqa: SLF001
+            CountingName.lowered = 0
+            operation(wrapped)
+            return CountingName.lowered
+
+        for name, operation in self.OPERATIONS.items():
+            assert lowered(operation) == size, name
+        for name, operation in self.FIRST_MATCH.items():
+            assert lowered(operation) == 1, name
+        for unscanned in (len, str, bytes, repr, lambda h: h.add_header("X-0", "v")):
+            assert lowered(unscanned) == 0
+
+    def test_len_does_not_iterate(self) -> None:
+        for size in (10, 10_000):
+            wrapped, counting = self.counted(size)
+
+            assert len(wrapped) == size
+            assert counting.yielded == 0
+
+    @pytest.mark.parametrize("render", [str, bytes, repr])
+    def test_rendering_covers_every_header(self, render: Callable[[Headers], Any]) -> None:
+        peaks = []
+        for size in (10, 10_000):
+            wrapped = Headers([(f"X-{index}", "v") for index in range(size)])
+            text = render(wrapped)
+            text = text.decode() if isinstance(text, bytes) else text
+            assert re.findall(r"X-\d+", text) == wrapped.keys()
+            peaks.append(quiet_peak_bytes(lambda wrapped=wrapped: render(wrapped)))
+
+        assert peaks[1] > peaks[0] * 100, f"1,000x the headers: {peaks}"
+
+    def test_repr_is_the_class_name_around_the_pairs(self) -> None:
+        class Custom(Headers):
+            pass
+
+        pairs = [("A", "1"), ("a", "2")]
+
+        assert repr(Headers(pairs)) == f"Headers({pairs!r})"
+        assert repr(Custom(pairs)) == f"Custom({pairs!r})"
+
+    def test_a_loop_over_the_headers_raises(self) -> None:
+        wrapped = Headers([("A", "1")])
+
+        with pytest.raises(AttributeError, match="lower"):
+            for _ in wrapped:  # type: ignore[attr-defined]
+                pass
+        assert [name for name, _ in wrapped.items()] == ["A"]
 
     def test_add_header_does_not_scan(self) -> None:
         wrapped, counting = self.counted(10_000)
@@ -648,6 +752,31 @@ class TestFileWrapperReadsBlocks:
         FileWrapper(source)
 
         assert source.reads == []
+
+    def test_iter_returns_the_wrapper_and_reads_nothing(self) -> None:
+        source = CountingFile(b"aabbc")
+        wrapper = FileWrapper(source, blksize=2)
+
+        assert iter(wrapper) is wrapper
+        assert source.reads == []
+        assert next(wrapper) == b"aa"
+        assert source.reads == [2]
+        assert list(wrapper) == [b"bb", b"c"]
+        assert list(wrapper) == []
+
+    def test_one_step_holds_one_block(self) -> None:
+        source = io.BytesIO(b"x" * 8_000_000)
+        peaks = []
+        for blksize in (2_000, 2_000_000):
+            wrapper = FileWrapper(source, blksize)
+            source.seek(0)
+            peaks.append(quiet_peak_bytes(lambda wrapper=wrapper: next(wrapper)))
+
+        assert peaks[1] > peaks[0] * 100, f"1,000x the block: {peaks}"
+        assert peaks[1] < 3_000_000, f"more than one block held: {peaks}"
+
+    def test_the_handler_names_this_class(self) -> None:
+        assert BaseHandler.wsgi_file_wrapper is FileWrapper
 
     def test_the_handler_iterates_a_wrapped_file(self) -> None:
         source = CountingFile(b"x" * 25_000)
@@ -773,6 +902,30 @@ class TestTheDevelopmentServer:
             assert server.get_app() is not None
 
         assert calls == ["127.0.0.1"]
+
+    def test_the_with_block_yields_the_server_and_closes_it(self) -> None:
+        server = make_server("127.0.0.1", 0, text_app([b""]), handler_class=QuietHandler)
+        with server as entered:
+            assert entered is server
+            assert server.fileno() >= 0
+        assert server.fileno() == -1
+
+        server = make_server("127.0.0.1", 0, text_app([b""]), handler_class=QuietHandler)
+        with pytest.raises(ValueError, match="boom"), server:
+            raise ValueError("boom")
+        assert server.fileno() == -1
+
+    def test_leaving_the_with_block_calls_server_close(self) -> None:
+        closed: list[bool] = []
+
+        class Recording(WSGIServer):
+            def server_close(self) -> None:
+                closed.append(True)
+                super().server_close()
+
+        with make_server("127.0.0.1", 0, demo_app, Recording, QuietHandler):
+            assert closed == []
+        assert closed == [True]
 
     def test_set_app_and_get_app(self) -> None:
         app = text_app([b""])
@@ -951,23 +1104,117 @@ class TestValidatorChecksEachRequest:
         assert peaks[1] > peaks[0] * 20, f"1,000x the response headers: {peaks}"
 
 
+PROTOCOL_METHODS = {
+    "StartResponse": ("__call__",),
+    "InputStream": ("read", "readline", "readlines", "__iter__"),
+    "ErrorStream": ("flush", "write", "writelines"),
+    "FileWrapper": ("__call__",),
+}
+
+
 class TestTypesAreStatic:
-    """`wsgiref.types` holds protocols and aliases for type checkers only."""
+    """`wsgiref.types` holds protocols and aliases for type checkers only:
+    empty bodies, and refusals of every run-time check but the direct hook."""
 
-    def test_the_names_exist_and_are_not_runtime_checkable(self) -> None:
+    @staticmethod
+    def protocol(name: str) -> Any:
+        return getattr(importlib.import_module("wsgiref.types"), name)
+
+    def test_the_names_exist(self) -> None:
         types = importlib.import_module("wsgiref.types")
-        for name in (
-            "StartResponse",
-            "WSGIEnvironment",
-            "WSGIApplication",
-            "InputStream",
-            "ErrorStream",
-            "FileWrapper",
-        ):
-            assert hasattr(types, name)
 
-        with pytest.raises(TypeError):
-            isinstance(io.BytesIO(), types.InputStream)
+        assert {*PROTOCOL_METHODS, "WSGIEnvironment", "WSGIApplication"} == set(types.__all__)
+        assert all(hasattr(types, name) for name in types.__all__)
+
+    @pytest.mark.parametrize(("name", "methods"), PROTOCOL_METHODS.items())
+    def test_the_bodies_are_empty(self, name: str, methods: tuple[str, ...]) -> None:
+        arguments = {"__call__": 2, "write": 1, "writelines": 1}
+        protocol = self.protocol(name)
+        bare = type("Bare", (protocol,), {})()
+
+        for method in methods:
+            given = [None] * arguments.get(method, 0)
+            assert getattr(protocol, method)(None, *given) is None
+            assert getattr(bare, method)(*given) is None
+        with pytest.raises(TypeError, match="cannot be instantiated"):
+            protocol()
+
+    @pytest.mark.parametrize("name", list(PROTOCOL_METHODS))
+    def test_they_are_not_runtime_checkable(self, name: str) -> None:
+        protocol = self.protocol(name)
+        having = type("Having", (), dict.fromkeys(PROTOCOL_METHODS[name], lambda self: None))
+
+        with pytest.raises(TypeError, match="runtime_checkable"):
+            isinstance(having(), protocol)
+        with pytest.raises(TypeError, match="runtime_checkable"):
+            issubclass(having, protocol)
+
+    @pytest.mark.parametrize("name", list(PROTOCOL_METHODS))
+    def test_they_are_not_generic(self, name: str) -> None:
+        protocol = self.protocol(name)
+
+        with pytest.raises(TypeError, match="not a generic class"):
+            protocol[bytes]
+        with pytest.raises(TypeError, match="not a generic class"):
+            protocol.__class_getitem__(bytes)
+
+    @pytest.mark.parametrize("name", list(PROTOCOL_METHODS))
+    def test_a_direct_hook_call_looks_for_the_methods_from_312(self, name: str) -> None:
+        hook = self.protocol(name).__subclasshook__
+        methods = dict.fromkeys(PROTOCOL_METHODS[name], lambda self: None)
+        having = type("Having", (), methods)
+        lacking = type("Lacking", (), {})
+
+        if sys.version_info >= (3, 12):
+            assert hook(having) is True
+            assert hook(lacking) is NotImplemented
+        else:
+            for cls in (having, lacking):
+                with pytest.raises(TypeError, match="runtime_checkable"):
+                    hook(cls)
+
+    @pytest.mark.skipif(
+        sys.version_info < (3, 12), reason="version: the hook raises before searching on 3.11"
+    )
+    @pytest.mark.parametrize("depth", [50, 500])
+    def test_the_hook_searches_the_whole_mro(
+        self, depth: int, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        reads = 0
+        generic_checks = 0
+
+        class CountingMro(type):
+            @property
+            def __mro__(cls) -> Iterator[type]:  # type: ignore[override]
+                nonlocal reads
+                for base in type.__dict__["__mro__"].__get__(cls):
+                    reads += 1
+                    yield base
+
+        methods = PROTOCOL_METHODS["InputStream"]
+        cls = CountingMro("Base", (), dict.fromkeys(methods, lambda self: None))
+        for index in range(depth):
+            cls = CountingMro(f"Level{index}", (cls,), {})
+        classes = type.__dict__["__mro__"].__get__(cls)
+
+        def stored_annotations() -> int:
+            return sum("__annotations__" in vars(base) for base in classes)
+
+        def record(target: Any, bases: Any) -> bool:
+            nonlocal generic_checks
+            generic_checks += target is cls and bases is typing.Generic
+            return issubclass(target, bases)
+
+        monkeypatch.setattr(typing, "issubclass", record, raising=False)
+        assert stored_annotations() == 0
+
+        assert self.protocol("InputStream").__subclasshook__(cls) is True
+
+        assert reads == len(methods) * (depth + 1)
+        if sys.version_info >= (3, 14):
+            assert (generic_checks, stored_annotations()) == (len(methods) * depth, 0)
+        else:
+            assert (generic_checks, stored_annotations()) == (0, depth)
 
 
 def _blocks() -> list[tuple[int, str]]:

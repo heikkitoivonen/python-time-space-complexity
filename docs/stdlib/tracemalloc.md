@@ -12,9 +12,9 @@ per traceback, at most the `nframe` passed to `start()` (1 by default); `d` is t
 call stack at an allocation; `u` is the distinct tracebacks among a snapshot's traces; `r` is the
 distinct tracebacks the tracer has recorded since tracing started or was last cleared, which
 freeing a block does not forget; `g` is the groups a statistics call returns; and `p` is the
-filters passed to `filter_traces()`. Filename hashing and matching are priced at O(1) per frame.
-The bounds assume the default memory domain; each further domain a C extension tracks through the
-C API adds one table to walk.
+filters passed to `filter_traces()`. Hashing, comparing, matching and formatting one frame's
+filename and line are priced at O(1). The bounds assume the default memory domain; each further
+domain a C extension tracks through the C API adds one table to walk.
 
 ## Complexity Reference
 
@@ -39,12 +39,18 @@ C API adds one table to walk.
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `Snapshot.statistics(key_type, cumulative=False)` | O(t·f + g log g) | O(u) | g = groups returned, largest first; O(t + u·f + g log g) on Python 3.14+ unless `cumulative=True`; `'traceback'` and `cumulative=True` take O(u·f) space |
-| `Snapshot.compare_to(old_snapshot, key_type, cumulative=False)` | O(t·f + g log g) | O(u) | Groups both snapshots, so t and u count both; otherwise as `statistics()` |
+| `Snapshot.statistics(key_type, cumulative=False)` | O(t·f + g log g), or O(t·f + f·g log g) for `'traceback'` | O(u) | g = groups returned, largest first. Groups tied on size and count are ordered by comparing their tracebacks, which hold f frames for `'traceback'` and one otherwise. The t·f term is t + u·f on Python 3.14+ unless `cumulative=True`; `'traceback'` and `cumulative=True` take O(u·f) space |
+| `Snapshot.compare_to(old_snapshot, key_type, cumulative=False)` | O(t·f + g log g), or O(t·f + f·g log g) for `'traceback'` | O(u) | Groups both snapshots, so t and u count both. Largest absolute `size_diff` first, then by size, absolute `count_diff` and count; only groups tied on all four compare tracebacks. Otherwise as `statistics()` |
 | `Snapshot.filter_traces(filters)` | O(t·p) | O(t) | A new snapshot sharing the tracebacks; `all_frames=True` tests every frame, O(t·p·f) |
 | `Snapshot.dump(filename)` | O(t + u·f) | O(t + u·f) | Pickles the snapshot; each shared traceback is written once |
 | `Snapshot.load(filename)` | O(t + u·f) | O(t + u·f) | Static method; the loaded tracebacks are shared again |
-| `Snapshot.traces` | O(1) | O(1) | A sequence of `Trace`; `len()` and indexing are O(1), iterating and `in` are O(t) |
+| `Snapshot.traces` | O(1) | O(1) | A sequence of `Trace` objects, each built when it is read |
+| `len(snapshot.traces)`, `snapshot.traces.__len__()` | O(1) | O(1) | |
+| `snapshot.traces[i]`, `snapshot.traces.__getitem__(i)` | O(1), or O(k) for a slice | O(1), or O(k) | Builds a new `Trace`; a slice of k traces returns a tuple of k new ones |
+| Iterating `snapshot.traces` | O(t) | O(1) | A new `Trace` per step |
+| `trace in snapshot.traces`, `snapshot.traces.__contains__(trace)` | O(t·f) | O(1) | Compares the stored records, building no `Trace`; O(t) when none matches `trace` in both size and most recent frame |
+| `snapshot.traces == other.traces`, `snapshot.traces.__eq__(other.traces)` | O(t·f) | O(1) | Compares the traces in order. Snapshots themselves compare by identity, so a loaded one is unequal to the original while their `traces` are equal |
+| `repr(snapshot.traces)`, `snapshot.traces.__repr__()` | O(1) | O(1) | Shows the number of traces only |
 | `Snapshot.traceback_limit` | O(1) | O(1) | The `nframe` in force when the snapshot was taken |
 
 ### Trace
@@ -53,12 +59,24 @@ C API adds one table to walk.
 |-----------|------|-------|-------|
 | `Trace.size`, `Trace.domain` | O(1) | O(1) | Bytes in the block, and the address space it was traced in |
 | `Trace.traceback` | O(f) | O(f) | Builds a new `Traceback` on every access |
+| `trace == other`, `Trace.__eq__(other)` | O(f) | O(1) | Compares domain, size, frames and `total_nframe`, not the block's address: two blocks of one size allocated by one line on equal stacks have equal traces |
+| `hash(trace)`, `Trace.__hash__()` | O(f) | O(1) | Hashes what `==` compares |
+| `str(trace)`, `Trace.__str__()` | O(f) | O(f) | Builds the `Traceback` to show its oldest stored frame, then the size |
+| `repr(trace)`, `Trace.__repr__()` | O(f) | O(f) | Shows every stored frame |
 
 ### Traceback
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `len(traceback)`, `traceback[i]` | O(1) | O(1) | Frames run oldest first; `traceback[i]` builds a `Frame` |
+| `len(traceback)`, `Traceback.__len__()` | O(1) | O(1) | |
+| `traceback[i]`, `Traceback.__getitem__(i)` | O(1), or O(k) for a slice | O(1), or O(k) | Frames run oldest first; builds a new `Frame`. A slice of k frames returns a tuple of k new ones, not a `Traceback` |
+| Iterating a `Traceback` (`Traceback.__iter__()`) or `reversed(traceback)` (`Traceback.__reversed__()`) | O(f) | O(1) | A new `Frame` per step, none before the first; `reversed()` starts from the most recent |
+| `frame in traceback`, `Traceback.__contains__(frame)` | O(f) | O(1) | Compares filename and line, building no `Frame`; pass a `Frame`, since a `(filename, lineno)` tuple raises `AttributeError` |
+| `traceback == other`, `Traceback.__eq__(other)` | O(f) | O(1) | Compares the stored frames and ignores `total_nframe` |
+| `<`, `<=`, `>`, `>=`: `Traceback.__lt__(other)`, `Traceback.__le__(other)`, `Traceback.__gt__(other)`, `Traceback.__ge__(other)` | O(f) | O(1) | Compares frame by frame from the oldest, so tracebacks that share their outer callers are walked past them |
+| `hash(traceback)`, `Traceback.__hash__()` | O(f) | O(1) | Hashes the stored frames |
+| `str(traceback)`, `Traceback.__str__()` | O(1) | O(1) | The oldest stored frame only, which is the allocating line only when one frame is stored |
+| `repr(traceback)`, `Traceback.__repr__()` | O(f) | O(f) | Shows every stored frame, and `total_nframe` when it is set |
 | `Traceback.total_nframe` | O(1) | O(1) | The stack depth at the allocation, which can exceed `len(traceback)`; set on `Trace.traceback` only, `None` elsewhere |
 | `Traceback.format(limit=None, most_recent_first=False)` | O(f) | O(f) | Plus `linecache`: the first line read from a file loads that whole file |
 
@@ -67,6 +85,9 @@ C API adds one table to walk.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `Frame.filename`, `Frame.lineno` | O(1) | O(1) | |
+| `frame == other`, `Frame.__eq__(other)`, `hash(frame)`, `Frame.__hash__()` | O(1) | O(1) | Filename and line; a frame never equals a plain `(filename, lineno)` tuple |
+| `<`, `<=`, `>`, `>=`: `Frame.__lt__(other)`, `Frame.__le__(other)`, `Frame.__gt__(other)`, `Frame.__ge__(other)` | O(1) | O(1) | By filename, then line |
+| `str(frame)`, `Frame.__str__()`, `repr(frame)`, `Frame.__repr__()` | O(1) | O(1) | `str()` is `filename:lineno` |
 
 ### Filter
 
@@ -86,7 +107,11 @@ C API adds one table to walk.
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `Statistic.size`, `Statistic.count`, `Statistic.traceback` | O(1) | O(1) | Total bytes and blocks in one group |
+| `Statistic.size`, `Statistic.count`, `Statistic.traceback` | O(1) | O(1) | Total bytes and blocks in one group; the traceback holds one frame unless grouped by `'traceback'` |
+| `stat == other`, `Statistic.__eq__(other)` | O(f) | O(1) | Compares traceback, size and count |
+| `hash(stat)`, `Statistic.__hash__()` | O(f) | O(1) | Hashes what `==` compares |
+| `str(stat)`, `Statistic.__str__()` | O(1) | O(1) | Size, count and the traceback's oldest frame, which for a group by `'traceback'` is the allocating line only when one frame is stored |
+| `repr(stat)`, `Statistic.__repr__()` | O(f) | O(f) | Shows every frame |
 
 ### StatisticDiff
 
@@ -94,6 +119,10 @@ C API adds one table to walk.
 |-----------|------|-------|-------|
 | `StatisticDiff.size`, `StatisticDiff.count`, `StatisticDiff.traceback` | O(1) | O(1) | The group in the newer snapshot |
 | `StatisticDiff.size_diff`, `StatisticDiff.count_diff` | O(1) | O(1) | Newer minus older; the list is sorted by the absolute `size_diff` |
+| `diff == other`, `StatisticDiff.__eq__(other)` | O(f) | O(1) | Compares traceback, size, count and both differences |
+| `hash(diff)`, `StatisticDiff.__hash__()` | O(f) | O(1) | Hashes what `==` compares |
+| `str(diff)`, `StatisticDiff.__str__()` | O(1) | O(1) | As for `Statistic`, plus both differences |
+| `repr(diff)`, `StatisticDiff.__repr__()` | O(f) | O(f) | Shows every frame |
 
 ## Tracing Costs Every Allocation
 
@@ -270,7 +299,8 @@ with tempfile.TemporaryDirectory() as directory:
     snapshot.dump(path)  # O(t + u·f)
     loaded = tracemalloc.Snapshot.load(path)  # O(t + u·f)
 
-assert len(loaded.traces) == len(snapshot.traces)
+assert loaded.traces == snapshot.traces  # O(t·f)
+assert loaded != snapshot  # O(1) - snapshots compare by identity
 assert loaded.statistics('lineno') == snapshot.statistics('lineno')
 ```
 
@@ -304,6 +334,9 @@ assert growth[0].traceback[0].filename == __file__
 
 ### Formatting a Traceback
 
+`str()` of a traceback, and of a statistic that holds one, shows only the oldest stored frame. With
+more than one frame stored, use `format()` or `traceback[-1]` to see the line that allocated.
+
 ```python
 import tracemalloc
 
@@ -316,7 +349,9 @@ traceback = tracemalloc.get_object_traceback(block)
 tracemalloc.stop()
 
 assert 1 < len(traceback) <= 5
-assert traceback[-1].filename == __file__  # the most recent frame is last
+assert traceback[-1].filename == __file__  # O(1) - the most recent frame is last
+assert traceback[-1] in traceback  # O(f)
+assert str(traceback) == str(traceback[0]) != str(traceback[-1])  # O(1) - the oldest frame
 
 lines = traceback.format()  # O(f), plus reading the source through linecache
 assert any('bytearray(1000)' in line for line in lines)
@@ -346,7 +381,8 @@ assert traceback.format(most_recent_first=True)[0] == lines[-2]
 ## Version Notes
 
 - **Python 3.14+**: Tuple hashes are cached, so `statistics()` and `compare_to()` without
-  `cumulative=True` hash each distinct traceback once: O(t + u·f + g log g)
+  `cumulative=True` hash each distinct traceback once: grouping is O(t + u·f), not O(t·f). Hashing
+  the same `Trace`, `Traceback`, `Statistic` or `StatisticDiff` again is O(1)
 - **All Python 3**: Only allocations made after `start()` are traced
 
 ## Related Modules

@@ -6,18 +6,18 @@ series of small registrations; the work happens in `parse_args()`, which walks t
 and then visits every argument the parser declares, and in help formatting, which renders
 text only when it is asked for.
 
-`n` is the strings on the command line, `k` is the options among them (`-v`, `--out=x`), and `s`
-is the strings that start with `-` without being an exact option spelling (see *Option
-Spellings*); `a` is the arguments added to the parser, counting each option spelling
-(`-v, --verbose` counts twice); `c` is the values in a `choices` container; `g` is the arguments in
-one mutually exclusive group; `d` is the keyword arguments passed, or a namespace's attributes;
-`h` is the characters of help or usage text produced; and `m` is the characters of an error
-message. A parser is assumed to declare a handful of
-positional arguments, of spellings per argument and of aliases per subcommand, and few mutually
-exclusive groups: each group adds O(g²) time and space to every parse, which the parsing rows leave
-out. Help text is assumed to break at spaces: `textwrap`'s cost for one word longer than a line is
-not priced. `type` conversion, the action itself, `choices` membership and comparing two attribute values
-are priced at O(1) - a `choices` list is scanned, where a set is not.
+`n` is the strings on the command line, `k` is the options among them (`-v`, `--out=x`), and `s` is
+the strings that start with `-` without being an exact option spelling (see *Option Spellings*); `a`
+is the arguments added to the parser, counting each option spelling (`-v, --verbose` counts twice);
+`c` is the values in a `choices` container; `g` is the arguments in one mutually exclusive group;
+`d` is the keyword arguments passed, or a namespace's attributes; `h` is the characters of help,
+usage or `repr()` text produced; and `m` is the characters of an error message. A parser is assumed
+to declare a handful of positional arguments, of spellings per argument and of aliases per
+subcommand, and few mutually exclusive groups: each group adds O(g²) time and space to every parse,
+which the parsing rows leave out, as they do the O(1) that each name given to `set_defaults()` adds.
+Help text is assumed to break at spaces: `textwrap`'s cost for one word longer than a line is not
+priced. `type` conversion, the action itself, `choices` membership and comparing two attribute
+values are priced at O(1) - a `choices` list is scanned, where a set is not.
 
 ## Complexity Reference
 
@@ -33,6 +33,7 @@ are priced at O(1) - a `choices` list is scanned, where a set is not.
 | `ArgumentParser.get_default(dest)` | O(a) | O(1) | Scans the arguments for `dest`, then the parser-level defaults |
 | `ArgumentParser.register(registry_name, value, object)` | O(1) | O(1) | One dict entry; how names such as `action='store'` are resolved |
 | `ArgumentParser.convert_arg_line_to_args(arg_line)` | O(1) | O(1) | Called once per line of an argument file; the default returns the line as one argument |
+| `repr(parser)`, `ArgumentParser.__repr__()` | O(h) | O(h) | Shows `prog`, `usage`, `description`, `formatter_class`, `conflict_handler` and `add_help`, not the arguments, so it does not grow with a |
 
 ### Parsing
 
@@ -48,8 +49,8 @@ are priced at O(1) - a `choices` list is scanned, where a set is not.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `ArgumentParser.add_subparsers(title, description, prog, dest, required, help, metavar, ...)` | O(a) | O(a) | Renders the usage of the positionals already added into the subcommands' `prog`, unless `prog` is passed |
-| `add_parser(name, aliases=(), help=None, **kwargs)` | O(1) | O(1) | Builds a new `ArgumentParser` and one dict entry per name and alias |
-| Dispatching to a subcommand | O(1) | O(1) | The command name is a dict lookup however many subcommands exist; the subparser then parses the strings after it |
+| `_SubParsersAction.add_parser(name, aliases=(), help=None, **kwargs)` | O(1) | O(1) | Called on the object `add_subparsers()` returns; builds a new `ArgumentParser` and one dict entry per name and alias |
+| Dispatching to a subcommand, `_SubParsersAction.__call__(parser, namespace, values, option_string=None)` | O(1) + the subparser's parse | O(1) + the subparser's parse | The command name is a dict lookup however many subcommands exist; the subparser then runs `parse_known_args()` on the strings after it, with a, n, k and s counted for the subparser, and the attributes it sets are copied onto the parent's namespace |
 
 ### Help and errors
 
@@ -66,11 +67,16 @@ are priced at O(1) - a `choices` list is scanned, where a set is not.
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `argparse.Action(option_strings, dest, nargs=None, ...)` | O(1) | O(1) | Subclass and override `__call__(parser, namespace, values, option_string=None)` for a custom action |
+| `argparse.Action(option_strings, dest, nargs=None, ...)` | O(1) | O(1) | Subclass and override `__call__()` for a custom action |
+| `action(parser, namespace, values, option_string=None)`, `Action.__call__(parser, namespace, values, option_string=None)` | O(1) | O(1) | Raises `NotImplementedError`; a subclass's override does the work. Parsing calls it once each time an option occurs and once per positional; an absent option is not called |
+| `repr(action)`, `Action.__repr__()` | O(h) | O(h) | Each keyword `argparse.Action()` takes, with `choices` and `default` as their own reprs |
 | `Action.format_usage()` | O(1) | O(1) | The spelling shown in the usage line |
-| `argparse.BooleanOptionalAction` | O(1) | O(1) | Adds a `--no-` spelling for each long option |
-| `argparse.FileType(mode='r', bufsize=-1, encoding=None, errors=None)` | O(1) | O(1) | Opens the file when the argument is converted, during parsing; `'-'` is standard input or output |
+| `argparse.BooleanOptionalAction`, `BooleanOptionalAction.__call__(parser, namespace, values, option_string=None)` | O(1) | O(1) | Adds a `--no-` spelling for each long option; called with one of its spellings, it stores `False` for a `--no-` one and `True` for the rest |
+| `argparse.FileType(mode='r', bufsize=-1, encoding=None, errors=None)` | O(1) | O(1) | Nothing is opened until parsing converts the argument |
+| `file_type(string)`, `FileType.__call__(string)` | O(1) | O(1) | One `open()` call for a path; `'-'` is standard input or output, and an `OSError` from `open()` becomes `ArgumentTypeError`, O(m) to format |
+| `repr(file_type)`, `FileType.__repr__()` | O(h) | O(h) | The mode, and each other constructor argument that is not its default |
 | `argparse.ArgumentError`, `argparse.ArgumentTypeError` | O(1) | O(1) | Raise `ArgumentTypeError` from a `type` function to report a bad value |
+| `str(error)`, `ArgumentError.__str__()` | O(m) | O(m) | `argument --name: message`, or the message alone when no argument is named |
 | `argparse.SUPPRESS`, `argparse.OPTIONAL`, `argparse.ZERO_OR_MORE`, `argparse.ONE_OR_MORE`, `argparse.REMAINDER`, `argparse.PARSER` | O(1) | O(1) | String constants; the `nargs` ones decide how many strings an argument takes, not the bound |
 
 ### Namespace
@@ -79,8 +85,9 @@ are priced at O(1) - a `choices` list is scanned, where a set is not.
 |-----------|------|-------|-------|
 | `argparse.Namespace(**kwargs)` | O(d) | O(d) | One attribute per keyword |
 | `vars(namespace)` | O(1) | O(1) | The namespace's own `__dict__`, not a copy |
-| `name in namespace` | O(1) | O(1) | A dict membership test |
-| `namespace == other` | O(d) | O(1) | Compares the two attribute dictionaries |
+| `repr(namespace)`, `Namespace.__repr__()` | O(h) | O(h) | Every attribute, with its value's repr |
+| `name in namespace`, `Namespace.__contains__(key)` | O(1) | O(1) | A dict membership test |
+| `namespace == other`, `Namespace.__eq__(other)` | O(d) | O(1) | Compares the two attribute dictionaries; a `dict` with the same items compares unequal |
 
 ## Parsing a Command Line
 
@@ -88,8 +95,9 @@ are priced at O(1) - a `choices` list is scanned, where a set is not.
 
 `parse_args()` starts by visiting every declared argument to put its default on the namespace,
 unless the namespace already has that attribute or the default is `SUPPRESS`, and ends by visiting
-every argument again for `required`, so a parser with many arguments costs O(a) even for an
-empty command line. Pass the list explicitly to parse something other than `sys.argv[1:]`.
+every argument again for `required`, so a parser with many arguments costs O(a) even for an empty
+command line. The names given to `set_defaults()` are visited on every parse as well. Pass the list
+explicitly to parse something other than `sys.argv[1:]`.
 
 ```python
 import argparse
@@ -327,6 +335,8 @@ attributes['level'] = 3
 assert namespace.level == 3
 
 assert namespace == argparse.Namespace(verbose=True, level=3)  # O(d)
+assert namespace != {'verbose': True, 'level': 3}  # a dict with the same items is not equal
+assert repr(namespace) == 'Namespace(verbose=True, level=3)'  # O(h)
 
 # parse_args() fills a namespace you pass in instead of creating one
 parser = argparse.ArgumentParser()

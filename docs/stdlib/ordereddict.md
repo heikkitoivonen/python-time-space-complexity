@@ -22,27 +22,32 @@ its key up again, so the key's `__hash__` runs on every step.
 |-----------|------|-------|-------|
 | `OrderedDict(iterable=(), /, **kwds)` | O(m) | O(m) | One linked node per new key |
 | `od[key]`, `od.get(key)`, `key in od`, `len(od)` | O(1) | O(1) | Inherited from `dict` unchanged |
-| `od[key] = value` | O(1) amortized | O(1) amortized | A new key is linked at the end; updating an existing key keeps its position |
-| `del od[key]` | O(1) amortized | O(1) | Unlinks the node; raises `KeyError` if the key is missing |
+| `od[key] = value`, `OrderedDict.__setitem__(key, value)` | O(1) amortized | O(1) amortized | A new key is linked at the end; updating an existing key keeps its position |
+| `del od[key]`, `OrderedDict.__delitem__(key)` | O(1) amortized | O(1) | Unlinks the node; raises `KeyError` if the key is missing |
 | `OrderedDict.move_to_end(key, last=True)` | O(1) amortized | O(1) | `last=False` moves it to the front; raises `KeyError` if the key is missing |
 | `OrderedDict.popitem(last=True)` | O(1) amortized | O(1) | Last entry by default, first with `last=False`; raises `KeyError` when empty |
 | `OrderedDict.pop(key[, default])` | O(1) amortized | O(1) | Raises `KeyError` for a missing key without a default |
 | `OrderedDict.setdefault(key, default=None)` | O(1) amortized | O(1) amortized | Inserts at the end only if the key is missing |
-| `OrderedDict.update(other=(), /, **kwds)` | O(m) | O(m) | New keys go to the end in the order supplied |
+| `OrderedDict.update(other=(), /, **kwds)` | O(m) amortized | O(m) amortized | New keys go to the end in the order supplied |
 | `OrderedDict.fromkeys(iterable, value=None)` | O(m) | O(m) | A class method; every key shares one value object |
-| `OrderedDict.copy()` | O(n) | O(n) | Shallow copy in the same order |
+| `OrderedDict.copy()`, `copy.copy(od)` | O(n) | O(n) | Shallow copy in the same order; plus any instance attributes, which only `copy.copy()` carries over |
 | `OrderedDict.clear()` | O(n) | O(1) | Frees every node |
 | `OrderedDict.keys()`, `OrderedDict.values()`, `OrderedDict.items()` | O(1) | O(1) | Live views; iterating one is O(n) and `reversed()` works on each |
-| Iterating an `OrderedDict`, `reversed(od)` | O(1) to start, O(n) to exhaust | O(1) | Walks the linked list, looking each key up again; adding, removing or moving a key meanwhile raises `RuntimeError` |
-| `od == other` | O(n) | O(1) | Order-sensitive when both sides are `OrderedDict`; against a plain `dict`, order is ignored |
-| `od \| other` | O(n + m) | O(n + m) | A new `OrderedDict`; keys new to `od` follow its own |
-| `od \|= other` | O(m) | O(m) | Same as `update(other)` |
+| `iter(od)`, `OrderedDict.__iter__()`, `reversed(od)`, `OrderedDict.__reversed__()` | O(1) to start, O(n) to exhaust | O(1) | Walks the linked list, looking each key up again; adding, removing or moving a key while entries remain to be visited raises `RuntimeError` |
+| `od == other`, `OrderedDict.__eq__(other)`, `od != other`, `OrderedDict.__ne__(other)` | O(n) | O(1) | Order-sensitive when both sides are `OrderedDict`; against a plain `dict`, order is ignored. O(1) when the lengths differ |
+| `od < other`, `OrderedDict.__lt__(other)`, `od <= other`, `OrderedDict.__le__(other)`, `od > other`, `OrderedDict.__gt__(other)`, `od >= other`, `OrderedDict.__ge__(other)` | O(1) | O(1) | Return `NotImplemented`, so `<` between two `OrderedDict` objects raises `TypeError` |
+| `od \| other`, `OrderedDict.__or__(other)` | O(n + m) | O(n + m) | A new `OrderedDict`; keys new to `od` follow its own. Handles only a `dict`, or from Python 3.15 a `frozendict`; any other `other` is left to its own `__ror__`, or raises `TypeError` |
+| `other \| od`, `OrderedDict.__ror__(other)` | O(n + m) | O(n + m) | Handles the same types; with a plain `dict` on the left the result is an `OrderedDict` with that `dict`'s keys first. Any other `dict` subclass, or a `frozendict`, on the left runs its own `\|` first |
+| `od \|= other`, `OrderedDict.__ior__(other)` | O(m) amortized | O(m) amortized | Same as `update(other)`, so `other` can also be an iterable of pairs |
+| `repr(od)`, `str(od)`, `OrderedDict.__repr__()` | O(w) | O(w) | w = length of the result; plus the `repr()` of every key and value |
+| `OrderedDict.__reduce__()` | O(1) | O(1) | The reduction tuple carries an iterator over the items, not a copy of them; `pickle` and `copy.copy()` consume it |
+| `sys.getsizeof(od)`, `OrderedDict.__sizeof__()` | O(1) | O(1) | Counts the tables and the linked nodes, not the keys and values they refer to |
 
 ## Reordering and Popping
 
 The linked list is what `dict` does not have. Moving a key to either end and popping from either
-end each touch one node, so an `OrderedDict` works as a deque that also supports O(1) lookup by
-key.
+end each relink a few nodes, however long the list is, so an `OrderedDict` works as a deque that
+also supports O(1) lookup by key.
 
 ```python
 from collections import OrderedDict
@@ -89,12 +94,12 @@ else:
 
 ## Iteration
 
-Iteration walks the list in insertion order, and `reversed()` walks it backwards without building
+Iteration walks the list from front to back, and `reversed()` walks it backwards without building
 a copy. Each step looks the current key up in the table to find the next node, which is why an
 `OrderedDict` iterates more slowly than a `dict` and calls a key's `__hash__` on every step,
 where iterating a `dict` hashes nothing.
-Adding, removing or moving a key while iterating raises `RuntimeError`; assigning to an existing
-key does not.
+Adding, removing or moving a key while entries remain to be visited raises `RuntimeError`;
+assigning to an existing key does not.
 
 ```python
 from collections import OrderedDict
@@ -145,13 +150,16 @@ new key. Updating a key that is already present changes its value but not its po
 from collections import OrderedDict
 
 od = OrderedDict(a=1, b=2)       # O(m)
-od.update([('c', 3), ('a', 9)])  # O(m) - 'a' keeps its place
+od.update([('c', 3), ('a', 9)])  # O(m) amortized - 'a' keeps its place
 assert list(od.items()) == [('a', 9), ('b', 2), ('c', 3)]
 
 merged = od | {'d': 4}  # O(n + m), a new OrderedDict
 assert list(merged) == ['a', 'b', 'c', 'd'] and list(od) == ['a', 'b', 'c']
 
-od |= {'e': 5}  # O(m), in place
+flipped = {'d': 4} | od  # O(n + m), an OrderedDict too
+assert type(flipped) is OrderedDict and list(flipped) == ['d', 'a', 'b', 'c']
+
+od |= {'e': 5}  # O(m) amortized, in place
 assert list(od) == ['a', 'b', 'c', 'e']
 
 copied = od.copy()  # O(n), same order
@@ -161,7 +169,7 @@ defaults = OrderedDict.fromkeys('xyz', 0)  # O(m)
 assert list(defaults.items()) == [('x', 0), ('y', 0), ('z', 0)]
 
 assert od.setdefault('b', 7) == 2   # O(1), present: unchanged
-assert od.setdefault('f', 6) == 6   # O(1), missing: appended
+assert od.setdefault('f', 6) == 6   # O(1) amortized, missing: appended
 assert od.pop('a') == 9 and od.pop('a', None) is None  # O(1)
 od.clear()                          # O(n)
 assert not od

@@ -23,7 +23,46 @@ Measurement scope:
   0 to 255, which CPython caches: two million distinct ints would take 64 MB
   on their own. Distinct values are not timed on those rows.
 * `a == b` for unequal lengths is timed like a constant row against equal
-  arrays, which are timed like a linear row.
+  arrays, which are timed like a linear row. `==` on equal `'d'` arrays,
+  whose items are compared one by one as Python floats rather than as raw
+  values, `<` on equal `'q'` arrays, and `<` between an n-item array and the
+  2,000,001-item array it is a prefix of, with either one on the left (so
+  the work tracks the shorter operand), are linear rows. Arrays that differ
+  at item 0 - `==` and `<` on `'q'`, `==` on `'d'` - are constant rows, so a
+  comparison stops at the first difference. Arrays that differ in an item or
+  in length are unequal. `'d'` items compare as floats, not as bytes: `0.0`
+  equals `-0.0` and two NaNs with the same bytes are unequal. Against a
+  list, `==` is False, `__eq__` returns `NotImplemented` and `<` raises
+  `TypeError`; arrays of different type codes compare by value; ordering
+  falls back to the lengths on a common prefix.
+* `iter(a)`, `sys.getsizeof(a)`, `a[0:10] = ` ten items and `a[0:20:2] = `
+  ten items are constant rows. `del a[::2]`, timed on a fresh copy made
+  outside the timed call, costs between x20 and x1,000 for the 100x step in
+  n; at n = 1,000,000, deleting 500,000 items costs under x200 of deleting
+  10, where O(n·k) would be about x50,000. `iter(a)` is a new iterator, not
+  the array, and two iterators yield distinct objects for one stored value.
+  An extended slice is overwritten in place by an array of its own length,
+  raises `ValueError` for any other non-empty length, and is deleted by an
+  empty array. After 1,000 items and 900 `pop()` calls, `__sizeof__()` less
+  an empty array's is at least 1,000·itemsize.
+* `repr()` of an array of cached values is a linear row, and `repr()` of a
+  1,000-item array evaluates back to an equal array.
+* `__reduce_ex__(p)` for p = 0 to 2 returns the type code and a list equal
+  to `tolist()`; for 3 to `pickle.HIGHEST_PROTOCOL` it returns no list and
+  one `bytes` argument equal to `tobytes()`; both for every code in
+  `array.typecodes`. Protocol 2 (on cached values) and protocol 5 are linear
+  rows. Every code in `array.typecodes` round-trips through `pickle` at
+  every protocol. `pickle.dumps()` itself is not timed: it writes the 16 MB
+  buffer a second time into the pickler's output, and the 100x step then
+  costs over x500 here, too near the x1,000 ceiling to separate from O(n^2)
+  by this step.
+* Two views taken with `memoryview(a)`: releasing one still blocks
+  `append()`, releasing both frees it. A live view blocks `clear()` (3.13+).
+  On 3.12+ `__buffer__(0)` returns a `memoryview` that blocks resizing until
+  `__release_buffer__()` releases it, and `array.array[int]` is a
+  `types.GenericAlias` whose origin is `array.array`.
+* `+` and slice assignment reject a list and an array of another type code;
+  `2 * a == a * 2`.
 * `x in a`, `index()`, `remove()` and `count()` are counted with an object
   whose `__eq__` records calls: a match at position 5 of 1,000 costs 6
   comparisons for the first three and 1,000 for `count()`.
@@ -42,7 +81,7 @@ Measurement scope:
   unchanged while one `del a[10:]` shrinks it. `clear()` (3.13+) on 1,000
   items returns `getsizeof()` to an empty array's. A live `memoryview` sees an item write and makes `append()`,
   `pop()`, `extend()` and slice deletion raise `BufferError`.
-* `fromlist()` leaves the array unchanged on a bad item, `extend()` keeps the
+* `fromlist()` leaves the items unchanged on a bad item, `extend()` keeps the
   items before it; `+=` and slice assignment reject a list, and `extend()`
   and `+=` reject an array of another type code. Item assignment out of
   range of an integer type code raises `OverflowError`. Slices are copies.
@@ -65,14 +104,22 @@ Not settled here:
   `itemsize` are attribute reads, from Modules/arraymodule.c on the 3.11-3.14
   release branches (`clear()` resizes to zero and frees the buffer; the
   allocator's cost for that free is not measured).
-* `a < b` follows the same comparison loop as `==`, which is what is timed;
-  ordering comparisons are not timed separately.
+* `!=`, `<=`, `>` and `>=` take the same path through `array_richcompare()`
+  as the timed `==` and `<` (Modules/arraymodule.c, 3.11-3.15); they are
+  checked for results, not timed.
+* `__getattribute__` is `PyObject_GenericGetAttr` and `__class_getitem__`
+  is `Py_GenericAlias`, both O(1) by source; neither is timed.
+* Slice assignment is timed in n only, at k = 10; its O(k) term is not
+  varied.
 * `byteswap()`, `reverse()`, `tounicode()`, `fromunicode()` and `a * m` are
   timed only in n (and not in m); the tounicode/fromunicode timings use `'w'`
   on 3.13+ and skip the deprecated `'u'`.
 * Element comparison cost is priced O(1); arrays hold only numbers and
   characters, so only a caller's custom `__eq__` can change that, and the
   counting object above is the only such case exercised.
+* The memory comparison with a list assumes 8-byte pointers against 4-byte
+  `'i'` items, as on the 64-bit platforms CI runs; 32-bit builds are not
+  exercised.
 * Item width is varied only by the itemsize checks; the timings use `'q'`,
   `'i'` or `'d'` throughout.
 """
@@ -83,12 +130,14 @@ import array
 import copy
 import io
 import pathlib
+import pickle
 import re
 import subprocess
 import sys
 import textwrap
 import time
 import tracemalloc
+import types
 import warnings
 from collections.abc import Callable
 from typing import Any
@@ -121,6 +170,9 @@ BULK_COPY_ROWS = {
     "frombytes",
     "fromfile",
     "fromunicode",
+    "repr",
+    "__reduce_ex__(2)",
+    "__reduce_ex__(5)",
 }
 
 
@@ -177,6 +229,20 @@ def _cached(n: int) -> list[int]:
     return [i & 255 for i in range(n)]
 
 
+def _shifted(n: int) -> array.array[int]:
+    """`_wide(n)` with its first item changed, so a comparison can stop at once."""
+    values = _wide(n)
+    values[0] = -1
+    return values
+
+
+def _floats(n: int, first: float = 0.5) -> array.array[float]:
+    """n `'d'` items, a type code compared item by item as Python floats."""
+    values = array.array("d", [0.5]) * n
+    values[0] = first
+    return values
+
+
 def _unicode(n: int) -> array.array[str]:
     return array.array("w", "x" * n)  # pyright: ignore[reportArgumentType]
 
@@ -193,6 +259,14 @@ LINEAR: dict[str, Callable[[int], Callable[[], Any]]] = {
     "index(last)": lambda n: (lambda a: lambda: a.index(a[-1]))(_wide(n)),
     "count": lambda n: (lambda a: lambda: a.count(-1))(_wide(n)),
     "== on equal arrays": lambda n: (lambda a, b: lambda: a == b)(_wide(n), _wide(n)),
+    "== on equal 'd' arrays": lambda n: (lambda a, b: lambda: a == b)(_floats(n), _floats(n)),
+    "< on equal arrays": lambda n: (lambda a, b: lambda: a < b)(_wide(n), _wide(n)),
+    "< against a longer array": (
+        lambda n: (lambda a, b: lambda: a < b)(_wide(n), _wide(LARGE + 1))
+    ),
+    "< against a shorter array": (
+        lambda n: (lambda a, b: lambda: a < b)(_wide(LARGE + 1), _wide(n))
+    ),
     "insert(0) + pop(0)": lambda n: (lambda a: lambda: (a.insert(0, 1), a.pop(0)))(_wide(n)),
     "remove(last) + append": (
         lambda n: (lambda a: lambda: (a.remove(a[-1]), a.append(10**9 + n - 1)))(_wide(n))
@@ -207,6 +281,11 @@ LINEAR: dict[str, Callable[[int], Callable[[], Any]]] = {
     "copy.copy": lambda n: (lambda a: lambda: copy.copy(a))(_wide(n)),
     "copy.deepcopy": lambda n: (lambda a: lambda: copy.deepcopy(a))(_wide(n)),
     "tolist": lambda n: (lambda a: a.tolist)(array.array("q", _cached(n))),
+    "repr": lambda n: (lambda a: lambda: repr(a))(array.array("q", _cached(n))),
+    "__reduce_ex__(2)": lambda n: (lambda a: lambda: a.__reduce_ex__(2))(
+        array.array("q", _cached(n))
+    ),
+    "__reduce_ex__(5)": lambda n: (lambda a: lambda: a.__reduce_ex__(5))(_wide(n)),
     "fromlist": lambda n: (lambda src: lambda: array.array("q").fromlist(src))(_cached(n)),
     "tobytes": lambda n: (lambda a: a.tobytes)(_wide(n)),
     "frombytes": lambda n: (lambda raw: lambda: array.array("q").frombytes(raw))(
@@ -227,6 +306,14 @@ CONSTANT: dict[str, Callable[[int], Callable[[], Any]]] = {
     "a[i]": lambda n: (lambda a: lambda: a[n // 2])(_wide(n)),
     "a[i] = x": lambda n: (lambda a: lambda: a.__setitem__(n // 2, 7))(_wide(n)),
     "len": lambda n: (lambda a: lambda: len(a))(_wide(n)),
+    "iter": lambda n: (lambda a: lambda: iter(a))(_wide(n)),
+    "sys.getsizeof": lambda n: (lambda a: lambda: sys.getsizeof(a))(_wide(n)),
+    "a[0:10] = ten items": lambda n: (lambda a, b: lambda: a.__setitem__(slice(0, 10), b))(
+        _wide(n), _wide(10)
+    ),
+    "a[0:20:2] = ten items": lambda n: (lambda a, b: lambda: a.__setitem__(slice(0, 20, 2), b))(
+        _wide(n), _wide(10)
+    ),
     "append + pop()": lambda n: (lambda a: lambda: (a.append(1), a.pop()))(_wide(n)),
     "extend(10) + del a[-10:]": (
         lambda n: (lambda a, src: lambda: (a.extend(src), a.__delitem__(slice(-10, None))))(
@@ -234,6 +321,11 @@ CONSTANT: dict[str, Callable[[int], Callable[[], Any]]] = {
         )
     ),
     "== on unequal lengths": lambda n: (lambda a, b: lambda: a == b)(_wide(n), _wide(n + 1)),
+    "== differing at item 0": lambda n: (lambda a, b: lambda: a == b)(_wide(n), _shifted(n)),
+    "== on 'd' arrays differing at item 0": (
+        lambda n: (lambda a, b: lambda: a == b)(_floats(n), _floats(n, first=-1.0))
+    ),
+    "< differing at item 0": lambda n: (lambda a, b: lambda: a < b)(_wide(n), _shifted(n)),
     "memoryview": lambda n: (lambda a: lambda: memoryview(a).release())(_wide(n)),
     "buffer_info": lambda n: (lambda a: a.buffer_info)(_wide(n)),
 }
@@ -287,6 +379,51 @@ class TestConstantRows:
         assert ratio < 3, f"{name}: 1,000x the items cost x{ratio:.2f}"
 
 
+def _fresh_ns(source: array.array[int], operation: Callable[[Any], Any], repeats: int = 7) -> float:
+    """Fastest of `repeats` runs of operation on a fresh copy of source, the copy untimed."""
+    best: float | None = None
+    for _ in range(repeats):
+        target = source[:]
+        start = time.perf_counter_ns()
+        operation(target)
+        elapsed = time.perf_counter_ns() - start
+        best = elapsed if best is None else min(best, elapsed)
+    assert best is not None
+    return best
+
+
+class TestExtendedSliceDeletion:
+    """`del a[start:stop:step]` is O(n): one pass over the array however many
+    items the step selects. Each run deletes from a fresh copy made outside
+    the timed call."""
+
+    @staticmethod
+    def _every_other(values: array.array[int]) -> None:
+        del values[::2]
+
+    @staticmethod
+    def _ten(values: array.array[int]) -> None:
+        del values[0:20:2]
+
+    @pytest.mark.timing
+    def test_a_hundred_times_the_items_costs_about_a_hundred_times(self) -> None:
+        small, large = _wide(SMALL), _wide(LARGE)
+
+        ratio = _fresh_ns(large, self._every_other) / _fresh_ns(small, self._every_other)
+
+        assert 20 < ratio < 1_000, f"del a[::2]: 100x the items cost x{ratio:.1f}"
+
+    @pytest.mark.timing
+    def test_the_items_deleted_do_not_multiply_the_cost(self) -> None:
+        """At n = 1,000,000, deleting 500,000 items against 10: O(n) predicts a
+        small factor, O(n·k) about x50,000."""
+        values = _wide(1_000_000)
+
+        ratio = _fresh_ns(values, self._every_other) / _fresh_ns(values, self._ten)
+
+        assert ratio < 200, f"500,000 deleted cost x{ratio:.1f} of 10 deleted"
+
+
 class TestSearchStopsAtTheFirstMatch:
     """`x in a`, `index()` and `remove()` stop at the first match;
     `count()` compares every item."""
@@ -324,6 +461,49 @@ class TestSearchStopsAtTheFirstMatch:
         assert probe.calls == 1_000
 
 
+class TestComparison:
+    """`==` and `!=` take any two arrays, whatever their type codes, and
+    compare their values; anything that is not an array is left to the other
+    operand. Ordering stops at the first item that differs and falls back to
+    the lengths. Stopping early is timed in `TestConstantRows`."""
+
+    def test_arrays_compare_by_value(self) -> None:
+        values = array.array("i", [1, 2])
+
+        assert values == array.array("i", [1, 2])
+        assert values != array.array("i", [1, 3])
+        assert not values == array.array("i", [1, 3])  # noqa: SIM201
+        assert values != array.array("i", [1, 2, 3])
+        assert not values == array.array("i", [1, 2, 3])  # noqa: SIM201
+
+    def test_float_items_compare_as_floats_not_as_bytes(self) -> None:
+        zeros, negative_zeros = array.array("d", [0.0]), array.array("d", [-0.0])
+        nan = array.array("d", [float("nan")])
+
+        assert zeros.tobytes() != negative_zeros.tobytes()
+        assert zeros == negative_zeros
+        assert nan != array.array("d", nan.tobytes())
+
+    def test_an_array_never_equals_a_list(self) -> None:
+        values = array.array("i", [1, 2])
+
+        assert values != [1, 2]
+        assert not values == [1, 2]  # noqa: SIM201 - `==` is the operator under test
+        assert values.__eq__([1, 2]) is NotImplemented
+        with pytest.raises(TypeError):
+            values < [1, 2]  # type: ignore[operator]  # noqa: B015
+
+    def test_different_type_codes_compare_by_value(self) -> None:
+        assert array.array("i", [1, 2]) == array.array("d", [1.0, 2.0])
+        assert array.array("b", [1]) < array.array("q", [2])
+
+    def test_ordering_uses_the_first_difference_then_the_lengths(self) -> None:
+        assert array.array("i", [1, 3]) > array.array("i", [1, 2, 9])
+        assert array.array("i", [1, 2]) < array.array("i", [1, 2, 0])
+        assert array.array("i", [1, 2]) <= array.array("i", [1, 2])
+        assert array.array("i", [1, 2]) >= array.array("i", [1, 2])
+
+
 class TestReadsBuildObjects:
     """`a[i]`, iteration and `tolist()` build a Python object from the stored
     value each time; the array holds no objects."""
@@ -356,6 +536,29 @@ class TestReadsBuildObjects:
         assert first == second
         assert first[0] is not second[0]
 
+    def test_iterating_builds_a_new_object_per_item(self) -> None:
+        values = array.array("q", [10**12])
+
+        assert next(iter(values)) is not next(iter(values))
+
+    def test_iter_returns_a_new_iterator(self) -> None:
+        values = array.array("i", [1, 2])
+
+        iterator = iter(values)
+
+        assert iterator is not values
+        assert iter(iterator) is iterator
+        assert list(iterator) == [1, 2]
+        assert list(values) == [1, 2]
+
+    def test_repr_spells_out_every_item(self) -> None:
+        values = array.array("i", range(1_000))
+
+        text = repr(values)
+
+        assert text.startswith("array('i', [0, 1, 2,")
+        assert eval(text, {"array": array.array}) == values  # noqa: S307
+
     def test_a_slice_is_a_copy(self) -> None:
         values = array.array("i", [1, 2, 3])
 
@@ -368,7 +571,7 @@ class TestReadsBuildObjects:
 
 class TestBufferGrowthAndShrinking:
     """`append()` is O(1) amortized: the buffer grows in steps. Popping one
-    item at a time never shrinks it; one call removing a run does."""
+    item at a time never shrinks it; one call removing a long run does."""
 
     def test_append_reallocates_occasionally(self) -> None:
         values = array.array("i")
@@ -396,6 +599,16 @@ class TestBufferGrowthAndShrinking:
         del values[10:]
 
         assert sys.getsizeof(values) < full // 10
+
+    def test_getsizeof_counts_the_spare_slots(self) -> None:
+        values = array.array("i", range(1_000))
+        header = array.array("i").__sizeof__()
+        for _ in range(900):
+            values.pop()
+
+        payload = values.__sizeof__() - header
+
+        assert payload >= 1_000 * values.itemsize > len(values) * values.itemsize
 
     @pytest.mark.skipif(sys.version_info < (3, 13), reason="clear() was added in 3.13")
     def test_clear_empties_it(self) -> None:
@@ -499,6 +712,61 @@ class TestCopies:
         assert shallow.tolist() == deep.tolist() == [1, 2, 3]
 
 
+class TestPickling:
+    """`__reduce_ex__` carries the buffer as one `bytes` object from protocol
+    3, and a list of n Python objects below it; every protocol round-trips."""
+
+    @staticmethod
+    def _arguments(values: array.array[Any], protocol: int) -> tuple[Any, ...]:
+        reduced = values.__reduce_ex__(protocol)
+        assert isinstance(reduced, tuple)
+        return reduced[1]
+
+    @staticmethod
+    def _every_code() -> list[array.array[Any]]:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            return [array.array(code, TestPickling._items(code)) * 250 for code in array.typecodes]
+
+    @pytest.mark.parametrize("protocol", range(3))
+    def test_low_protocols_carry_a_list(self, protocol: int) -> None:
+        for values in self._every_code():
+            arguments = self._arguments(values, protocol)
+
+            assert [type(arg) for arg in arguments] == [str, list], values.typecode
+            assert arguments[1] == values.tolist(), values.typecode
+
+    @pytest.mark.parametrize("protocol", range(3, pickle.HIGHEST_PROTOCOL + 1))
+    def test_protocol_3_and_later_carry_the_buffer_as_bytes(self, protocol: int) -> None:
+        for values in self._every_code():
+            arguments = self._arguments(values, protocol)
+
+            assert not any(isinstance(arg, list) for arg in arguments), values.typecode
+            assert [arg for arg in arguments if isinstance(arg, bytes)] == [values.tobytes()], (
+                values.typecode
+            )
+
+    @staticmethod
+    def _items(code: str) -> Any:
+        if code in "uw":
+            return "abcd"
+        if code.startswith("Z"):
+            return [1 + 2j, -0.5j, 3.0, 0j]
+        if code in "efd":
+            return [0.5, -1.5, 2.0, 0.0]
+        return [0, 1, 2, 3]
+
+    def test_every_type_code_round_trips_at_every_protocol(self) -> None:
+        for values in self._every_code():
+            code = values.typecode
+            for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", DeprecationWarning)
+                    restored = pickle.loads(pickle.dumps(values, protocol))
+                assert restored.tobytes() == values.tobytes(), (code, protocol)
+                assert restored.typecode == code, (code, protocol)
+
+
 class TestAddingItems:
     """`extend()` converts one item at a time; `fromlist()` is all or
     nothing; `+=` and slice assignment take only an array of the same code."""
@@ -552,6 +820,56 @@ class TestAddingItems:
         assert values.tolist() == [1, 7, 8, 9, 3]
         with pytest.raises(TypeError, match="can only assign array"):
             values[0:1] = [5]  # type: ignore[call-overload]
+        with pytest.raises(TypeError):
+            values[0:1] = array.array("d", [5.0])  # type: ignore[call-overload]
+
+    def test_slice_assignment_of_the_same_length_overwrites(self) -> None:
+        values = array.array("i", range(6))
+
+        values[1:3] = array.array("i", [8, 9])
+
+        assert values.tolist() == [0, 8, 9, 3, 4, 5]
+
+    def test_an_extended_slice_is_overwritten_in_place(self) -> None:
+        values = array.array("i", range(6))
+
+        values[::2] = array.array("i", [7, 8, 9])
+
+        assert values.tolist() == [7, 1, 8, 3, 9, 5]
+        with pytest.raises(ValueError, match="extended slice of size 3"):
+            values[::2] = array.array("i", [1, 2])
+
+    def test_an_empty_array_deletes_an_extended_slice(self) -> None:
+        """The one extended-slice assignment that changes the length, and so
+        the one that shifts the items after it."""
+        values = array.array("i", range(6))
+
+        values[::2] = array.array("i")
+
+        assert values.tolist() == [1, 3, 5]
+
+    def test_deleting_an_extended_slice(self) -> None:
+        values = array.array("i", range(6))
+
+        del values[::2]
+
+        assert values.tolist() == [1, 3, 5]
+
+    def test_add_needs_an_array_of_the_same_code(self) -> None:
+        values = array.array("i", [1])
+
+        assert (values + array.array("i", [2])).tolist() == [1, 2]
+        with pytest.raises(TypeError, match="can only append array"):
+            values + [2]  # type: ignore[operator]  # noqa: B018
+        with pytest.raises(TypeError):
+            values + array.array("d", [2.0])  # type: ignore[operator]  # noqa: B018
+
+    def test_repetition_from_either_side(self) -> None:
+        values = array.array("i", [1, 2])
+
+        assert 2 * values == values * 2 == array.array("i", [1, 2, 1, 2])
+        values *= 3
+        assert len(values) == 6
 
     def test_a_value_out_of_range_raises(self) -> None:
         values = array.array("b", [0])
@@ -593,10 +911,72 @@ class TestMemoryview:
         resize(values)
 
 
+class TestBufferRelease:
+    """Two views taken independently with `memoryview(a)` each hold the
+    buffer: the array resizes again only once both are released."""
+
+    @pytest.mark.skipif(sys.version_info < (3, 13), reason="clear() was added in 3.13")
+    def test_a_live_view_blocks_clear(self) -> None:
+        values = array.array("i", [1, 2, 3])
+        view = memoryview(values)
+
+        with pytest.raises(BufferError, match="exporting buffers"):
+            values.clear()  # pyright: ignore[reportAttributeAccessIssue]
+
+        view.release()
+        values.clear()  # pyright: ignore[reportAttributeAccessIssue]
+        assert len(values) == 0
+
+    def test_resizing_waits_for_the_last_view(self) -> None:
+        values = array.array("i", [1, 2, 3])
+        first, second = memoryview(values), memoryview(values)
+
+        first.release()
+        with pytest.raises(BufferError, match="exporting buffers"):
+            values.append(4)
+
+        second.release()
+        values.append(4)
+        assert len(values) == 4
+
+    @pytest.mark.skipif(sys.version_info < (3, 12), reason="__buffer__ was added in 3.12")
+    def test_the_buffer_dunders(self) -> None:
+        values = array.array("i", [1, 2, 3])
+
+        view = values.__buffer__(0)  # pyright: ignore[reportAttributeAccessIssue]
+
+        assert isinstance(view, memoryview)
+        with pytest.raises(BufferError, match="exporting buffers"):
+            values.append(4)
+        values.__release_buffer__(view)  # pyright: ignore[reportAttributeAccessIssue]
+        with pytest.raises(ValueError, match="released"):
+            view.nbytes  # noqa: B018
+        values.append(4)
+        assert len(values) == 4
+
+
 class TestTypeCodes:
     """The type code fixes `itemsize`; the C integer codes fix only minimums."""
 
     MINIMUMS = {"h": 2, "H": 2, "i": 2, "I": 2, "l": 4, "L": 4, "q": 8, "Q": 8}
+
+    def test_the_container_and_the_codes_follow_the_version(self) -> None:
+        added = {"e", "Zf", "Zd"}
+
+        if sys.version_info >= (3, 15):
+            assert type(array.typecodes) is tuple
+            assert added <= set(array.typecodes)
+        else:
+            assert type(array.typecodes) is str
+            assert not added & set(array.typecodes)
+
+    @pytest.mark.skipif(sys.version_info < (3, 15), reason="version: these codes are 3.15+")
+    def test_the_codes_added_in_3_15_hold_halves_and_complex_values(self) -> None:
+        make: Any = array.array
+
+        assert (make("e", [1.5]).tolist(), make("e").itemsize) == ([1.5], 2)
+        assert (make("Zf", [1 + 2j]).tolist(), make("Zf").itemsize) == ([1 + 2j], 8)
+        assert (make("Zd", [1 + 2j]).tolist(), make("Zd").itemsize) == ([1 + 2j], 16)
 
     def test_fixed_and_minimum_sizes(self) -> None:
         assert array.array("b").itemsize == array.array("B").itemsize == 1
@@ -631,6 +1011,13 @@ class TestTypeCodes:
     def test_u_warns(self) -> None:
         with pytest.warns(DeprecationWarning, match="'u' type code"):
             array.array("u")
+
+    @pytest.mark.skipif(sys.version_info < (3, 12), reason="array became generic in 3.12")
+    def test_class_getitem_builds_an_alias(self) -> None:
+        alias = array.array[int]
+
+        assert isinstance(alias, types.GenericAlias)
+        assert alias.__origin__ is array.array
 
     def test_unicode_conversions_need_a_unicode_array(self) -> None:
         with pytest.raises(ValueError, match="unicode type arrays"):

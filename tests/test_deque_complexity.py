@@ -10,7 +10,7 @@ deque compares only with another deque (`deque_richcompare` returns
 NotImplemented otherwise), that `+` copies the left operand and extends it
 with the right, which must be a deque, that `+=` is `extend()`, and that
 `*` and `*=` reduce their repeat count to what `maxlen` can hold. None of
-that has moved between the v3.11.0 tag and the 3.14 branch.
+that has moved between the v3.11.0 and v3.15.3 tags.
 
 The O(1) rows for the ends and for `len()` are timed here alongside
 the positional, scanning and allocation checks.
@@ -39,6 +39,22 @@ scan; an iterator, forward or reversed, raises `RuntimeError` after an
 append, a pop or a rotate (the operations that bump `deque->state`) and
 survives item assignment and `reverse()`, which do not; slicing and hashing
 raise `TypeError`; `maxlen` cannot be assigned.
+
+The dunder rows, observed: `copy()`, `copy.copy()`, `+`, `*` (at 2 and at 0)
+and `k * d` on a subclass call its class once each, with the deque alone when
+unbounded and with the deque and `maxlen` when bounded. `__reduce__()` returns
+the class, `()` or `((), maxlen)`, `None` as the state of a plain deque, and
+an iterator of the deque's own iterator type that raises `RuntimeError` after
+an `append()`, so the items are not copied. `repr()` calls each item's
+`__repr__` once, shows `maxlen=` only when bounded, and shows a deque inside
+itself as `[...]`; `str()` gives the same text. `sys.getsizeof()` is the same
+for 1,000 ints and 1,000 strings of 10,000 characters, and for 10 items and
+20; its growth from an empty deque to 128,000 items is exactly twice its
+growth to 64,000. `!=` on unequal lengths compares nothing, `<=`, `>` and `>=`
+walk the common prefix as `<` does, `k * d` equals `d * k`, `deque[int]` is a
+`types.GenericAlias`, and `deque.__getattribute__()` reads `maxlen` and a
+subclass instance's own attribute. Every callable dunder in `vars(deque)`
+other than `__init__` and `__new__` is named as `deque.__name__` in the table.
 
 Timed on the pinned interpreter (aarch64, CPython 3.14) at n = 1,000,000:
 
@@ -74,6 +90,7 @@ import copy
 import functools
 import io
 import itertools
+import operator
 import pathlib
 import pickle
 import queue
@@ -82,6 +99,7 @@ import subprocess
 import sys
 import textwrap
 import time
+import types
 import typing
 import weakref
 from collections import deque
@@ -488,6 +506,53 @@ class TestCopies:
 
         assert type(Sub([1]).copy()) is Sub
 
+    @pytest.mark.parametrize(
+        "duplicate",
+        [
+            deque.copy,
+            copy.copy,
+            lambda d: d + deque(),
+            lambda d: d * 2,
+            lambda d: d * 0,
+            lambda d: 2 * d,
+        ],
+        ids=["copy", "copy.copy", "add", "mul", "mul-zero", "rmul"],
+    )
+    def test_a_subclass_is_rebuilt_through_its_class(
+        self, duplicate: Callable[[deque[int]], deque[int]]
+    ) -> None:
+        calls: list[tuple[Any, ...]] = []
+
+        class Recording(deque[int]):
+            def __init__(self, *args: Any) -> None:
+                calls.append(args)
+                super().__init__(*args)
+
+        for maxlen in (None, 4):
+            source = Recording([1, 2], maxlen) if maxlen else Recording([1, 2])
+            calls.clear()
+
+            result = duplicate(source)
+
+            assert type(result) is Recording
+            assert len(calls) == 1
+            assert calls[0][0] is source
+            assert calls[0][1:] == ((maxlen,) if maxlen else ())
+
+    def test_reduce_hands_over_an_iterator_not_a_copy(self) -> None:
+        d = deque([1, 2, 3])
+
+        cls, args, state, items = d.__reduce__()
+
+        assert (cls, args, state) == (deque, (), None)
+        assert type(items) is type(iter(d))
+        d.append(4)
+        with pytest.raises(RuntimeError):
+            next(items)
+
+    def test_reduce_carries_the_bound(self) -> None:
+        assert deque([1], maxlen=3).__reduce__()[:3] == (deque, ((), 3), None)
+
     def test_deepcopy_and_pickle_rebuild_the_items_and_keep_the_bound(self) -> None:
         d = deque([[1], [2]], maxlen=5)
 
@@ -495,6 +560,58 @@ class TestCopies:
             assert duplicate == d
             assert not any(a is b for a, b in zip(duplicate, d, strict=True))
             assert duplicate.maxlen == 5
+
+
+class TestRepr:
+    """Row: repr(d) is O(n) + item cost; maxlen shown when bounded; [...] for itself."""
+
+    def test_each_item_is_formatted_once(self) -> None:
+        calls = []
+
+        class Item:
+            def __repr__(self) -> str:
+                calls.append(self)
+                return "i"
+
+        d = deque(Item() for _ in range(40))
+
+        assert repr(d) == "deque([" + ", ".join(["i"] * 40) + "])"
+        assert calls == list(d)
+
+    def test_the_bound_is_shown_only_when_set(self) -> None:
+        assert repr(deque([1, 2], maxlen=3)) == "deque([1, 2], maxlen=3)"
+        assert repr(deque([1, 2])) == "deque([1, 2])"
+        assert str(deque([1, 2], maxlen=3)) == repr(deque([1, 2], maxlen=3))
+
+    def test_a_deque_inside_itself_is_elided(self) -> None:
+        d: deque[Any] = deque([1])
+        d.append(d)
+
+        assert repr(d) == "deque([1, [...]])"
+
+
+class TestSizeof:
+    """Row: sys.getsizeof(d) is O(1) and counts blocks of references, not items."""
+
+    def test_the_items_are_not_counted(self) -> None:
+        small = deque(range(2_000, 3_000))
+        large = deque(str(i).rjust(10_000, "x") for i in range(1_000))
+
+        assert {len(item) for item in large} == {10_000}
+        assert sys.getsizeof(small) == sys.getsizeof(large)
+
+    def test_it_steps_by_blocks_not_items(self) -> None:
+        assert sys.getsizeof(deque(range(2_000, 2_010))) == sys.getsizeof(
+            deque(range(2_000, 2_020))
+        )
+
+    def test_growth_is_linear_in_whole_blocks(self) -> None:
+        empty = sys.getsizeof(deque())
+        once = sys.getsizeof(deque(range(64_000))) - empty
+        twice = sys.getsizeof(deque(range(128_000))) - empty
+
+        assert once > 0
+        assert twice == 2 * once
 
 
 class TestClear:
@@ -530,7 +647,12 @@ class TestRepeat:
     def test_matches_the_capped_list_repeat(
         self, items: list[int], maxlen: int | None, k: int
     ) -> None:
-        assert deque(items, maxlen=maxlen) * k == deque(items * k, maxlen=maxlen)
+        expected = deque(items * k, maxlen=maxlen)
+
+        right: Any = deque(items, maxlen=maxlen)  # typeshed's deque has no __rmul__
+
+        assert deque(items, maxlen=maxlen) * k == expected
+        assert k * right == expected
 
     def test_only_the_inplace_form_empties_the_deque(self) -> None:
         d = deque([1, 2])
@@ -593,10 +715,11 @@ class TestComparison:
         assert comparisons(lambda: d == e) == 0
         assert comparisons(lambda: d != e) == 0
 
-    def test_ordering_walks_the_common_prefix(self) -> None:
+    @pytest.mark.parametrize("op", [operator.lt, operator.le, operator.gt, operator.ge])
+    def test_ordering_walks_the_common_prefix(self, op: Callable[[Any, Any], bool]) -> None:
         d, e = equal_items(50), equal_items(51)
 
-        assert comparisons(lambda: d < e) == 50
+        assert comparisons(lambda: op(d, e)) == 50
 
     def test_a_list_is_never_equal_and_never_compared(self) -> None:
         d = equal_items(3)
@@ -683,6 +806,20 @@ class TestMaxlen:
 
         assert d.maxlen == 3
 
+    def test_getattribute_reads_it(self) -> None:
+        d: deque[int] = deque(maxlen=3)
+
+        assert "__getattribute__" in vars(deque)
+        assert deque.__getattribute__(d, "maxlen") == 3
+
+        class Tagged(deque[int]):
+            tag: str
+
+        tagged = Tagged()
+        tagged.tag = "t"
+
+        assert deque.__getattribute__(tagged, "tag") == "t"
+
 
 class TestVersionNotesAndRelated:
     """The Version Notes name methods that exist; queue.Queue holds a deque."""
@@ -693,6 +830,7 @@ class TestVersionNotesAndRelated:
 
     def test_the_generic_alias(self) -> None:
         assert typing.get_origin(deque[int]) is deque
+        assert isinstance(deque[int], types.GenericAlias)
 
     def test_queue_is_built_on_a_deque(self) -> None:
         assert isinstance(queue.Queue().queue, deque)
@@ -722,6 +860,23 @@ class TestPublicNamesAreDocumented:
         missing = public - self.documented_names()
 
         assert not missing, f"public names without a row: {sorted(missing)}"
+
+    def test_every_dunder_method_has_a_row(self) -> None:
+        text = PAGE.read_text(encoding="utf-8")
+        table = text[text.index("## Complexity Reference") : text.index("## Basic Usage")]
+        operations = " ".join(
+            line.split("|")[1] for line in table.splitlines() if line.startswith("| `")
+        )
+        dunders = {
+            name
+            for name, value in vars(deque).items()
+            if name.startswith("__") and callable(value) and name not in {"__init__", "__new__"}
+        }
+
+        missing = {name for name in dunders if f"deque.{name}(" not in operations}
+
+        assert "__getitem__" in dunders
+        assert not missing, f"dunder methods without a row: {sorted(missing)}"
 
     def test_every_row_names_something_that_exists(self) -> None:
         public = {name for name in dir(deque) if not name.startswith("_")}

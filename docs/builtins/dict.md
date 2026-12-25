@@ -16,20 +16,23 @@ instead takes O(n).
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `len(d)` | O(1) | O(1) | The count is stored |
-| `d[key]`, `d.get(key, default=None)` | O(1) avg, O(n) worst | O(1) | `d[key]` raises `KeyError` for a missing key |
-| `key in d` | O(1) avg, O(n) worst | O(1) | |
-| `d[key] = value` | O(1) amortized | O(1) | A call that grows the table rebuilds it in O(n) |
-| `del d[key]`, `d.pop(key[, default])` | O(1) avg, O(n) worst | O(1) | A missing key raises `KeyError` unless `pop()` is given a default; the table is not shrunk |
+| `len(d)`, `dict.__len__()` | O(1) | O(1) | The count is stored |
+| `d[key]`, `d.get(key, default=None)`, `dict.__getitem__(key)` | O(1) avg, O(n) worst | O(1) | `d[key]` raises `KeyError` for a missing key |
+| `key in d`, `dict.__contains__(key)` | O(1) avg, O(n) worst | O(1) | |
+| `d[key] = value`, `dict.__setitem__(key, value)` | O(1) amortized | O(1) | A call that grows the table rebuilds it in O(n) |
+| `del d[key]`, `d.pop(key[, default])`, `dict.__delitem__(key)` | O(1) avg, O(n) worst | O(1) | A missing key raises `KeyError` unless `pop()` is given a default; the table is not shrunk |
 | `d.setdefault(key, default=None)` | O(1) amortized | O(1) | One lookup, plus an insertion when the key is missing |
 | `d.popitem()` | O(1) amortized | O(1) | Removes the last inserted pair; raises `KeyError` when the dict is empty |
 | `d.clear()` | O(n) | O(1) | Releases every key and value |
 | `d.copy()` | O(n) | O(n) | Shallow: the keys and values are shared, not copied |
 | `dict.fromkeys(iterable, value=None)` | O(m) | O(m) | Every key maps to the same `value` object |
-| `d.update(other)`, `d \|= other` | O(m) amortized | O(m) | In place, plus the cost of iterating `other`: a mapping or an iterable of pairs |
-| `d \| other` | O(n + m) | O(n + m) | A new dict: a copy of `d`, updated from `other`. `dict` handles only a `dict` or `frozendict` `other`; anything else is left to `other.__ror__` |
-| Iterating `d`, `reversed(d)` | O(n) | O(1) | Insertion order, or its reverse |
-| `d == other`, `d != other` | O(n) | O(1) | Order is ignored; O(1) when the lengths differ |
+| `d.update(other)`, `d \|= other`, `dict.__ior__(other)` | O(m) amortized | O(m) | In place, plus the cost of iterating `other`: a mapping or an iterable of pairs |
+| `d \| other`, `dict.__or__(other)` | O(n + m) | O(n + m) | A new dict: a copy of `d`, updated from `other`. `dict` handles only a `dict` or `frozendict` `other`; anything else is left to `other.__ror__` |
+| `dict.__ror__(other)` | O(1), O(n + m) when `other` is a `dict` or `frozendict` | O(1), O(n + m) when `other` is a `dict` or `frozendict` | Returns `NotImplemented` for any other `other`, so `[] \| d` raises `TypeError`; a dict `other` is copied and updated from `d` |
+| `iter(d)`, `reversed(d)`, `dict.__iter__()`, `dict.__reversed__()` | O(1) | O(1) | |
+| Iterating `d` or `reversed(d)` | O(n) | O(1) | Insertion order, or its reverse |
+| `d == other`, `d != other`, `dict.__eq__(other)`, `dict.__ne__(other)` | O(n) | O(1) | Order is ignored; O(1) when the lengths differ |
+| `d < other`, `d <= other`, `d > other`, `d >= other`, `dict.__lt__(other)`, `dict.__le__(other)`, `dict.__gt__(other)`, `dict.__ge__(other)` | O(1) | O(1) | Return `NotImplemented`, so `<` between two dicts raises `TypeError` |
 
 ### Views
 
@@ -51,6 +54,15 @@ Deleting items does not shrink the table. After most items are removed, operatio
 iterating `d` or a view, `copy()`, `d | other`, `other.update(d)`, `d == other` and `dict(d)` -
 still take time proportional to the dict's former size, until later insertions trigger a resize.
 `len()` and lookups are unaffected.
+
+### Object protocol
+
+| Operation | Time | Space | Notes |
+|-----------|------|-------|-------|
+| `d.name`, `dict.__getattribute__(name)` | O(1) | O(1) | |
+| `repr(d)`, `str(d)`, `dict.__repr__()` | O(w) | O(w) | w = length of the result; plus the `repr()` of every key and value |
+| `sys.getsizeof(d)`, `dict.__sizeof__()` | O(1) | O(1) | Counts the table, not the keys and values it refers to |
+| `dict[str, int]`, `dict.__class_getitem__(item)` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
 
 ## Lookups and Collisions
 

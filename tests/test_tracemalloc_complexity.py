@@ -57,6 +57,15 @@ Measurement scope:
   200 frames and `'traceback'` more than 3x higher at 200; over 500,
   `cumulative=True` peaks more than 3x higher at 100 frames than at one.
   `'filename'` returns one group per file; results are sorted largest first.
+* Sorting the groups compares tracebacks only on a tie. Over 200 distinct
+  tracebacks that share every frame but the most recent, in shuffled order,
+  `statistics('traceback')` and `compare_to(..., 'traceback')` compare more
+  than 12x as many filenames at 100 frames as at 5 when all sizes are equal,
+  where g log g alone predicts no change, and none when every size differs.
+  Grouping the same traces by `'lineno'` compares as many at 100 frames as at
+  5, and every `'lineno'` or `'filename'` group holds one frame. Seven groups
+  whose `size_diff` is 100 or -100 are ordered by size, absolute `count_diff`,
+  count and then traceback, largest first.
 * `compare_to()` reports a group present only in the old snapshot with size 0
   and a negative `size_diff`, and sorts by absolute `size_diff`.
 * `filter_traces()` calls the frame matcher once per trace per filter when no
@@ -70,6 +79,30 @@ Measurement scope:
   `load()` returns a snapshot whose traces again share one frames tuple.
 * `Snapshot.traces` answers `len()` and indexing; in a timing test, `in` over
   100,000 traces costs more than 20x `in` over 1,000.
+* Equality, hashing and ordering are counted on 60-frame tracebacks whose
+  filenames are distinct string objects that count their own comparisons and
+  hashes. `==` between equal tracebacks, traces, statistics and differences
+  compares 60 filenames, and `frame in traceback` 60 for an absent frame. The
+  four ordering operators compare 60 to 121 for equal tracebacks and for ones
+  differing in the most recent frame, and at most 3 when the oldest differs. The first
+  `hash()` of each hashes 60 filenames; the second on the same object hashes
+  none on 3.14+ and 60 again before. In a timing test on 3.14+, hashing a
+  `Trace` and a `Statistic` again costs less than 5x as much at 100,000 frames
+  as at 10.
+* A `Traceback` equals one with another `total_nframe`; a `Trace` does not,
+  nor one with another size or domain, and `Statistic` and `StatisticDiff`
+  differ when any one field does. Two 1,000-byte blocks from one traced line
+  have equal traces.
+* The `Frame` objects built are counted by substituting a counting subclass:
+  one for an index and for `str(traceback)`, one per item for a slice, a
+  loop, `reversed()` and `repr()`, and none for `in`. `Trace` objects are counted the same
+  way for `Snapshot.traces`. `str()` of a 60-frame trace builds one 60-frame
+  `Traceback`. Each `str()` shows the oldest frame and no other.
+* `trace in snapshot.traces` over 100 traces that agree with the probe on
+  size and on 59 of 60 frames compares 6,000 filenames; over 100 that differ
+  in the most recent frame, 100; and none when the sizes differ. `==` between
+  two 100-trace sequences built separately compares 6,000. A loaded snapshot
+  is unequal to the original and its `traces` are equal.
 * `Traceback.format()` returns the source line through `linecache`, which
   holds every line of the test file afterwards, and reverses with
   `most_recent_first=True`. `total_nframe` is set on `Trace.traceback` and
@@ -89,8 +122,17 @@ Not settled here:
   the stored traceback depth or the number of distinct filenames.
 * The g log g sort term is `list.sort()` in Lib/tracemalloc.py; the grouping
   tests hold g small.
-* Filename hashing, `fnmatch` matching and `os.path.normcase` are priced at
-  O(1) per frame; filename length is not varied.
+* The u·f term on 3.14+ rests on equal tracebacks sharing one frames tuple, as
+  they do in a snapshot from `take_snapshot()`, `filter_traces()` or `load()`.
+  A snapshot built by hand over separate equal tuples is not priced.
+* Filename hashing, comparison and formatting, `fnmatch` matching and
+  `os.path.normcase` are priced at O(1) per frame; filename length is not
+  varied.
+* The O(1) space of the comparisons and hashes is read from
+  Lib/tracemalloc.py, which hands the stored tuples to the tuple operations.
+* `Traceback` and `Snapshot.traces` also inherit `index()` and `count()` from
+  `collections.abc.Sequence`, and `Snapshot.traces` inherits `reversed()`; the
+  page does not list them.
 * `get_tracemalloc_memory()` walks one table per tracked domain; only the
   default domain is exercised, since other domains come from the C API.
 * `filter_traces()` first splits its p filters into inclusive and exclusive
@@ -106,9 +148,11 @@ from __future__ import annotations
 
 import gc
 import linecache
+import operator
 import os
 import pathlib
 import pickle
+import random
 import re
 import subprocess
 import sys
@@ -175,6 +219,53 @@ def synthetic(traces: int, frames: int, distinct: int = 1) -> tracemalloc.Snapsh
 def trace_tuples(snapshot: tracemalloc.Snapshot) -> list[Any]:
     """The raw trace tuples behind `Snapshot.traces`, where sharing shows."""
     return snapshot.traces._traces  # type: ignore[attr-defined]  # noqa: SLF001
+
+
+FRAMES = 60
+
+
+class Counts:
+    """Filename comparisons and hashes seen by `CountingName`."""
+
+    compared = 0
+    hashed = 0
+
+
+class CountingName(str):
+    """A filename that counts its comparisons and hashes."""
+
+    counts = Counts()
+
+    def __eq__(self, other: object) -> bool:
+        self.counts.compared += 1
+        return str.__eq__(self, other)
+
+    def __lt__(self, other: str) -> bool:
+        self.counts.compared += 1
+        return str.__lt__(self, other)
+
+    def __hash__(self) -> int:
+        self.counts.hashed += 1
+        return str.__hash__(self)
+
+
+@contextmanager
+def counting() -> Iterator[Counts]:
+    """Count on a fresh `Counts`, which stays readable after the block."""
+    CountingName.counts = Counts()
+    try:
+        yield CountingName.counts
+    finally:
+        CountingName.counts = Counts()
+
+
+def counted_frames(
+    frames: int = FRAMES, newest: str = "new", oldest: str = "old"
+) -> tuple[tuple[str, int], ...]:
+    """Raw frames, most recent first, over filenames that are new objects on
+    every call: comparing two results never takes the identity shortcut."""
+    names = [newest, *(f"middle{index}" for index in range(frames - 2)), oldest]
+    return tuple((CountingName(name), 1) for name in names)
 
 
 def allocate_at_depth(depth: int, count: int) -> list[object]:
@@ -475,9 +566,9 @@ class TestTakingASnapshot:
 
 
 class TestGrouping:
-    """`statistics()` and `compare_to()` | O(t·f + g log g) | O(u), O(u·f) for
-    `'traceback'` or `cumulative=True`; Python 3.14+ is O(t + u·f + g log g)
-    without `cumulative`."""
+    """`statistics()` and `compare_to()` | O(t·f + g log g), O(t·f + f·g log g)
+    for `'traceback'` | O(u), O(u·f) for `'traceback'` or `cumulative=True`;
+    the t·f term is t + u·f on Python 3.14+ without `cumulative`."""
 
     TRACES = 20_000
 
@@ -517,6 +608,84 @@ class TestGrouping:
             ("kept.py", 150, 50, 0),
         ]
         assert diffs[0].count == 0
+
+    @staticmethod
+    def _sort_comparisons(frames: int, tied: bool, key: str, diff: bool = False) -> int:
+        """Filenames compared to group and sort 200 tracebacks that share every
+        frame but the most recent, with equal sizes or with 200 distinct ones."""
+        order = random.Random(0).sample(range(200), 200)
+        snapshot = tracemalloc.Snapshot(
+            [
+                (0, 32 if tied else 32 + index, counted_frames(frames, newest=f"new{index}"), 1)
+                for index in order
+            ],
+            frames,
+        )
+        with counting() as counts:
+            if diff:
+                snapshot.compare_to(tracemalloc.Snapshot([], frames), key)
+            else:
+                snapshot.statistics(key)
+        return counts.compared
+
+    @pytest.mark.parametrize("diff", [False, True])
+    def test_tied_groups_are_ordered_by_comparing_their_tracebacks(self, diff: bool) -> None:
+        few, many = (self._sort_comparisons(f, True, "traceback", diff) for f in (5, 100))
+
+        assert few > 200 * 5
+        assert many > few * 12, f"20x the frames compared {few} and {many} filenames"
+        assert self._sort_comparisons(100, False, "traceback", diff) == 0
+
+    def test_differences_tied_on_size_diff_order_by_the_other_numbers_first(self) -> None:
+        # name: (old sizes, new sizes); every size_diff is 100 or -100
+        groups: dict[str, tuple[list[int], list[int]]] = {
+            "a.py": ([50, 50], []),
+            "b.py": ([], [50, 50]),
+            "c.py": ([], [100]),
+            "d.py": ([25, 25, 50], [200]),
+            "z.py": ([50, 50], [200]),
+            "e.py": ([100], [100, 100]),
+            "f.py": ([], [100]),
+        }
+        old, new = (
+            tracemalloc.Snapshot(
+                [
+                    (0, size, ((name, 1),), 1)
+                    for name, sizes in groups.items()
+                    for size in sizes[side]
+                ],
+                1,
+            )
+            for side in (0, 1)
+        )
+
+        diffs = new.compare_to(old, "traceback")
+
+        assert {abs(diff.size_diff) for diff in diffs} == {100}
+        keys = [(d.size, abs(d.count_diff), d.count, d.traceback[0].filename) for d in diffs]
+        assert keys == [
+            (200, 2, 1, "d.py"),
+            (200, 1, 2, "e.py"),
+            (200, 1, 1, "z.py"),
+            (100, 2, 2, "b.py"),
+            (100, 1, 1, "f.py"),
+            (100, 1, 1, "c.py"),
+            (0, 2, 0, "a.py"),
+        ]
+
+    @pytest.mark.parametrize("cumulative", [False, True])
+    @pytest.mark.parametrize("key", ["lineno", "filename"])
+    def test_line_and_file_groups_hold_one_frame(self, key: str, cumulative: bool) -> None:
+        stats = synthetic(6, 10, 3).statistics(key, cumulative=cumulative)
+
+        assert {len(stat.traceback) for stat in stats} == {1}
+        grouped = synthetic(6, 10, 3).statistics("traceback")
+        assert {len(stat.traceback) for stat in grouped} == {10}
+
+    def test_tied_line_groups_compare_one_frame_each(self) -> None:
+        few, many = (self._sort_comparisons(f, True, "lineno") for f in (5, 100))
+
+        assert few == many > 0
 
     @staticmethod
     def _cost(key: str, frames: int, cumulative: bool = False) -> float:
@@ -683,7 +852,86 @@ class TestDumpAndLoad:
 
 
 class TestSnapshotTraces:
-    """`Snapshot.traces` | O(1): `len()` and indexing are O(1); `in` is O(t)."""
+    """`Snapshot.traces` | O(1): `len()`, `repr()` and indexing are O(1),
+    iterating is O(t), and `in` and `==` are O(t·f)."""
+
+    TRACES = 100
+
+    @classmethod
+    def _snapshot(cls, newest: str = "new", oldest: str = "old") -> tracemalloc.Snapshot:
+        """100 traces, each over its own 60-frame tuple of counted filenames."""
+        return tracemalloc.Snapshot(
+            [
+                (0, 32, counted_frames(newest=newest, oldest=oldest), FRAMES)
+                for _ in range(cls.TRACES)
+            ],
+            FRAMES,
+        )
+
+    def test_each_read_builds_its_own_trace(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        traces = synthetic(10, 2).traces
+        probe = traces[-1]
+        built: list[object] = []
+
+        class CountingTrace(tracemalloc.Trace):
+            def __init__(self, trace: Any) -> None:
+                built.append(self)
+                super().__init__(trace)
+
+        monkeypatch.setattr(tracemalloc, "Trace", CountingTrace)
+
+        def building(func: Callable[[], Any]) -> int:
+            built.clear()
+            func()
+            return len(built)
+
+        assert building(lambda: traces[3]) == 1
+        assert building(lambda: traces[2:6]) == 4
+        assert building(lambda: [None for _ in traces]) == 10
+        assert building(lambda: probe in traces) == 0
+        assert building(lambda: len(traces)) == 0
+        assert building(lambda: repr(traces)) == 0
+        assert type(traces[2:6]) is tuple
+        assert traces[3] is not traces[3]
+        assert repr(traces) == "<Traces len=10>"
+
+    def test_membership_compares_the_frames_that_agree(self) -> None:
+        probe = tracemalloc.Trace((0, 32, counted_frames(), FRAMES))
+        larger = tracemalloc.Trace((0, 33, counted_frames(), FRAMES))
+        near = self._snapshot(oldest="other").traces
+        far = self._snapshot(newest="other").traces
+
+        with counting() as counts:
+            assert probe not in near
+        assert counts.compared == self.TRACES * FRAMES
+        with counting() as counts:
+            assert probe not in far
+        assert counts.compared == self.TRACES
+        with counting() as counts:
+            assert larger not in near
+        assert counts.compared == 0
+
+    def test_equality_compares_every_trace(self) -> None:
+        first, second = self._snapshot(), self._snapshot()
+
+        with counting() as counts:
+            assert first.traces == second.traces
+        assert counts.compared == self.TRACES * FRAMES
+        assert first.traces != self._snapshot(oldest="other").traces
+        assert (
+            synthetic(2, 1, 2).traces
+            != tracemalloc.Snapshot(trace_tuples(synthetic(2, 1, 2))[::-1], 1).traces
+        )
+
+    def test_snapshots_compare_by_identity(self, tmp_path: pathlib.Path) -> None:
+        path = tmp_path / "snapshot.pickle"
+        original = synthetic(10, 2, 3)
+        original.dump(str(path))
+        loaded = tracemalloc.Snapshot.load(str(path))
+
+        assert tracemalloc.Snapshot.__eq__ is object.__eq__
+        assert loaded != original
+        assert loaded.traces == original.traces
 
     def test_length_and_indexing(self) -> None:
         snapshot = synthetic(10, 1)
@@ -740,6 +988,258 @@ class TestTracebacksAndStatistics:
 
         assert snapshot.traces[0].traceback.total_nframe == 2
         assert snapshot.statistics("traceback")[0].traceback.total_nframe is None
+
+
+def equal_pair(kind: str, newest: str = "new", oldest: str = "old") -> tuple[Any, Any]:
+    """Two objects of one kind over separate 60-frame tuples of counted
+    filenames, the second with the newest and oldest frames given."""
+    tracebacks = [
+        tracemalloc.Traceback(counted_frames()),
+        tracemalloc.Traceback(counted_frames(newest=newest, oldest=oldest)),
+    ]
+    if kind == "Trace":
+        first, second = (
+            tracemalloc.Trace((0, 32, frames, FRAMES))
+            for frames in (counted_frames(), counted_frames(newest=newest, oldest=oldest))
+        )
+    elif kind == "Traceback":
+        first, second = tracebacks
+    elif kind == "Statistic":
+        first, second = (tracemalloc.Statistic(tb, 64, 2) for tb in tracebacks)
+    else:
+        first, second = (tracemalloc.StatisticDiff(tb, 64, 32, 2, 1) for tb in tracebacks)
+    assert type(first).__name__ == kind
+    return first, second
+
+
+KINDS = ["Trace", "Traceback", "Statistic", "StatisticDiff"]
+
+
+class TestEqualityAndHashing:
+    """`==` and `hash()` of a `Trace`, `Traceback`, `Statistic` and
+    `StatisticDiff` | O(f) | O(1); of a `Frame` | O(1)."""
+
+    @pytest.mark.parametrize("kind", KINDS)
+    def test_equality_compares_every_frame(self, kind: str) -> None:
+        first, second = equal_pair(kind)
+
+        with counting() as counts:
+            assert first == second
+        assert counts.compared == FRAMES
+        assert operator.ne(*equal_pair(kind, newest="other"))
+        assert operator.ne(*equal_pair(kind, oldest="other"))
+
+    @pytest.mark.parametrize("kind", KINDS)
+    def test_the_first_hash_visits_every_frame(self, kind: str) -> None:
+        first, second = equal_pair(kind)
+
+        with counting() as counts:
+            value = hash(first)
+        assert counts.hashed == FRAMES
+        with counting() as counts:
+            assert hash(first) == value
+        assert counts.hashed == (0 if sys.version_info >= (3, 14) else FRAMES)
+        assert hash(second) == value
+
+    @pytest.mark.timing
+    @pytest.mark.skipif(sys.version_info < (3, 14), reason="tuple hashes are cached from 3.14")
+    def test_from_314_hashing_again_does_not_grow_with_the_frames(self) -> None:
+        durations = []
+        for frames in (10, 100_000):
+            trace = synthetic(1, frames).traces[0]
+            stat = tracemalloc.Statistic(trace.traceback, 64, 2)
+            hash((trace, stat))
+            durations.append(best_ns(lambda t=trace, s=stat: (hash(t), hash(s)), inner=1_000))
+
+        ratio = durations[1] / durations[0]
+        assert ratio < 5, f"10,000x the frames cost x{ratio:.2f} to hash again: {durations}"
+
+    def test_a_traceback_ignores_total_nframe_and_a_trace_does_not(self) -> None:
+        frames = (("new.py", 2), ("old.py", 1))
+        base = tracemalloc.Trace((0, 32, frames, 2))
+        deeper = tracemalloc.Trace((0, 32, frames, 9))
+
+        assert base.traceback == deeper.traceback
+        assert hash(base.traceback) == hash(deeper.traceback)
+        assert base == tracemalloc.Trace((0, 32, frames, 2))
+        assert base != deeper
+        assert base != tracemalloc.Trace((0, 33, frames, 2))
+        assert base != tracemalloc.Trace((1, 32, frames, 2))
+
+    def test_two_blocks_from_one_line_have_equal_traces(self) -> None:
+        with tracing():
+            blocks = [bytes(1_000) for _ in range(2)]
+            snapshot = tracemalloc.take_snapshot()
+            own = tracemalloc.get_object_traceback(blocks[0])
+
+        mine = [t for t in snapshot.traces if t.traceback == own and t.size >= 1_000]
+        assert len(mine) == 2
+        assert mine[0] == mine[1]
+
+    @pytest.mark.parametrize(
+        ("cls", "fields"),
+        [(tracemalloc.Statistic, (64, 2)), (tracemalloc.StatisticDiff, (64, 32, 2, 1))],
+    )
+    def test_statistics_compare_every_field(self, cls: Any, fields: tuple[int, ...]) -> None:
+        traceback = tracemalloc.Traceback((("a.py", 1),))
+        base = cls(traceback, *fields)
+
+        assert base == cls(tracemalloc.Traceback((("a.py", 1),)), *fields)
+        for index in range(len(fields)):
+            changed = [value + (index == at) for at, value in enumerate(fields)]
+            assert base != cls(traceback, *changed)
+            assert hash(cls(traceback, *changed)) == hash((traceback, *changed))
+
+    def test_a_frame_is_its_filename_and_line(self) -> None:
+        frame = tracemalloc.Frame(("a.py", 1))
+        plain: Any = ("a.py", 1)
+
+        assert frame == tracemalloc.Frame(("a.py", 1))
+        assert hash(frame) == hash(tracemalloc.Frame(("a.py", 1)))
+        assert frame != tracemalloc.Frame(("a.py", 2))
+        assert frame != tracemalloc.Frame(("b.py", 1))
+        assert frame != plain
+
+
+class TestOrdering:
+    """`<`, `<=`, `>`, `>=` of a `Traceback` | O(f), from the oldest frame; of
+    a `Frame` | O(1), by filename and then line."""
+
+    OPERATORS = [operator.lt, operator.le, operator.gt, operator.ge]
+
+    def check(self, low: Any, high: Any) -> None:
+        for compare in self.OPERATORS:
+            assert compare(low, high) is (compare in (operator.lt, operator.le))
+            assert compare(high, low) is (compare in (operator.gt, operator.ge))
+            assert compare(low, low) is (compare in (operator.le, operator.ge))
+
+    def test_frames_order_by_filename_then_line(self) -> None:
+        self.check(tracemalloc.Frame(("a.py", 9)), tracemalloc.Frame(("b.py", 1)))
+        self.check(tracemalloc.Frame(("a.py", 9)), tracemalloc.Frame(("a.py", 10)))
+
+    def test_the_oldest_frame_decides_first(self) -> None:
+        low = tracemalloc.Traceback((("z.py", 1), ("a.py", 1)))
+        high = tracemalloc.Traceback((("a.py", 1), ("z.py", 1)))
+        assert (low[0].filename, high[0].filename) == ("a.py", "z.py")
+
+        self.check(low, high)
+
+    @pytest.mark.parametrize("compare", OPERATORS)
+    def test_shared_outer_frames_are_walked(self, compare: Callable[[Any, Any], bool]) -> None:
+        for newest in ("new", "other"):
+            with counting() as counts:
+                compare(*equal_pair("Traceback", newest=newest))
+            assert FRAMES <= counts.compared <= 2 * FRAMES + 1, counts.compared
+        with counting() as counts:
+            compare(*equal_pair("Traceback", oldest="other"))
+        assert 0 < counts.compared <= 3
+
+
+class TestReadingFramesFromATraceback:
+    """`traceback[i]`, `len()` and `str()` | O(1); a slice, a loop, `in` and
+    `repr()` visit the frames."""
+
+    def test_the_frames_each_operation_builds(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        traceback = synthetic(1, FRAMES).traces[0].traceback
+        probe = traceback[-1]
+        built: list[object] = []
+
+        class CountingFrame(tracemalloc.Frame):
+            def __init__(self, frame: Any) -> None:
+                built.append(self)
+                super().__init__(frame)
+
+        monkeypatch.setattr(tracemalloc, "Frame", CountingFrame)
+
+        def building(func: Callable[[], Any]) -> int:
+            built.clear()
+            func()
+            return len(built)
+
+        assert building(lambda: traceback[3]) == 1
+        assert building(lambda: traceback[2:6]) == 4
+        assert building(lambda: [None for _ in traceback]) == FRAMES
+        assert building(lambda: [None for _ in reversed(traceback)]) == FRAMES
+        assert building(lambda: (iter(traceback), reversed(traceback))) == 0
+        assert building(lambda: next(iter(traceback))) == 1
+        assert building(lambda: next(reversed(traceback))) == 1
+        assert building(lambda: probe in traceback) == 0
+        assert building(lambda: len(traceback)) == 0
+        assert building(lambda: str(traceback)) == 1
+        assert building(lambda: repr(traceback)) == FRAMES
+        stat = tracemalloc.Statistic(traceback, 64, 2)
+        diff = tracemalloc.StatisticDiff(traceback, 64, 32, 2, 1)
+        for held in (stat, diff):
+            assert building(lambda held=held: str(held)) == 1
+            assert building(lambda held=held: repr(held)) == FRAMES
+
+    def test_an_index_and_a_slice_return_new_objects(self) -> None:
+        traceback = tracemalloc.Traceback((("c.py", 3), ("b.py", 2), ("a.py", 1)))
+
+        assert traceback[0] is not traceback[0]
+        part: Any = traceback[:2]
+        assert type(part) is tuple
+        assert [(frame.filename, frame.lineno) for frame in part] == [("a.py", 1), ("b.py", 2)]
+
+    def test_reversed_starts_from_the_most_recent_frame(self) -> None:
+        traceback = tracemalloc.Traceback((("c.py", 3), ("b.py", 2), ("a.py", 1)))
+
+        assert [frame.lineno for frame in traceback] == [1, 2, 3]
+        assert [frame.lineno for frame in reversed(traceback)] == [3, 2, 1]
+
+    def test_membership_compares_filename_and_line(self) -> None:
+        traceback = tracemalloc.Traceback(counted_frames())
+
+        with counting() as counts:
+            assert tracemalloc.Frame(("absent.py", 1)) not in traceback
+        assert counts.compared == FRAMES
+        assert tracemalloc.Frame((traceback[0].filename, 1)) in traceback
+        assert tracemalloc.Frame((traceback[0].filename, 2)) not in traceback
+        with pytest.raises(AttributeError, match="_frame"):
+            operator.contains(traceback, (traceback[0].filename, 1))
+
+
+class TestTextForms:
+    """`str()` shows the oldest stored frame alone; `repr()` shows all."""
+
+    FRAMES_NEWEST_FIRST = (("new.py", 2), ("old.py", 1))
+
+    def test_a_frame(self) -> None:
+        frame = tracemalloc.Frame(("a.py", 7))
+
+        assert str(frame) == "a.py:7"
+        assert repr(frame) == "<Frame filename='a.py' lineno=7>"
+
+    def test_str_shows_the_oldest_frame_and_repr_every_frame(self) -> None:
+        traceback = tracemalloc.Traceback(self.FRAMES_NEWEST_FIRST)
+        trace = tracemalloc.Trace((0, 32, self.FRAMES_NEWEST_FIRST, 9))
+        stat = tracemalloc.Statistic(traceback, 64, 2)
+        diff = tracemalloc.StatisticDiff(traceback, 64, 32, 2, 1)
+
+        assert str(traceback) == "old.py:1"
+        assert str(trace) == "old.py:1: 32 B"
+        assert str(stat) == "old.py:1: size=64 B, count=2, average=32 B"
+        assert str(diff) == "old.py:1: size=64 B (+32 B), count=2 (+1), average=32 B"
+        for shown in (traceback, trace, stat, diff):
+            assert repr(shown).index("old.py") < repr(shown).index("new.py")
+        assert "total_nframe=9" in repr(trace) and "total_nframe=9" in repr(trace.traceback)
+        assert "total_nframe" not in repr(traceback)
+
+    def test_str_of_a_trace_builds_the_whole_traceback(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        trace = synthetic(1, FRAMES).traces[0]
+        lengths: list[int] = []
+
+        class RecordingTraceback(tracemalloc.Traceback):
+            def __init__(self, frames: Any, total_nframe: int | None = None) -> None:
+                super().__init__(frames, total_nframe)
+                lengths.append(len(self))
+
+        monkeypatch.setattr(tracemalloc, "Traceback", RecordingTraceback)
+        str(trace)
+
+        assert lengths == [FRAMES]
 
 
 def _blocks() -> list[tuple[int, str]]:

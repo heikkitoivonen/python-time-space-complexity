@@ -25,6 +25,34 @@ Measurement scope:
   from 3.12. `parents` over 400 components peaks under 2 KB, and `list()` of
   it over 100 times that. `stem` and `suffix` of a 100,000-character final
   component each peak over 50 KB.
+* `str(path)` and `os.fspath(path)` are one object, as is `__vfspath__()` from
+  3.15, where it first exists, and `as_posix()` on a `PurePosixPath`.
+  `repr()` and `bytes()` of a 100,000-character path peak over 90,000 B on
+  every call.
+* Comparison keys are settled on paths of 25,000 three-letter components
+  whose `str()` is already built. The first `==` of two `PureWindowsPath`
+  peaks over 150,000 B, the first `<=` over 1 MB from 3.12, and the first
+  `hash()` of a fresh one over 90,000 B; each repeat stays under 2,000 B. On
+  3.11 `==` and `<=` share one key, so only the first of them builds it. By
+  the clock, over 1,000 and 1,000,000 one-letter components, a repeated `==`
+  costs x320 or more and a repeated `<=` over x5,000, and a repeated `hash()`
+  x1.0; asserted over x20 and under x5.
+* `__reduce__()` returns the components through 3.12 and the segments from
+  3.13. For a path of 10,000 components given as one string it peaks over
+  50 KB through 3.12 and under 2,000 B from 3.13; for one component behind
+  20,000 empty segments it is the other way round. A path whose string, hash
+  and keys are built pickles to the same bytes as a fresh one. 3.14.0 alone
+  replaces the segments with the joined string once a path is parsed
+  (Lib/pathlib/__init__.py, `_raw_path`), so the segments are read off
+  unparsed paths here, and the tests of joining onto or before a grown path
+  assume 3.14.1 or later on that line.
+* `PathInfo.__subclasshook__` on a class 10 and 200 subclasses below the one that
+  defines the four methods reads each class's dictionary once per method and
+  the defining class's twice, and makes one `issubclass(C, Generic)` test per
+  method and class lacking it, counted by a metaclass property and a stand-in
+  for `issubclass` in `typing`. That each such test walks the MRO of `C`, the
+  second factor of m, is `is_subtype_with_mro` in Objects/typeobject.c. A
+  second check of the same class does not reach the hook.
 * `relative_to()` is timed at 200 and 800 components of fixed length: over x6
   from 3.12 (x8.2 to x9.1 measured) and under x4 before (x1.7 to x2.0). Its
   space against a base of 100 and 400 components grows x12.3 on 3.12 and x3.2
@@ -115,12 +143,23 @@ Not settled here:
   (3.13+) or Lib/os.py (walk from 3.13): the tests vary one term at a time and
   do not show the terms add. Patterns with more than one `**`, where 3.12
   keeps every match to drop duplicates, are not measured.
+* Building a path from one of the other flavour converts it with `as_posix()`,
+  O(L), which the construction and joining rows do not price.
+* How an absolute path orders against a relative one, and the empty path
+  against others, moves at 3.12: 3.11 compares the parts, later releases the
+  string split at its separators, where the root is an empty component and
+  the empty path is `.`. The ordering row names neither.
+* The text a pickle holds is the segments' from 3.13, including any that a
+  later absolute segment overrides; the rows count those characters in L.
 * `copy()` of a directory is O(E + b) from Lib/pathlib/__init__.py's
   recursion; only its result is checked.
 * `pathlib.PathInfo`, `DirEntryInfo`, `copy_info`, `copyfileobj`,
-  `ensure_different_files`, `ensure_distinct_paths` and `magic_open` appear in
-  `dir(pathlib)` on 3.14 as imports from its private modules, and are not
-  public API; `pathlib.types.PathInfo` is the public protocol.
+  `ensure_different_files`, `ensure_distinct_paths` and `magic_open` on 3.14,
+  and `copyfileobj`, the two `ensure_*` functions, `vfsopen` and `vfspath` on
+  3.15, appear in `dir(pathlib)` as imports from its private modules, and are
+  not public API; `pathlib.types.PathInfo` is the public protocol.
+* `WindowsPath.is_mount()` is defined on 3.11 alone, to raise
+  NotImplementedError; from 3.12 it is the `Path` method.
 * The string work in `resolve()`, and in `is_mount()` on 3.12, is read from
   `posixpath.realpath`: each component builds the path so far as a new
   string, O(n·L) in all. Only the lstat count is measured.
@@ -130,8 +169,11 @@ Not settled here:
 
 from __future__ import annotations
 
+import copy
+import operator
 import os
 import pathlib
+import pickle
 import re
 import subprocess
 import sys
@@ -139,8 +181,9 @@ import textwrap
 import time
 import tracemalloc
 import types
+import typing
 import warnings
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -382,6 +425,10 @@ class TestPurePathsDoNoIO:
             pure.match("*.gz")
             pure.as_posix()
             str(pure)
+            os.fspath(pure)
+            _ = (repr(pure), bytes(pure), hash(pure))
+            _ = (pure == other, pure < other, "x" / other)
+            pickle.loads(pickle.dumps(pure))
 
         assert counter.stat_family == 0, f"a pure operation stat'd: {counter.counts}"
         assert counter.listings == 0, f"a pure operation read a directory: {counter.counts}"
@@ -540,6 +587,219 @@ class TestJoiningCopiesTheSegments:
             os.path.exists(str(path))
 
         assert through_pathlib.stat_family == through_os_path.stat_family == 1
+
+    def test_a_path_on_the_right_is_copied_as_well(self) -> None:
+        """`segment / path`, `PurePath.__rtruediv__(segment)`."""
+        grown = self._grown(10_000)
+        single = pathlib.PurePosixPath("r/" + "/".join(["a"] * 10_000))
+        str(single)
+
+        grown_peak = warm_peak(lambda: "x" / grown)
+        single_peak = warm_peak(lambda: "x" / single)
+
+        assert "x" / pathlib.PurePosixPath("a/b") == pathlib.PurePosixPath("x/a/b")
+        assert grown_peak > 50_000
+        if DEFERRED:
+            assert single_peak < 2_000, f"one stored segment: {single_peak} B"
+        else:
+            assert single_peak > 50_000, f"the parsed parts: {single_peak} B"
+
+
+FLAVOURS: tuple[type[pathlib.PurePath], ...] = (pathlib.PurePosixPath, pathlib.PureWindowsPath)
+ORDERINGS: tuple[Callable[[Any, Any], Any], ...] = (
+    operator.lt,
+    operator.le,
+    operator.gt,
+    operator.ge,
+)
+
+
+class TestStringForms:
+    """`str(path)` is built once and shared by every spelling of it; `repr()`
+    and `bytes()` are built on every call."""
+
+    TEXT = "/" + "a" * 100_000
+
+    @pytest.mark.parametrize("flavour", FLAVOURS)
+    def test_every_spelling_returns_the_kept_string(self, flavour: type[pathlib.PurePath]) -> None:
+        path = flavour(self.TEXT)
+
+        text = os.fspath(path)
+
+        assert str(path) is text
+        assert path.__fspath__() is text
+        assert hasattr(path, "__vfspath__") is (sys.version_info >= (3, 15))
+        if sys.version_info >= (3, 15):
+            assert path.__vfspath__() is text  # type: ignore[attr-defined]
+
+    def test_only_a_windows_path_converts_for_as_posix(self) -> None:
+        posix, windows = (flavour(self.TEXT) for flavour in FLAVOURS)
+
+        assert posix.as_posix() is str(posix)
+        assert windows.as_posix() == self.TEXT != str(windows)
+        assert windows.as_posix() is not windows.as_posix()
+
+    @pytest.mark.parametrize("convert", [repr, bytes])
+    def test_repr_and_bytes_are_built_on_every_call(self, convert: Callable[[Any], Any]) -> None:
+        path = pathlib.PurePosixPath(self.TEXT)
+
+        assert warm_peak(lambda: convert(path)) > 90_000
+        assert bytes(path) == self.TEXT.encode()
+        assert repr(path) == f"PurePosixPath({self.TEXT!r})"
+
+
+class TestComparisonKeysAreKept:
+    """`==`, `hash()` and the orderings | O(L), on a key each path builds once.
+
+    `PureWindowsPath` shows the key being built on every version, because it
+    is a lower-cased copy: of the components on 3.11 and of the string from
+    3.12, which is split again for the orderings.
+    """
+
+    TEXT = "/" + "/".join(["Dir"] * 25_000)
+
+    def _path(self) -> pathlib.PureWindowsPath:
+        path = pathlib.PureWindowsPath(self.TEXT)
+        str(path)
+        return path
+
+    def test_the_first_comparison_builds_the_key_and_the_next_does_not(self) -> None:
+        warm = pathlib.PureWindowsPath("a")
+        _ = (warm == warm, warm <= warm, hash(warm))  # noqa: PLR0124
+        left, right = self._path(), self._path()
+
+        equal = [peak_bytes(lambda: left == right) for _ in range(2)]
+        ordered = [peak_bytes(lambda: left <= right) for _ in range(2)]
+
+        assert equal[0] > 150_000 and equal[1] < 2_000, equal
+        assert ordered[1] < 2_000, ordered
+        assert ordered[0] > 1_000_000 if DEFERRED else ordered[0] < 2_000, ordered
+
+    def test_the_first_hash_builds_the_key_and_the_next_does_not(self) -> None:
+        path = self._path()
+
+        peaks = [peak_bytes(lambda: hash(path)) for _ in range(2)]
+
+        assert peaks[0] > 90_000 and peaks[1] < 2_000, peaks
+
+    @pytest.mark.timing
+    def test_a_repeated_comparison_is_linear_and_a_repeated_hash_is_not(self) -> None:
+        def ratio(operation: Callable[[Any, Any], Any]) -> float:
+            times = []
+            for components in (1_000, 1_000_000):
+                text = "/" + "/".join(["a"] * components)
+                left, right = pathlib.PurePosixPath(text), pathlib.PurePosixPath(text)
+                operation(left, right)
+                times.append(best_ns(lambda a=left, b=right: operation(a, b), inner=10))
+            return times[1] / times[0]
+
+        assert ratio(operator.eq) > 20
+        assert ratio(operator.le) > 20
+        assert ratio(lambda path, _: hash(path)) < 5
+
+    def test_a_windows_key_ignores_case_and_a_posix_key_does_not(self) -> None:
+        upper, lower = (pathlib.PureWindowsPath(text) for text in ("C:/A", "c:/a"))
+
+        assert upper == lower
+        assert hash(upper) == hash(lower)
+        assert upper <= lower <= upper
+        assert len({upper, lower}) == 1
+        assert pathlib.PurePosixPath("C:/A") != pathlib.PurePosixPath("c:/a")
+
+    @pytest.mark.parametrize("flavour", FLAVOURS)
+    def test_paths_order_by_component(self, flavour: type[pathlib.PurePath]) -> None:
+        assert flavour("a/b") < flavour("a.b")
+        assert flavour("a.b") > flavour("a/b")
+        assert "a/b" > "a.b"
+
+    def test_other_types_are_never_equal_and_do_not_order(self) -> None:
+        posix, windows = (flavour("a") for flavour in FLAVOURS)
+
+        for left, right in ((posix, windows), (posix, "a"), (windows, "a")):
+            assert left != right and right != left
+            for ordering in ORDERINGS:
+                with pytest.raises(TypeError, match="not supported between"):
+                    ordering(left, right)
+
+
+class TestPickling:
+    """`PurePath.__reduce__()` holds the components, and from 3.13 the
+    segments; nothing the path has kept goes with it."""
+
+    @pytest.mark.parametrize("flavour", FLAVOURS)
+    def test_what_it_holds(self, flavour: type[pathlib.PurePath]) -> None:
+        held = ("a/b", "c") if sys.version_info >= (3, 13) else ("a", "b", "c")
+
+        assert flavour("a/b", "c").__reduce__() == (flavour, held)
+
+    def test_it_copies_the_components_only_before_313(self) -> None:
+        path = _deep(10_000)
+        _ = path.parts
+
+        peak = warm_peak(path.__reduce__)
+
+        if sys.version_info >= (3, 13):
+            assert peak < 2_000, f"one stored segment: {peak} B"
+        else:
+            assert peak > 50_000, f"every component: {peak} B"
+
+    @pytest.mark.parametrize("flavour", FLAVOURS)
+    def test_it_copies_the_segments_only_from_313(self, flavour: type[pathlib.PurePath]) -> None:
+        path = flavour(*[""] * 20_000, "a")
+        if sys.version_info < (3, 13):
+            assert path.parts == ("a",)
+
+        peak = warm_peak(path.__reduce__)
+
+        if sys.version_info >= (3, 13):
+            assert peak > 50_000, f"every segment: {peak} B"
+        else:
+            assert peak < 2_000, f"one component: {peak} B"
+
+    @pytest.mark.parametrize("flavour", FLAVOURS)
+    def test_the_kept_values_stay_behind(self, flavour: type[pathlib.PurePath]) -> None:
+        used, fresh = flavour("/Dir/file.txt"), flavour("/Dir/file.txt")
+        _ = (str(used), hash(used), used <= used)  # noqa: PLR0124
+
+        copied = copy.copy(used)
+
+        assert pickle.dumps(used) == pickle.dumps(fresh)
+        assert pickle.loads(pickle.dumps(used)) == copied == used
+        assert copied is not used
+        assert str(copied) is not str(used)
+
+    def test_a_copy_builds_its_own_key(self) -> None:
+        used = pathlib.PureWindowsPath("/" + "D" * 100_000)
+        _ = (str(used), hash(used))
+
+        copied = copy.copy(used)
+        str(copied)
+
+        assert peak_bytes(lambda: hash(copied)) > 90_000
+        assert peak_bytes(lambda: hash(used)) < 2_000
+
+
+class TestPathAsAContextManager:
+    """`with path:` | a no-op that warns, removed in 3.13."""
+
+    def test_it_does_nothing_and_is_gone_from_313(self, tmp_path: pathlib.Path) -> None:
+        path: Any = tmp_path / "missing"
+
+        assert hasattr(path, "__enter__") is (sys.version_info < (3, 13))
+        assert hasattr(path, "__exit__") is (sys.version_info < (3, 13))
+        if sys.version_info >= (3, 13):
+            with pytest.raises(TypeError, match="context manager"):
+                with path:
+                    pass
+            return
+        with counting_syscalls() as counter:
+            with pytest.warns(DeprecationWarning, match="__enter__"):
+                with path as entered:
+                    pass
+        assert entered is path
+        assert sum(counter.counts.values()) == 0, counter.counts
+        assert path.__exit__(None, None, None) is None
+        assert not path.exists()
 
 
 class TestPartsAndParents:
@@ -960,6 +1220,90 @@ class TestPathInfoCaches:
         import pathlib.types as types  # type: ignore[import-not-found]
 
         assert {"exists", "is_dir", "is_file", "is_symlink"} <= set(dir(types.PathInfo))
+
+
+@pytest.mark.skipif(sys.version_info < (3, 14), reason="pathlib.types is 3.14+")
+class TestPathInfoProtocol:
+    """`PathInfo.__subclasshook__(C)` | O(m²), m = classes in the MRO of `C`,
+    and the class-level hooks of the protocol. The class at the far end of the
+    MRO supplies every method, so each is looked for in all of them."""
+
+    @staticmethod
+    def _protocol() -> Any:
+        import pathlib.types as types_  # type: ignore[import-not-found]
+
+        return types_.PathInfo
+
+    def _chain(self, depth: int) -> tuple[type, list[type]]:
+        """A `depth`-deep chain whose root has the methods, recording MRO visits."""
+        visits: list[type] = []
+
+        class Meta(type):
+            @property
+            def __dict__(cls) -> Any:  # type: ignore[override]
+                visits.append(cls)
+                return type.__dict__["__dict__"].__get__(cls)
+
+        methods = {name: (lambda self: None) for name in self._protocol().__protocol_attrs__}
+        assert set(methods) == {"exists", "is_dir", "is_file", "is_symlink"}
+        cls: type = Meta("Root", (), methods)
+        for _ in range(depth):
+            cls = Meta("Sub", (cls,), {})
+        return cls, visits
+
+    def test_the_hook_walks_the_mro_and_tests_each_class(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        tested: list[Any] = []
+        monkeypatch.setattr(
+            typing,
+            "issubclass",
+            lambda cls, parent: tested.append((cls, parent)) or issubclass(cls, parent),
+            raising=False,
+        )
+        for depth in (10, 200):
+            cls, visits = self._chain(depth)
+            visits.clear()
+            tested.clear()
+            assert self._protocol().__subclasshook__(cls) is True
+            # One read in each class that lacks a method and two in the one that has it
+            *subclasses, root, _ = cls.__mro__
+            assert Counter(visits) == {root: 8, **dict.fromkeys(subclasses, 4)}
+            assert tested == [(cls, typing.Generic)] * (4 * depth), len(tested)
+        assert self._protocol().__subclasshook__(object) is NotImplemented
+
+    def test_the_answer_is_cached_per_class(self) -> None:
+        cls, visits = self._chain(10)
+        protocol = self._protocol()
+
+        assert issubclass(cls, protocol)
+        visits.clear()
+
+        assert issubclass(cls, protocol)
+        assert isinstance(cls(), protocol)
+        assert not visits
+
+    def test_an_object_holding_the_methods_passes_only_isinstance(self) -> None:
+        class Plain:
+            pass
+
+        held: Any = Plain()
+        for name in self._protocol().__protocol_attrs__:
+            setattr(held, name, lambda: False)
+
+        assert isinstance(held, self._protocol())
+        assert not isinstance(Plain(), self._protocol())
+        assert not issubclass(Plain, self._protocol())
+
+    def test_it_can_be_subclassed_and_not_subscribed(self) -> None:
+        protocol = self._protocol()
+
+        assert protocol in types.new_class("Sub", (protocol,)).__mro__
+        with pytest.raises(TypeError, match="not a generic class"):
+            protocol[int]
+
+    def test_path_info_satisfies_it(self, tmp_path: pathlib.Path) -> None:
+        assert isinstance(tmp_path.info, self._protocol())  # type: ignore[attr-defined]
 
 
 class TestIterdirReadsTheWholeDirectory:

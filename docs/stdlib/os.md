@@ -45,19 +45,20 @@ produced before anything can be done with them.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `os.listdir(path)` | O(n) | O(n) | n = entries; every name is materialised |
-| `os.scandir(path)` | O(n) | O(1) | n = entries over a full iteration; one entry is live at a time |
-| `os.walk(path)` | O(n) | O(P) | n = entries visited, from 3.12; P = total length of the paths held at once. Through 3.11 each result is forwarded through one generator frame per level, so a chain of depth `d` costs O(n·d) |
-| `os.fwalk(path)` | O(n) | O(P) | As `os.walk()`, and holds one open directory descriptor per level |
+| `os.scandir(path)` | O(n·L) | O(L) | n = entries over a full iteration, each built with its own [`DirEntry.path`](#direntry), `path` joined to the name; one entry is live at a time. O(n) and O(1) for a descriptor, whose entries hold the name alone |
+| `os.walk(path)` | O(n·L) | O(P) | n = entries visited, from 3.12; L = the longest path reached; P = total length of the paths held at once. Through 3.11 each result is also forwarded through one generator frame per level, so a chain of depth `d` costs O(n·(d + L)) |
+| `os.fwalk(path)` | O(n·L) | O(P) | As `os.walk()`, but scans by descriptor, so it builds a path per directory rather than per entry; holds one open directory descriptor per level |
 
-From 3.12 the traversal is one visit per entry, so the time column is `n`.
+From 3.12 `os.walk()` makes one visit per entry, and each visit builds a path,
+so the time column is `n·L`.
 Through 3.11 it is not: `yield from` hands every result up through one
 suspended frame per level, so walking a chain costs a factor of its depth on
 top. That is the same rewrite that moved the space term, and it moves both.
 
 The shape shows up in the clock even from 3.12, because the kernel resolves a
 deeper path on every call and this page counts a syscall as O(1). At the same
-entry count a deep tree is measurably slower than a wide one, and the bound
-does not say so.
+entry count a deep tree is measurably slower than a wide one, and that part of
+the cost is outside the bound.
 
 Space is a different story, and entry count does not bound it at all: what is
 held is paths, not entries. Which shape costs the most depends on the version.
@@ -322,6 +323,7 @@ network, or a cache in front of either.
 | `os.supports_follow_symlinks` | O(1) | O(1) | A set |
 | `os.supports_effective_ids` | O(1) | O(1) | A set |
 | `os.strerror(code)` | O(m) | O(m) | m = length of the message |
+| `os.error` | O(1) | O(1) | Another name for `OSError`, which the [exceptions](../builtins/exceptions.md) page prices |
 | `os.major(device)` | O(1) | O(1) | Arithmetic on the device number |
 | `os.minor(device)` | O(1) | O(1) | |
 | `os.makedev(major, minor)` | O(1) | O(1) | |
@@ -392,7 +394,10 @@ can cost differently if one reaches it through a longer chain of links.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `os.fspath(path)` | O(1) | O(1) | Returns `str` and `bytes` arguments unchanged; anything else costs whatever its `__fspath__` does |
-| `os.PathLike` | O(1) | O(1) | ABC; `isinstance()` checks for `__fspath__` |
+| `os.PathLike` | O(1) | O(1) | ABC for objects that supply `__fspath__()`; a `str` or `bytes` is not one |
+| `PathLike.__fspath__()` | O(1) | O(1) | Abstract, so a subclass that does not supply it cannot be instantiated; the inherited body raises `NotImplementedError` |
+| The first `isinstance()` or `issubclass()` check of a class, `PathLike.__subclasshook__(C)` | O(d) | O(1) | d = classes in the MRO of `C`, searched for `__fspath__`; the check then caches the answer per class. A class without it goes on to the registry and subclass walk that [abc](abc.md) prices. The hook answers only for `PathLike`: a subclass inherits one that returns `NotImplemented` |
+| `PathLike[str]`, `PathLike.__class_getitem__(T)` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
 | `os.fsencode(filename)` | O(n) | O(n) | Returns a `bytes` argument unchanged |
 | `os.fsdecode(filename)` | O(n) | O(n) | Returns a `str` argument unchanged |
 
@@ -405,14 +410,21 @@ failed, which is retried every time it is asked.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `DirEntry.name` | O(1) | O(1) | Carried on the entry |
-| `DirEntry.path` | O(1) | O(1) | Built once, then cached |
+| `DirEntry.path` | O(1) | O(1) | Stored on the entry before `os.scandir()` yields it; the name alone when the scan was given a descriptor |
+| `os.fspath(entry)`, `DirEntry.__fspath__()` | O(1) | O(1) | Returns `DirEntry.path` itself, `bytes` where `os.scandir()` was given `bytes`; no syscall |
+| `repr(entry)`, `DirEntry.__repr__()` | O(n) | O(n) | n = length of the name, which it shows without the path; no syscall |
+| `pickle.dumps(entry)`, `copy.copy(entry)` | O(1) | O(1) | Raise `TypeError`: an entry cannot be pickled or copied. At protocols 0 and 1 it is `pickle.loads()` that raises |
+| `DirEntry[str]`, `DirEntry.__class_getitem__(T)` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
 | `DirEntry.is_dir()` | O(1) | O(1) | From the directory entry where the filesystem reports a type, else one stat, cached if it succeeds |
 | `DirEntry.is_file()` | O(1) | O(1) | Same |
 | `DirEntry.is_symlink()` | O(1) | O(1) | Same |
 | `DirEntry.is_junction()` | O(1) | O(1) | 3.12+; always false on POSIX |
 | `DirEntry.stat()` | O(1) | O(1) | One stat on POSIX, then cached; on Windows only a reparse point needs the call |
 | `DirEntry.inode()` | O(1) | O(1) | From the directory entry where available, then cached |
-| `os.scandir.close()` | O(1) | O(1) | Releases the directory handle; the `with` statement calls it |
+| `iter(entries)`, `os.scandir.__iter__()` | O(1) | O(1) | Returns the iterator itself, so a second loop continues where the first stopped |
+| `next(entries)`, `os.scandir.__next__()` | O(L) | O(L) | One entry, with its `path` joined; O(1) and O(1) for a scan by descriptor. The call that finds no more entries closes the directory |
+| `with entries:`, `os.scandir.__enter__()`, `os.scandir.__exit__()`, `os.scandir.close()` | O(1) | O(1) | Entering returns the iterator itself; leaving the block closes the directory as `close()` does, and iterating after that yields nothing |
+| Dropping the last reference to the iterator, `os.scandir.__del__()` | O(1) | O(1) | Closes a directory still open, with a `ResourceWarning`; use `with` or `close()` when a loop may stop early |
 
 ### stat_result
 
@@ -485,6 +497,7 @@ Python 3.15+. Not a struct sequence: the result holds the kernel's `struct statx
 | `statx_result.stx_atomic_write_segments_max` | O(1) | O(1) | Kernel headers 6.11+ |
 | `statx_result.stx_dio_read_offset_align` | O(1) | O(1) | Kernel headers 6.14+ |
 | `statx_result.stx_atomic_write_unit_max_opt` | O(1) | O(1) | Kernel headers 6.16+ |
+| `repr(result)`, `statx_result.__repr__()` | O(1) | O(1) | Shows every field that is not `None` |
 
 ### statvfs_result
 
@@ -526,6 +539,20 @@ Python 3.15+. Not a struct sequence: the result holds the kernel's `struct statx
 | `sched_param(priority)` | O(1) | O(1) | |
 | `sched_param.sched_priority` | O(1) | O(1) | |
 
+### Struct sequence methods
+
+`stat_result`, `statvfs_result`, `terminal_size`, `uname_result`, `sched_param` and the
+`times_result` that `os.times()` returns are one kind of object: a tuple with named fields, some
+of them outside the tuple in a `stat_result` and a `statvfs_result`. Each type has a fixed number
+of fields, and the bounds are for the numbers and strings `os` fills them with.
+
+| Operation | Time | Space | Notes |
+|-----------|------|-------|-------|
+| `repr(result)`, `stat_result.__repr__()`, `statvfs_result.__repr__()`, `terminal_size.__repr__()`, `uname_result.__repr__()`, `times_result.__repr__()`, `sched_param.__repr__()` | O(r) | O(r) | r = length of the text. Shows the tuple's items alone: a `stat_result` gives its times in whole seconds and leaves out the `_ns` fields and `st_blocks`, and a `statvfs_result` leaves out `f_fsid` |
+| `stat_result.__reduce__()`, `statvfs_result.__reduce__()`, `terminal_size.__reduce__()`, `uname_result.__reduce__()`, `times_result.__reduce__()`, `sched_param.__reduce__()` | O(1) | O(1) | What `copy` and `pickle` use; it holds every field, so a copy keeps the ones outside the tuple. Rebuilding with `os.stat_result(tuple(result))` does not: `st_mtime_ns` is then `None`. Copying or unpickling a `sched_param` raises `TypeError` on Python 3.11, on 3.12 before 3.12.8 and on 3.13.0 |
+| `copy.replace(result, **changes)`, `statvfs_result.__replace__(**changes)`, `terminal_size.__replace__(**changes)`, `uname_result.__replace__(**changes)`, `times_result.__replace__(**changes)`, `sched_param.__replace__(**changes)` | O(1) | O(1) | Python 3.13+; a new object sharing every field not given |
+| `stat_result.__replace__(**changes)` | O(1) | O(1) | Python 3.13+; always raises `TypeError`, because its three whole-second times have no field name of their own |
+
 ## Listing a Directory
 
 `os.listdir()` returns names and nothing else, so deciding what each one *is*
@@ -559,7 +586,7 @@ a broken link, say — is retried on every call.
 ```python
 import os
 
-# O(n) from 3.12; through 3.11 a deep walk also pays for its depth
+# O(n·L) from 3.12; through 3.11 a deep walk also pays for its depth
 for dirpath, dirnames, filenames in os.walk("."):
     for filename in filenames:
         path = os.path.join(dirpath, filename)  # O(L)

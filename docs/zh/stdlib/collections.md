@@ -1,5 +1,5 @@
 ---
-source_sha: ed4deba4ee0e77fff224572f8c5dbd19bdce146a2f308aed272dddf5c100ef51
+source_sha: 69d83878968004a8aa130645b6289639b1df35409aa8bd9a23f36995d5c616ab
 translated: machine
 ---
 
@@ -41,8 +41,8 @@ translated: machine
 
 对于 `ChainMap`，`n` 是映射的数量，`i` 是第一个持有该键的映射的位置（未命中时为 `n`），
 `N` 是所有映射中条目的总数，`m` 是 `maps[0]` 中的条目数。对于包装器，`n` 是 `len(wrapper)`，
-`d` 是之前的删除在字典表中留下的槽位数。在所有地方，`k` 是另一个操作数的大小或提供的项目数。
-键的哈希和比较视为 O(1)，`ChainMap` 的各行假定其映射都是字典，转发给 `data` 的操作的开销以
+`d` 是之前的删除在字典表中留下的槽位数。在所有地方，`k` 是另一个操作数的大小或提供的项目数，`w` 是 `repr()` 结果的长度。
+键的哈希和比较视为 O(1)，`ChainMap` 的各行假定其映射都是字典，每一行对作为映射的 `other` 也作同样的假定，转发给 `data` 的操作的开销以
 [dict](../builtins/dict.md)、[list](../builtins/list.md) 或 [str](../builtins/str.md) 页面
 所述为准。
 
@@ -54,25 +54,29 @@ translated: machine
 |-----------|------|-------|-------|
 | `collections.ChainMap(*maps)` | O(n) | O(n) | 把映射保存在一个列表中；不复制也不合并任何内容，因此之后对任一映射的修改都会直接体现 |
 | `ChainMap.maps` | O(1) | O(1) | 列表本身；重新排序或扩展它即可改变搜索顺序 |
-| `cm[key]` | O(i) | O(1) | 按顺序尝试每个映射，直到某个映射含有该键；未命中会尝试全部 n 个并抛出 `KeyError` |
-| `key in cm` | O(i) | O(1) | 同样的搜索 |
+| `cm[key]`, `ChainMap.__getitem__(key)` | O(i) | O(1) | 按顺序尝试每个映射，直到某个映射含有该键；未命中会尝试全部 n 个并抛出 `KeyError` |
+| `ChainMap.__missing__(key)` | O(1) | O(1) | `cm[key]` 未命中时抛出 `KeyError`；子类的重写会应答 `cm[key]`，但不影响 `get()` 和 `in` |
+| `key in cm`, `ChainMap.__contains__(key)` | O(i) | O(1) | 同样的搜索 |
 | `cm.get(key, default=None)` | O(i) | O(1) | 命中时搜索两次：一次用于 `in`，一次取值 |
-| `cm[key] = value`, `del cm[key]`, `cm.pop(key)`, `cm.popitem()` | O(1) | O(1) | 仅作用于 `maps[0]`；删除位于后面映射中的键会抛出 `KeyError` |
-| `cm.update(other)`, `cm \|= other` | O(k) | O(k) | 写入 `maps[0]` |
+| `cm[key] = value`, `ChainMap.__setitem__(key, value)`, `del cm[key]`, `ChainMap.__delitem__(key)`, `cm.pop(key)`, `cm.popitem()` | O(1) | O(1) | 仅作用于 `maps[0]`；删除位于后面映射中的键会抛出 `KeyError` |
+| `cm.update(other)`, `cm \|= other`, `ChainMap.__ior__(other)` | O(k) | O(k) | 写入 `maps[0]`；`\|=` 除了映射之外也接受键值对 |
 | `cm.setdefault(key, default=None)` | O(i) | O(1) | 返回在任一映射中找到的值；只有未命中才会写入，并且写入 `maps[0]` |
 | `cm.clear()` | O(m) | O(1) | 只清空 `maps[0]` |
-| `bool(cm)` | O(n) | O(1) | 在第一个非空映射处停止；全是空映射的链会检查每一个 |
-| `len(cm)` | O(n + N) | O(n + N) | 构建所有键的集合以统计不重复的键，会访问每个映射，即使它是空的 |
+| `bool(cm)`, `ChainMap.__bool__()` | O(n) | O(1) | 在第一个非空映射处停止；全是空映射的链会检查每一个 |
+| `len(cm)`, `ChainMap.__len__()` | O(n + N) | O(n + N) | 构建所有键的集合以统计不重复的键，会访问每个映射，即使它是空的 |
 | `cm.keys()`, `cm.items()`, `cm.values()` | O(1) | O(1) | 链上的视图；开销在迭代它们时支付 |
-| 迭代 `cm` 或 `cm.keys()` | O(n + N) | O(N) | 在产出第一个键之前先构建所有键的字典：先是最后一个映射的键，然后是每个更前面的映射的新键 |
+| 迭代 `cm` 或 `cm.keys()`, `iter(cm)`, `ChainMap.__iter__()` | O(n + N) | O(N) | 在产出第一个键之前先构建所有键的字典：先是最后一个映射的键，然后是每个更前面的映射的新键 |
 | 迭代 `cm.items()` 或 `cm.values()`, `dict(cm)` | O(n + N·n) | O(N) | 先遍历键，再对每个键执行 `cm[key]`，这会再次搜索整条链 |
-| `cm == other` | O(n + N·n + k) | O(N + k) | 把两边都展平成字典再比较 |
+| `cm == other`, `ChainMap.__eq__(other)` | O(n + N·n + k) | O(N + k) | 把两边都展平成字典再比较 |
 | `cm.new_child(m=None, **kwargs)` | O(n + k) | O(n + k) | 一个共享所有现有映射、并把 `m` 放在最前面的新 `ChainMap`；两者都给出时关键字参数写入 `m`，否则写入一个新字典 |
 | `ChainMap.parents` | O(n) | O(n) | 基于 `maps[1:]` 的新 `ChainMap`；映射是共享的，列表不是 |
-| `cm.copy()` | O(m + n) | O(m + n) | 复制 `maps[0]`，共享其余部分 |
+| `cm.copy()`, `copy.copy(cm)`, `ChainMap.__copy__()` | O(m + n) | O(m + n) | 复制 `maps[0]`，共享其余部分 |
 | `ChainMap.fromkeys(iterable, value=None)` | O(k) | O(k) | 单映射链下的一个字典 |
-| `cm \| other` | O(m + n + k) | O(m + n + k) | 先 `copy()`，再把 `other` 写入副本的第一个映射 |
-| `other \| cm` | O(n + N + k) | O(N + k) | 一个把所有条目展平保存的单映射 `ChainMap`：层次消失了 |
+| `cm \| other`, `ChainMap.__or__(other)` | O(m + n + k) | O(m + n + k) | 先 `copy()`，再把 `other` 写入副本的第一个映射；`other` 必须是映射 |
+| `other \| cm`, `ChainMap.__ror__(other)` | O(n + N + k) | O(N + k) | 一个把所有条目展平保存的单映射 `ChainMap`：层次消失了 |
+| `repr(cm)`, `ChainMap.__repr__()` | O(w) | O(w) | 按顺序给出每个映射的 `repr()`；经由自身某个映射再次遇到的链显示为 `...` |
+| `ChainMap[str, int]`, `ChainMap.__class_getitem__(item)` | O(1) | O(1) | 用于类型注解的 `types.GenericAlias` |
+| `ChainMap.__subclasshook__(C)` | O(1) | O(1) | 继承自 `Collection`；返回 `NotImplemented`，因此 `issubclass()` 只接受真正的子类和已注册的子类 |
 
 ### UserDict
 
@@ -80,20 +84,24 @@ translated: machine
 |-----------|------|-------|-------|
 | `collections.UserDict(dict=None, /, **kwargs)` | O(k) | O(k) | 通过 `update()` 填充 `data`，每个项目一次 `__setitem__` 调用 |
 | `UserDict.data` | O(1) | O(1) | 普通字典；直接操作它可以绕过包装器及其混入 |
-| `ud[key]`, `ud[key] = value`, `del ud[key]`, `key in ud`, `len(ud)` | O(1) | O(1) | 转发；`ud[key]` 先检查成员关系，以便子类的 `__missing__` 能够运行 |
+| `ud[key]`, `UserDict.__getitem__(key)`, `ud[key] = value`, `UserDict.__setitem__(key, value)`, `del ud[key]`, `UserDict.__delitem__(key)`, `key in ud`, `UserDict.__contains__(key)`, `len(ud)`, `UserDict.__len__()` | O(1) | O(1) | 转发；`ud[key]` 先检查成员关系，以便子类的 `__missing__` 能够运行 |
 | `ud.get(key, default=None)` | O(1) | O(1) | Python 3.12+：不调用 `__missing__`；3.12 之前会调用 |
 | `ud.keys()`, `ud.items()`, `ud.values()` | O(1) | O(1) | 持有包装器引用的视图 |
-| 迭代 `ud` 或 `ud.keys()` | O(n) | O(1) | 字典自身的迭代 |
+| 迭代 `ud` 或 `ud.keys()`, `UserDict.__iter__()` | O(n) | O(1) | 字典自身的迭代；`iter(ud)` 本身为 O(1) |
 | 迭代 `ud.items()` 或 `ud.values()` | O(n) | O(1) | 每个键一次 `ud[key]` |
 | `ud.update(other)` | O(k) | O(1) | 每个项目一次 `__setitem__` 调用 |
-| `ud \|= other` | O(k) | O(1) | 对 `data` 的一次 `dict.update` |
-| `ud \| other` | O(n + k) | O(n + k) | 合并两个字典，再用结果构建一个新包装器，因此每个项目会再次经过 `__setitem__` |
+| `ud \|= other`, `UserDict.__ior__(other)` | O(k) | O(1) | 对 `data` 的一次 `dict.update` |
+| `ud \| other`, `other \| ud`, `UserDict.__or__(other)`, `UserDict.__ror__(other)` | O(n + k) | O(n + k) | 合并两个字典，再用结果构建一个新包装器，因此每个项目会再次经过 `__setitem__` |
 | `ud.copy()` | O(n) | O(n) | 普通 `UserDict` 复制 `data`；子类先被浅复制，再通过 `update()` 重新填充 |
+| `copy.copy(ud)`, `UserDict.__copy__()` | O(n) | O(n) | 复制 `data` 和实例 `__dict__` 中的其余内容，不运行 `__init__` 或 `__setitem__` |
 | `UserDict.fromkeys(iterable, value=None)` | O(k) | O(k) | 每个键一次 `__setitem__` 调用 |
 | `ud.pop(key)`, `ud.setdefault(key, default=None)` | O(1) | O(1) | 先 `ud[key]`，再 `del ud[key]` 或 `ud[key] = default` |
 | `ud.popitem()` | O(d) | O(1) | 移除迭代顺序中的第一个键；d 是在它之前被删除的条目数，新的迭代器必须跳过它们。从 3.15 起转发给 `data.popitem()`，移除最后一个键，只跳过它之后被删除的槽位 |
 | `ud.clear()` | O(n·(n + d)) | O(1) | 反复 `popitem()` 直到为空，每次调用都要跳过之前调用清空的所有槽位；从 3.15 起为 O(n + d)。`ud.data.clear()` 是一次 `dict.clear()` 调用 |
-| `ud == other` | O(n + k) | O(n + k) | 把两边都展平成字典再比较，即使 `other` 已经是字典 |
+| `ud == other`, `UserDict.__eq__(other)` | O(n + k) | O(n + k) | 把两边都展平成字典再比较，即使 `other` 已经是字典 |
+| `repr(ud)`, `UserDict.__repr__()` | O(w) | O(w) | `data` 的 `repr()`，因此看起来就是普通字典 |
+| `UserDict[str, int]`, `UserDict.__class_getitem__(item)` | O(1) | O(1) | 用于类型注解的 `types.GenericAlias` |
+| `UserDict.__subclasshook__(C)` | O(1) | O(1) | 继承自 `Collection`；返回 `NotImplemented`，因此 `issubclass()` 只接受真正的子类和已注册的子类 |
 
 ### UserList
 
@@ -101,30 +109,35 @@ translated: machine
 |-----------|------|-------|-------|
 | `collections.UserList(initlist=None)` | O(k) | O(k) | 复制一个列表或另一个 `UserList`；其他任何可迭代对象都会被消费到一个新列表中 |
 | `UserList.data` | O(1) | O(1) | 普通列表 |
-| `ul[i]`, `ul[i] = value`, `len(ul)` | O(1) | O(1) | 转发 |
-| `ul[i:j]` | O(j - i) | O(j - i) | 返回通过其 `__init__` 构建的 `type(ul)`；`copy()`、`+` 和 `*` 也是如此 |
+| `ul[i]`, `UserList.__getitem__(i)`, `ul[i] = value`, `UserList.__setitem__(i, value)`, `len(ul)`, `UserList.__len__()` | O(1) | O(1) | 转发 |
+| `ul[i:j]`, `UserList.__getitem__(slice)` | O(j - i) | O(j - i) | 返回通过其 `__init__` 构建的 `type(ul)`；`copy()`、`+` 和 `*` 也是如此 |
 | `ul.append(x)` | O(1) 摊还 | O(1) | 转发 |
-| `ul.insert(i, x)`, `del ul[i]`, `ul.pop(i=-1)`, `ul.remove(x)` | O(n) | O(1) | `i` 之后的项目会移动，因此从末尾 `pop()` 是 O(1) |
-| `ul.extend(other)`, `ul += other` | O(k) | O(k) | `+=` 在扩展之前会把非列表的可迭代对象复制成列表 |
-| `ul + other`, `ul * k` | O(n + k), O(n·k) | O(n + k), O(n·k) | `type(ul)` 的新实例；`other` 可以是列表、`UserList` 或任何可迭代对象 |
-| `ul *= k` | O(n·k) | O(n·k) | 原地 |
-| `x in ul`, `ul.count(x)`, `ul.index(x)`, `ul.reverse()` | O(n) | O(1) | 转发 |
+| `ul.insert(i, x)`, `del ul[i]`, `UserList.__delitem__(i)`, `ul.pop(i=-1)`, `ul.remove(x)` | O(n) | O(1) | `i` 之后的项目会移动，因此从末尾 `pop()` 是 O(1) |
+| `ul.extend(other)`, `ul += other`, `UserList.__iadd__(other)` | O(k) | O(k) | `+=` 在扩展之前会把既不是列表也不是 `UserList` 的操作数复制成列表 |
+| `ul + other`, `other + ul`, `ul * k`, `k * ul`, `UserList.__add__(other)`, `UserList.__radd__(other)`, `UserList.__mul__(k)`, `UserList.__rmul__(k)` | O(n + k), O(n·k) | O(n + k), O(n·k) | `type(ul)` 的新实例；左侧是 `UserList` 或 `UserString` 时，改为运行它自己的 `__add__`；`other` 可以是列表、`UserList` 或任何可迭代对象 |
+| `ul *= k`, `UserList.__imul__(k)` | O(n·k) | O(n·k) | 原地 |
+| `x in ul`, `UserList.__contains__(x)`, `ul.count(x)`, `ul.index(x)`, `ul.reverse()` | O(n) | O(1) | 转发 |
 | `ul.sort(*, key=None, reverse=False)` | O(n log n) | O(n) | 对 `data` 的 `list.sort` |
 | `ul.clear()`, `ul.copy()` | O(n) | O(1), O(n) | `copy()` 就是 `type(ul)(ul)` |
-| 迭代 `ul` 或 `reversed(ul)` | O(n) | O(1) | `Sequence` 混入：每个项目一次 `ul[i]` 调用，`iter()` 在 `ul[n]` 抛出 `IndexError` 时结束 |
-| `ul == other`, `ul < other` | O(min(n, k)) | O(1) | 把 `data` 与另一个列表或另一个 `UserList` 的 `data` 比较 |
+| `copy.copy(ul)`, `UserList.__copy__()` | O(n) | O(n) | 复制 `data` 和实例 `__dict__` 中的其余内容，不运行 `__init__` |
+| 迭代 `ul` 或 `reversed(ul)`, `UserList.__iter__()`, `UserList.__reversed__()` | O(n) | O(1) | `Sequence` 混入：每个项目一次 `ul[i]` 调用，`iter()` 在 `ul[n]` 抛出 `IndexError` 时结束 |
+| `ul == other`, `ul < other`, `UserList.__eq__(other)`, `UserList.__lt__(other)`, `UserList.__le__(other)`, `UserList.__gt__(other)`, `UserList.__ge__(other)` | O(min(n, k)) | O(1) | 把 `data` 与另一个列表或另一个 `UserList` 的 `data` 比较 |
+| `repr(ul)`, `UserList.__repr__()` | O(w) | O(w) | `data` 的 `repr()`，因此看起来就是普通列表 |
+| `UserList[int]`, `UserList.__class_getitem__(item)` | O(1) | O(1) | 用于类型注解的 `types.GenericAlias` |
+| `UserList.__subclasshook__(C)` | O(1) | O(1) | 继承自 `Reversible`；返回 `NotImplemented`，因此 `issubclass()` 只接受真正的子类和已注册的子类 |
 
 ### UserString
 
 | 操作 | 时间 | 空间 | 备注 |
 |-----------|------|-------|-------|
-| `collections.UserString(seq)` | O(1) | O(1) | `str` 原样保存而不复制；其他任何对象都先经过 `str()`，开销取决于该转换 |
+| `collections.UserString(seq)` | O(1) | O(1) | `str` 或另一个 `UserString` 的 `data` 原样保存而不复制；其他任何对象都先经过 `str()`，开销取决于该转换 |
 | `UserString.data` | O(1) | O(1) | 普通字符串 |
-| `us[i]`, `us[i:j]` | O(1), O(j - i) | O(1), O(j - i) | 包裹该字符或切片的新 `type(us)`，绝不会是 `str` |
-| 迭代 `us` | O(n) | O(1) | `Sequence` 混入：每个字符一次 `us[i]`，因此每个字符都作为一个新包装器到来 |
-| `len(us)`, `str(us)` | O(1) | O(1) | `str(us)` 就是 `data` 本身 |
-| `hash(us)` | O(n) | O(1) | `data` 的哈希 |
-| `sub in us`, `us.count(sub)`, `us.find(sub)`, `us.rfind(sub)`, `us.index(sub)`, `us.rindex(sub)`, `us.startswith(prefix)`, `us.endswith(suffix)` | O(n + k) 平均 | O(1) | `str` 搜索的平均情况；结果是普通的 `int` 或 `bool` |
+| `us[i]`, `us[i:j]`, `UserString.__getitem__(index)` | O(1), O(j - i) | O(1), O(j - i) | 包裹该字符或切片的新 `type(us)`，绝不会是 `str` |
+| 迭代 `us` 或 `reversed(us)`, `UserString.__iter__()`, `UserString.__reversed__()` | O(n) | O(1) | `Sequence` 混入：每个字符一次 `us[i]`，因此每个字符都作为一个新包装器到来 |
+| `len(us)`, `UserString.__len__()`, `str(us)`, `UserString.__str__()` | O(1) | O(1) | `str(us)` 就是 `data` 本身 |
+| `repr(us)`, `UserString.__repr__()` | O(w) | O(w) | `data` 的 `repr()`，因此看起来就是普通字符串 |
+| `hash(us)`, `UserString.__hash__()` | 首次调用 O(n)；之后 O(1) | O(1) | `data` 的哈希，由 `str` 保存 |
+| `sub in us`, `UserString.__contains__(sub)`, `us.count(sub)`, `us.find(sub)`, `us.rfind(sub)`, `us.index(sub)`, `us.rindex(sub)`, `us.startswith(prefix)`, `us.endswith(suffix)` | O(n + k) 平均 | O(1) | `str` 搜索的平均情况；结果是普通的 `int` 或 `bool` |
 | `us.capitalize()`, `us.casefold()`, `us.center(width)`, `us.expandtabs()`, `us.ljust(width)`, `us.lower()`, `us.lstrip()`, `us.removeprefix(prefix)`, `us.removesuffix(suffix)`, `us.replace(old, new)`, `us.rjust(width)`, `us.rstrip()`, `us.strip()`, `us.swapcase()`, `us.title()`, `us.translate(table)`, `us.upper()`, `us.zfill(width)` | O(n + 输出) | O(n + 输出) | 一个与输出等长的新 `str`，用 `type(us)` 包裹：大小写和 strip 类方法为 n，填充类方法为 `width`，替换或转换表则取决于它们产生的内容 |
 | `us.split()`, `us.rsplit()`, `us.splitlines()`, `us.partition(sep)`, `us.rpartition(sep)` | O(n) | O(n) | 装着 `str` 的普通 `list` 或 `tuple`：包装器类型被丢弃 |
 | `us.join(iterable)` | O(k + 输出) | O(k + 输出) | 普通 `str`；k 为拼接的字符串数，若输入不是序列则先收集到列表中 |
@@ -132,12 +145,16 @@ translated: machine
 | `us.format(*args, **kwargs)`, `us.format_map(mapping)` | O(n + 输出) | O(n + 输出) | 普通 `str`；整个模板都会被扫描 |
 | `us.isalnum()`, `us.isalpha()`, `us.isdecimal()`, `us.isdigit()`, `us.isidentifier()`, `us.islower()`, `us.isnumeric()`, `us.isprintable()`, `us.isspace()`, `us.istitle()`, `us.isupper()` | O(n) | O(1) | 在能决定答案的第一个字符处停止 |
 | `us.isascii()` | O(1) | O(1) | 读取 `str` 保存的一个标志 |
-| `us + other`, `other + us` | O(n + k) | O(n + k) | 新包装器；非 `str` 操作数会经过 `str()` |
-| `us * k`, `us % args` | O(n·k), O(n + 输出) | O(n·k), O(n + 输出) | 新包装器 |
-| `us == other`, `us < other` | O(min(n, k)) | O(1) | 比较 `data`；`other` 可以是 `str` 或 `UserString` |
+| `us + other`, `other + us`, `UserString.__add__(other)`, `UserString.__radd__(other)` | O(n + k) | O(n + k) | 新包装器；`UserString` 操作数直接使用其 `data`，其他非 `str` 操作数会经过 `str()` |
+| `us * k`, `k * us`, `UserString.__mul__(k)`, `UserString.__rmul__(k)`, `us % args`, `UserString.__mod__(args)` | O(n·k), O(n + 输出) | O(n·k), O(n + 输出) | 新包装器 |
+| `template % us`, `UserString.__rmod__(template)` | O(k + 输出) | O(k + 输出) | 新包装器，仅当 `template` 不是 `str` 时才会调用：`str` 模板会自己格式化 `us` 并返回普通 `str` |
+| `us == other`, `us < other`, `UserString.__eq__(other)`, `UserString.__lt__(other)`, `UserString.__le__(other)`, `UserString.__gt__(other)`, `UserString.__ge__(other)` | O(min(n, k)) | O(1) | 比较 `data`；`other` 可以是 `str` 或 `UserString` |
 | `UserString.maketrans(x, y=None, z=None)` | O(k) | O(k) | 就是 `str.maketrans` |
-| `int(us)` | O(n²) | O(n) | 对 `data` 的 `int()`，因此 [int](../builtins/int.md) 页面上的十进制位数上限适用 |
-| `float(us)`, `complex(us)` | O(n) | O(n) | `data` 的转换 |
+| `int(us)`, `UserString.__int__()` | O(n²) | O(n) | 对 `data` 的 `int()`，因此 [int](../builtins/int.md) 页面上的十进制位数上限适用 |
+| `float(us)`, `UserString.__float__()`, `complex(us)`, `UserString.__complex__()` | O(n) | O(n) | `data` 的转换 |
+| `copy.copy(us)`, `UserString.__getnewargs__()` | O(1) | O(1) | `(data,)`，因此副本共享同一个 `str` |
+| `UserString.__class_getitem__(item)` | O(1) | O(1) | 继承自 `Iterable`；一个 `types.GenericAlias` |
+| `UserString.__subclasshook__(C)` | O(1) | O(1) | 继承自 `Reversible`；返回 `NotImplemented`，因此 `issubclass()` 只接受真正的子类和已注册的子类 |
 
 ## 用 ChainMap 分层
 
@@ -332,7 +349,7 @@ assert resolved == {"host": "localhost", "port": 8080, "debug": True}
 - 在循环中对 `ChainMap` 进行 `len()` 或迭代——每次调用都会重建所有键的集合或字典
 - 在热路径上用 `==` 比较 `UserDict`：混入每次都把两边展平成新字典
 - 逐字符迭代 `UserString`；每个字符都是一个新的包装器对象
-- `__init__` 需要额外参数的 `UserList` 子类：切片、`copy()`、`+` 和 `*` 都通过它来构造
+- `__init__` 需要额外参数的 `UserList` 子类：切片、`copy()`、`+` 和 `*` 都通过它来构造，而 `copy.copy()` 不会
 
 ## 版本说明
 

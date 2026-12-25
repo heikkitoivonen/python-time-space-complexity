@@ -47,6 +47,18 @@ Measurement scope:
   and `put(timeout=0)` 10,000 times without raising, raises `Empty` from
   `get_nowait()` and from an expired `get()` timeout, and has no
   `task_done`, `join`, `maxsize` or `shutdown`.
+* `len(q)` raises `TypeError` for all four classes, and `bool(q)` is `True` both
+  empty and holding an item.
+* `cls[int]` is a `types.GenericAlias` of the class it was written on, for all
+  four classes, and `LifoQueue` and `PriorityQueue` define no
+  `__class_getitem__` of their own.
+* `sys.getsizeof()` of a `SimpleQueue`: on 3.15+ 1,000 queued items add at least
+  1,000 pointers, the same for `None` as for 1,000 separate 1,000-byte `bytes`;
+  taking 900 of them lowers it, still above that of a queue which only ever held
+  100, and taking the rest brings it back to an empty queue's. Before 3.15 it is
+  the same empty, with 1,000 items and drained. A timing test has
+  `__sizeof__()`, inherited or not, cost within 5x at 1,000 and 1,000,000 items;
+  a walk would be 1,000x.
 * `Empty` and `Full` are asserted as what the non-blocking and timed calls
   raise.
 * Against a `deque`: eight threads appending 5,000 items each never lose or
@@ -85,20 +97,24 @@ import contextlib
 import pathlib
 import queue
 import re
+import struct
 import subprocess
 import sys
 import textwrap
 import threading
 import time
 import tracemalloc
+import types
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 import pytest
 
 PAGE = pathlib.Path(__file__).parent.parent / "docs" / "stdlib" / "queue.md"
 EXPECTED_BLOCKS = 8
+POINTER = struct.calcsize("P")
+QUEUE_CLASSES = [queue.Queue, queue.LifoQueue, queue.PriorityQueue, queue.SimpleQueue]
 SHUTDOWN_BLOCK_MARKER = "q.shutdown(immediate=True)"
 
 
@@ -319,9 +335,9 @@ class TestSizeAndBlocking:
 
 
 class TestTaskTracking:
-    """`task_done()` | O(1) and `join()` | O(1): `join()` waits for every item put
-    to have its `task_done()`, and the call finishing the last one wakes every
-    thread in `join()`.
+    """`task_done()` | O(1), O(w) for the last item, and `join()` | O(1): `join()`
+    waits for every item put to have its `task_done()`, and the call finishing the
+    last one wakes every thread in `join()`.
     """
 
     def test_join_returns_at_once_with_nothing_outstanding(self) -> None:
@@ -480,6 +496,91 @@ class TestSimpleQueue:
         sq: queue.SimpleQueue[str] = queue.SimpleQueue()
         for name in ("task_done", "join", "maxsize", "shutdown"):
             assert not hasattr(sq, name), name
+
+
+class TestSizeAndTruth:
+    """`len(q)` raises `TypeError` and `if q:` is always true, on every class."""
+
+    @pytest.mark.parametrize("cls", QUEUE_CLASSES)
+    def test_only_the_methods_report_the_size(self, cls: type[Any]) -> None:
+        q = cls()
+        assert bool(q) is True, "an empty queue is true"
+        q.put("item")
+        assert bool(q) is True
+        assert q.qsize() == 1
+        with pytest.raises(TypeError, match=r"has no len\(\)"):
+            len(q)
+
+
+class TestSubscriptingTheClasses:
+    """`Queue[int]`, `SimpleQueue[int]` | O(1) | O(1); the other two inherit
+    `Queue`'s."""
+
+    @pytest.mark.parametrize("cls", QUEUE_CLASSES)
+    def test_it_is_a_generic_alias_of_the_class(self, cls: Any) -> None:
+        alias = cls[int]
+
+        assert isinstance(alias, types.GenericAlias)
+        assert alias.__origin__ is cls
+        assert alias.__args__ == (int,)
+
+    def test_the_list_backed_classes_inherit_it(self) -> None:
+        assert "__class_getitem__" in vars(queue.Queue)
+        assert "__class_getitem__" not in vars(queue.LifoQueue)
+        assert "__class_getitem__" not in vars(queue.PriorityQueue)
+
+
+def filled(items: Iterable[Any]) -> queue.SimpleQueue[Any]:
+    sq: queue.SimpleQueue[Any] = queue.SimpleQueue()
+    for item in items:
+        sq.put(item)
+    return sq
+
+
+class TestSimpleQueueSizeof:
+    """`SimpleQueue.__sizeof__()` | O(1): from 3.15 the buffer and not the items;
+    before that the buffer is left out."""
+
+    @pytest.mark.skipif(sys.version_info < (3, 15), reason="__sizeof__ was added in 3.15")
+    def test_it_counts_the_buffer_and_not_the_items(self) -> None:
+        empty = sys.getsizeof(queue.SimpleQueue())
+        sq = filled([None] * 1_000)
+        size = sys.getsizeof(sq)
+
+        assert size >= empty + 1_000 * POINTER, "a slot per item"
+        assert sys.getsizeof(filled(bytes(1_000) for _ in range(1_000))) == size
+
+        for _ in range(900):
+            sq.get()
+        partly = sys.getsizeof(sq)
+        for _ in range(100):
+            sq.get()
+
+        assert empty < partly < size, f"{empty} < {partly} < {size}"
+        assert sys.getsizeof(filled([None] * 100)) < partly, "slots, not queued items"
+        assert sys.getsizeof(sq) == empty
+
+    @pytest.mark.skipif(sys.version_info >= (3, 15), reason="the buffer is counted from 3.15")
+    def test_before_315_it_is_the_same_at_any_length(self) -> None:
+        assert "__sizeof__" not in vars(queue.SimpleQueue)
+        empty = sys.getsizeof(queue.SimpleQueue())
+        sq = filled([None] * 1_000)
+        assert sys.getsizeof(sq) == empty
+
+        for _ in range(1_000):
+            sq.get()
+
+        assert sys.getsizeof(sq) == empty
+
+    @pytest.mark.timing
+    def test_it_does_not_walk_the_queue(self) -> None:
+        costs = {
+            size: best_ns(filled([None] * size).__sizeof__, inner=10_000)
+            for size in (1_000, 1_000_000)
+        }
+
+        ratio = costs[1_000_000] / costs[1_000]
+        assert ratio < 5, f"1,000x the items cost x{ratio:.2f} ({costs})"
 
 
 class TestQueueVersusDeque:

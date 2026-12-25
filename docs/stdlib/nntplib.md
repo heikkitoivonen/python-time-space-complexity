@@ -25,7 +25,9 @@ Notes count the exchanges instead.
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `nntplib.NNTP(host, port=119, user=None, password=None, readermode=None, usenetrc=False, timeout=...)` | O(r) | O(r) | Reads the greeting and sends `CAPABILITIES`; r = capability lines. `readermode=True` adds `MODE READER` and a second `CAPABILITIES` when the server does not advertise `READER`; a server that answers 480 gets them again from `login()`, after authentication. `user` or `usenetrc` adds `login()`. `timeout=0` raises `ValueError`. A `with` block sends `QUIT` on exit |
+| `nntplib.NNTP(host, port=119, user=None, password=None, readermode=None, usenetrc=False, timeout=...)` | O(r) | O(r) | Reads the greeting and sends `CAPABILITIES`; r = capability lines. `readermode=True` adds `MODE READER` and a second `CAPABILITIES` when the server does not advertise `READER`; a server that answers 480 gets them again from `login()`, after authentication. `user` or `usenetrc` adds `login()`. `timeout=0` raises `ValueError` |
+| `with nntp`, `NNTP.__enter__()` | O(1) | O(1) | Returns the `NNTP` itself and sends nothing |
+| Leaving the `with` block, `NNTP.__exit__(*args)` | O(1) | O(1) | If still connected, sends `QUIT`, waits for the reply and closes. A timeout or a connection already gone is ignored; an error reply raises, after the close, in place of any exception from the block |
 | `NNTP.getwelcome()` | O(1) | O(1) | The greeting read at connection, or the reply to an accepted `MODE READER`; no exchange |
 | `NNTP.getcapabilities()` | O(1) | O(1) | The dictionary read at connection, `{name: [argument, ...]}`, not a copy; no exchange |
 | `NNTP.nntp_version`, `NNTP.nntp_implementation` | O(1) | O(1) | Taken from the capabilities: the highest `VERSION`, 1 when none is advertised, and the `IMPLEMENTATION` text or `None` |

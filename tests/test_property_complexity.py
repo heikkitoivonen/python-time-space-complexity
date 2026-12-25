@@ -6,9 +6,12 @@ it calls none of them. property_descr_get returns the property itself for a
 class access and otherwise calls fget once; property_descr_set calls fset or
 fdel once, or raises AttributeError naming the missing function.
 property_copy, behind getter(), setter() and deleter(), builds a new property
-of the same type with one function replaced. These paths do the same work in
-the v3.11.14, v3.12.12, v3.13.11, v3.14.2 and v3.15.0rc3 tags;
-property_get__name__ exists from v3.13.11 on.
+of the same type with one function replaced. property_set_name stores the
+name class creation passes it, which the AttributeError messages report.
+These paths do the same work in the v3.11.14, v3.12.12, v3.13.11, v3.14.2 and
+v3.15.0rc3 tags; property_get__name__ and property_name, which falls back to
+the getter's `__name__` for a property with no stored name, exist from v3.13.0
+on and in no 3.12 release through v3.12.16.
 
 Most rows are settled by observation: call counters on the getter, setter and
 deleter, identity, and the instance `__dict__`. Only the claim that an
@@ -30,6 +33,25 @@ Measurement scope:
   getter, a read raises AttributeError with "has no getter".
 * an instance `__dict__` entry named like the property is ignored by reads.
 * `Class.attr` returns the property object and calls nothing.
+* `property.__get__(obj, owner)` and `__get__(obj)` call the getter once;
+  `__get__(None, Class)` returns the property and calls nothing, and
+  `__get__(None)` raises TypeError. `__set__` and `__delete__` call the setter
+  or deleter once. With a missing function, all three raise AttributeError
+  with exactly "property 'name' of 'Qualname' object has no getter" (or
+  setter, deleter), where Qualname is the instance's class `__qualname__`,
+  and leave the instance `__dict__` empty.
+* `property.__getattribute__(prop, name)` returns the stored getter and doc,
+  and raises AttributeError for a missing name. `vars(property)` holds it on
+  3.11 to 3.13 only, where the audit gates it.
+* class creation calls `__set_name__` once per name the class body binds to
+  a property, with the owner and that name, counted on a recording subclass
+  for two properties and for one property bound to two names, and not for a
+  property assigned to the class afterwards.
+  `__set_name__` returns None, rejects one or three arguments, and the name it
+  stores is the one the setter message reports. A property never given a name
+  is named by its getter's `__name__` in the setter message on 3.13+ and by
+  nothing on 3.11 and 3.12; a getter with no `__name__` (a functools.partial)
+  or no getter leaves it unnamed on every version.
 * a `functools.cached_property` read three times calls its function once,
   where a property calls its getter three times.
 * timing: reading a property defined on the root of a chain of 1,000 classes
@@ -47,7 +69,8 @@ Not settled here:
 * What the getter, setter and deleter cost is the caller's; the tests hold
   each at O(1).
 * Not varied: properties on classes with multiple inheritance, and property
-  subclasses beyond the type of the copy.
+  subclasses beyond the type of the copy and a subclass recording
+  `__set_name__` calls.
 """
 
 from __future__ import annotations
@@ -59,13 +82,13 @@ import sys
 import textwrap
 import time
 from collections.abc import Callable
-from functools import cached_property
+from functools import cached_property, partial
 from typing import Any
 
 import pytest
 
 PAGE = pathlib.Path(__file__).parent.parent / "docs" / "builtins" / "property.md"
-EXPECTED_BLOCKS = 7
+EXPECTED_BLOCKS = 8
 
 
 def best_ns(func: Callable[[], Any], repeats: int = 7, inner: int = 10_000) -> float:
@@ -352,6 +375,172 @@ class TestInheritedLookup:
             f"an MRO 10x deeper cost x{ratio:.1f} ({timings[0]:.0f}ns to "
             f"{timings[1]:.0f}ns); a walk of the MRO predicts about x10, a cached lookup x1"
         )
+
+
+class TestDescriptorMethods:
+    """Rows: `property.__get__(obj, type(obj))`, `property.__set__(obj, value)`
+    and `property.__delete__(obj)` call one function each, `__get__(None,
+    Class)` returns the property, and `property.__getattribute__(name)` is
+    attribute lookup on the property."""
+
+    def test_get_calls_the_getter_once(self) -> None:
+        prop = Counted.__dict__["value"]
+        obj = Counted()
+
+        assert prop.__get__(obj, Counted) == 0
+        assert obj.calls == ["get"]
+        assert prop.__get__(obj) == 0
+        assert obj.calls == ["get", "get"]
+
+    def test_get_without_an_instance_returns_the_property(self) -> None:
+        calls: list[str] = []
+
+        def getter(self: Any) -> int:
+            calls.append("get")
+            return 1
+
+        class C:
+            x = property(getter)
+
+        prop = C.__dict__["x"]
+        assert prop.__get__(None, C) is prop
+        assert calls == []
+        with pytest.raises(TypeError, match=re.escape("__get__(None, None) is invalid")):
+            prop.__get__(None)
+
+    def test_set_and_delete_call_one_function_each(self) -> None:
+        prop = Counted.__dict__["value"]
+        obj = Counted()
+
+        prop.__set__(obj, 7)
+        assert obj.calls == ["set"]
+        assert obj._value == 7
+        prop.__delete__(obj)
+        assert obj.calls == ["set", "del"]
+        assert obj._value == 0
+
+    def test_a_missing_function_is_named_in_the_error(self) -> None:
+        class Gauge:
+            level = property(None)
+
+        prop = Gauge.__dict__["level"]
+        obj = Gauge()
+
+        for operation, missing in [
+            (lambda: prop.__get__(obj, Gauge), "getter"),
+            (lambda: prop.__set__(obj, 1), "setter"),
+            (lambda: prop.__delete__(obj), "deleter"),
+            (lambda: obj.level, "getter"),
+        ]:
+            expected = f"property 'level' of {Gauge.__qualname__!r} object has no {missing}"
+            with pytest.raises(AttributeError) as caught:
+                operation()
+            assert str(caught.value) == expected
+            assert vars(obj) == {}
+
+    def test_getattribute_reads_the_stored_functions(self) -> None:
+        prop = Counted.__dict__["value"]
+
+        assert property.__getattribute__(prop, "fget") is prop.fget
+        assert property.__getattribute__(prop, "__doc__") == "The value."
+        with pytest.raises(AttributeError):
+            property.__getattribute__(prop, "missing")
+
+
+class Recording(property):
+    """A property that records each `__set_name__` call."""
+
+    calls: list[tuple[type, str]] = []
+
+    def __set_name__(self, owner: type, name: str) -> None:
+        Recording.calls.append((owner, name))
+        super().__set_name__(owner, name)  # type: ignore[attr-defined]
+
+
+class TestSetName:
+    """Row: `property.__set_name__(owner, name)` - O(1); stores the name,
+    which class creation supplies once per name the class body binds."""
+
+    def test_class_creation_calls_it_once_per_property(self) -> None:
+        Recording.calls.clear()
+
+        class Two:
+            first = Recording(lambda self: 1)
+            second = Recording(lambda self: 2)
+
+        assert Recording.calls == [(Two, "first"), (Two, "second")]
+
+        Two.third = Recording(lambda self: 3)  # type: ignore[attr-defined]
+        assert len(Recording.calls) == 2, "assigning to the class calls nothing"
+
+    def test_one_property_bound_to_two_names_is_called_twice(self) -> None:
+        Recording.calls.clear()
+
+        class Aliased:
+            first = second = Recording(lambda self: 1)
+
+        assert Recording.calls == [(Aliased, "first"), (Aliased, "second")]
+
+    def test_it_stores_the_name_the_messages_report(self) -> None:
+        class C:
+            x = property(lambda self: 1)
+
+        prop = C.__dict__["x"]
+        assert prop.__set_name__(C, "renamed") is None
+        with pytest.raises(AttributeError) as caught:
+            C().x = 2  # type: ignore[misc]
+        assert str(caught.value) == f"property 'renamed' of {C.__qualname__!r} object has no setter"
+
+    def test_it_takes_exactly_two_arguments(self) -> None:
+        prop = property(lambda self: 1)
+        with pytest.raises(TypeError, match="takes 2 positional arguments but 1 were given"):
+            prop.__set_name__("only")  # type: ignore[attr-defined]
+        with pytest.raises(TypeError, match="takes 2 positional arguments but 3 were given"):
+            prop.__set_name__(object, "a", "b")  # type: ignore[attr-defined]
+
+    @pytest.mark.skipif(
+        sys.version_info < (3, 13), reason="version: the getter-name fallback is 3.13+"
+    )
+    def test_an_unbound_property_is_named_by_its_getter(self) -> None:
+        def reading(self: Any) -> int:
+            return 1
+
+        class C:
+            pass
+
+        C.x = property(reading)  # type: ignore[attr-defined]
+        with pytest.raises(AttributeError) as caught:
+            C().x = 2  # type: ignore[attr-defined]
+        assert str(caught.value) == f"property 'reading' of {C.__qualname__!r} object has no setter"
+
+    @pytest.mark.skipif(
+        sys.version_info >= (3, 13), reason="version: the getter-name fallback is 3.13+"
+    )
+    def test_an_unbound_property_is_unnamed_before_3_13(self) -> None:
+        def reading(self: Any) -> int:
+            return 1
+
+        class C:
+            pass
+
+        C.x = property(reading)  # type: ignore[attr-defined]
+        with pytest.raises(AttributeError) as caught:
+            C().x = 2  # type: ignore[attr-defined]
+        assert str(caught.value) == f"property of {C.__qualname__!r} object has no setter"
+
+    def test_an_unbound_property_without_a_named_getter_is_unnamed(self) -> None:
+        class C:
+            pass
+
+        C.x = property(partial(lambda self: 1))  # type: ignore[attr-defined]
+        C.y = property(None)  # type: ignore[attr-defined]
+        assert not hasattr(C.__dict__["x"].fget, "__name__")
+        with pytest.raises(AttributeError) as caught:
+            C().x = 2  # type: ignore[attr-defined]
+        assert str(caught.value) == f"property of {C.__qualname__!r} object has no setter"
+        with pytest.raises(AttributeError) as caught:
+            _ = C().y  # type: ignore[attr-defined]
+        assert str(caught.value) == f"property of {C.__qualname__!r} object has no getter"
 
 
 @pytest.mark.skipif(sys.version_info < (3, 13), reason="version: property.__name__ is 3.13+")

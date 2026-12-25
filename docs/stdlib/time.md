@@ -6,10 +6,10 @@ call into the operating system, and a conversion fills or reads one fixed-size r
 
 `f` is the characters in a format string and `n` is the characters in the string `strptime()`
 parses. Every other operation takes a fixed-size input - a clock id, a timestamp, or a
-`struct_time` - and is O(1), with one exception: on Linux, reading the process's CPU time sums
-the CPU time of all `t` threads in the process. The C library's own work is priced O(1)
-otherwise: reading any other clock, and consulting the timezone rules that `localtime()`,
-`mktime()` and `tzset()` rely on.
+`struct_time` of small integers and a zone abbreviation - and is O(1), with one exception: on
+Linux, reading the process's CPU time sums the CPU time of all `t` threads in the process. The C
+library's own work is priced O(1) otherwise: reading any other clock, and consulting the
+timezone rules that `localtime()`, `mktime()` and `tzset()` rely on.
 
 ## Complexity Reference
 
@@ -58,6 +58,10 @@ otherwise: reading any other clock, and consulting the timezone rules that `loca
 | `time.struct_time(sequence)` | O(1) | O(1) | Nine to eleven items; the tenth and eleventh fill `tm_zone` and `tm_gmtoff` |
 | `struct_time.tm_year`, `struct_time.tm_mon`, `struct_time.tm_mday`, `struct_time.tm_hour`, `struct_time.tm_min`, `struct_time.tm_sec`, `struct_time.tm_wday`, `struct_time.tm_yday`, `struct_time.tm_isdst` | O(1) | O(1) | The nine fields that indexing and unpacking reach |
 | `struct_time.tm_zone`, `struct_time.tm_gmtoff` | O(1) | O(1) | Attributes only: not part of the nine-item tuple |
+| `moment == other`, `hash(moment)` | O(1) | O(1) | Compare the nine items as a [tuple](../builtins/tuple.md) does: two times whose items match are equal whatever their zones, and equal to a plain tuple of those items |
+| `repr(moment)`, `struct_time.__repr__()` | O(1) | O(1) | Shows the nine items; `tm_zone` and `tm_gmtoff` are left out |
+| `copy.copy(moment)`, `pickle.dumps(moment)`, `struct_time.__reduce__()` | O(1) | O(1) | Carries all eleven fields, so a copy keeps `tm_zone` and `tm_gmtoff`. `time.struct_time(moment)` reads the nine items alone and leaves both `None` |
+| `copy.replace(moment, **changes)`, `struct_time.__replace__(**changes)` | O(1) | O(1) | Python 3.13+; takes any of the eleven field names and keeps the other fields as they were, so a new `tm_mday` leaves the old `tm_wday` and `tm_yday` |
 
 ### Timezone attributes
 
@@ -143,7 +147,8 @@ local = time.localtime(1_000_000_000)  # O(1)
 assert time.mktime(local) == 1_000_000_000  # O(1)
 
 rebuilt = time.struct_time(tuple(utc))  # O(1)
-assert rebuilt == utc
+assert rebuilt == utc  # O(1) - the nine items match
+assert rebuilt.tm_zone is None  # a tuple does not carry the zone
 ```
 
 ## Formatting and Parsing

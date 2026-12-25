@@ -17,15 +17,17 @@ members of a union is treated as O(1).
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `sentinel(name, /, *, repr=None)` | O(1) | O(1) | Keeps `name` and `repr` themselves, not copies, and records the calling module's name; `name` must be a `str` and `repr` a `str` or `None` |
-| `repr(s)`, `str(s)` | O(1) | O(1) | Return the stored `repr` string itself, or the name when no `repr` was given |
+| `repr(s)`, `str(s)`, `sentinel.__repr__()` | O(1) | O(1) | Return the stored `repr` string itself, or the name when no `repr` was given |
 | `s is MISSING` | O(1) | O(1) | The intended test; two calls with the same name make two different sentinels |
-| `s == other`, `s != other` | O(1) | O(1) | Equal only to itself, unless the other operand's `__eq__` answers, at that method's cost |
-| `hash(s)` | O(1) | O(1) | Hashed by identity, so it can be a dict key or a set member |
+| `s == other`, `s != other`, `sentinel.__eq__(other)`, `sentinel.__ne__(other)` | O(1) | O(1) | Equal only to itself: for any other operand the dunders return `NotImplemented`, so the other operand's own comparison can answer, at that method's cost |
+| `s < other`, `<=`, `>`, `>=`, `sentinel.__lt__(other)`, `sentinel.__le__(other)`, `sentinel.__gt__(other)`, `sentinel.__ge__(other)` | O(1) | O(1) | Sentinels are not ordered: the dunders return `NotImplemented` for every argument, so the operators raise `TypeError` unless the other operand's reflected method answers, at that method's cost |
+| `hash(s)`, `sentinel.__hash__()` | O(1) | O(1) | Hashed by identity, so it can be a dict key or a set member |
 | `bool(s)` | O(1) | O(1) | Always `True` |
 | `s.__name__`, `s.__module__` | O(1) | O(1) | `__name__` is read-only; `__module__` can be reassigned, which changes where pickling looks |
-| `copy.copy(s)`, `copy.deepcopy(s)` | O(1) | O(1) | Return `s` itself |
+| `copy.copy(s)`, `copy.deepcopy(s)`, `sentinel.__copy__()`, `sentinel.__deepcopy__(memo)` | O(1) | O(1) | Return `s` itself |
+| `sentinel.__reduce__()` | O(1) | O(1) | Returns `s.__name__` itself, which pickling reads as the name of a global in `s.__module__` |
 | `pickle.dumps(s)`, `pickle.loads(data)` | O(k) | O(k) | Pickled by reference, as its module and name; loading returns the same object. Only a sentinel stored under its own name at module level, or under its qualified name in a class, can be pickled; loading imports its module first if nothing has, at that import's cost |
-| `s \| t`, `t \| s` | O(u) | O(u) | A `typing.Union` of both operands' members, hashed to drop duplicates; `s \| s` is `s` |
+| `s \| t`, `t \| s`, `sentinel.__or__(t)`, `sentinel.__ror__(t)` | O(u) avg, O(u²) worst | O(u) | A `typing.Union` of both operands' members, hashed to drop duplicates; the worst case is every member's hash colliding, or members that cannot be hashed, which are compared in a list; `s \| s` is `s`. The dunders return `NotImplemented` unless the other operand is a class, `None`, a sentinel, a union, a `types.GenericAlias` such as `list[int]` or a `typing.TypeAliasType` such as a `type` statement makes, so `s \| 1` raises `TypeError` and `s \| typing.List[int]` is built by the other operand's method |
 | `type(s)`, `isinstance(x, sentinel)` | O(1) | O(1) | The type cannot be subclassed |
 
 ## Marking a Missing Argument

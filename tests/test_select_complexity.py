@@ -34,11 +34,18 @@ Measurement scope:
   `FileNotFoundError` for modifying or unregistering an unknown descriptor,
   `PermissionError` for a regular file, and `ValueError` from `register()`,
   `modify()`, `unregister()`, `poll()` and `fileno()` once closed; a second
-  `close()` does not raise. `fromfd()` over a duplicate of an epoll
-  descriptor reaches the same epoll instance. Descriptors from `epoll()` are
-  not inheritable with or without `flags=EPOLL_CLOEXEC`, and any other
-  nonzero `flags` raises `OSError`.
-  `poll.modify()` raises `FileNotFoundError` and `poll.unregister()`
+  `close()` does not raise.
+* `with ep` binds `ep` itself. Leaving the block closes the descriptor, also
+  when the block raises, and the exception reaches the caller. Entering a
+  closed epoll raises `ValueError` before the block runs, and leaving one
+  already closed inside the block does not raise. Leaving closes only this
+  object's descriptor: a duplicate made beforehand still reports the
+  registered file, so nothing was unregistered. An epoll dropped without a
+  close leaves no descriptor open and records no warning.
+* `fromfd()` over a duplicate of an epoll descriptor reaches the same epoll
+  instance. Descriptors from `epoll()` are not inheritable with or without
+  `flags=EPOLL_CLOEXEC`, and any other nonzero `flags` raises `OSError`.
+* `poll.modify()` raises `FileNotFoundError` and `poll.unregister()`
   `KeyError` for an unknown descriptor, and registering again replaces the
   mask.
 * `select.error` is `OSError`. `PIPE_BUF` is at least 512, and a non-blocking
@@ -52,14 +59,17 @@ Measurement scope:
 Not settled here:
 
 * `kqueue`, `kevent` and `devpoll` do not exist on Linux, so their rows - the
+  field order and O(1) of comparing two kevents and of a kevent's repr, the
   O(c + k) time and O(c + e) space of `kqueue.control()`, the O(L) array of
   `devpoll()` and its amortized O(1) buffered registrations, the O(n) close
   of `devpoll` and the O(n + q) close of `kqueue`, whose q term is the
   3.12+ walk of the process's list of open kqueues - are read from
-  Modules/selectmodule.c. The kernel side of each close is taken to be linear
-  in the registrations, as epoll's is measured to be. The tests guarded on
-  `hasattr(select, ...)` run only where the objects exist, and the kqueue
-  example's body runs only there.
+  Modules/selectmodule.c. A kevent's `udata` is compared as a signed pointer,
+  so one with the high bit set orders below zero; the tests use small values.
+  The kernel side of each close is taken to be linear in the registrations,
+  as epoll's is measured to be. The tests guarded on `hasattr(select, ...)`
+  run only where the objects exist, and the kqueue example's body runs only
+  there.
 * The Windows rows - `select()` taking only sockets, and no `poll`, `epoll`,
   `kqueue` or `devpoll` - follow from Modules/selectmodule.c and are not
   exercised on Linux.
@@ -81,6 +91,8 @@ Not settled here:
 
 from __future__ import annotations
 
+import errno
+import gc
 import os
 import pathlib
 import re
@@ -90,9 +102,10 @@ import sys
 import textwrap
 import time
 import tracemalloc
+import warnings
 from collections.abc import Callable, Iterator
 from functools import partial
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -330,7 +343,8 @@ class TestPollChecksEveryRegistration:
 @needs_epoll
 class TestEpollReturnsOnlyWhatIsReady:
     """`epoll.poll()` | O(k) | O(e): the kernel returns ready descriptors
-    only, into a `maxevents` buffer that defaults to FD_SETSIZE - 1."""
+    only, into a `maxevents` buffer that defaults to FD_SETSIZE - 1. The other
+    epoll rows, including `with ep:`, are settled by observation."""
 
     @staticmethod
     def epoll_over(fds: list[int], mask: int | None = None) -> Any:
@@ -419,6 +433,91 @@ class TestEpollReturnsOnlyWhatIsReady:
             with pytest.raises(ValueError, match="closed"):
                 call()
         assert os.fstat(r) is not None, "closing the epoll object closed a registered file"
+
+    def test_entering_returns_the_object_and_leaving_closes_it(self) -> None:
+        if sys.platform != "linux":
+            pytest.skip("platform: epoll is Linux-only")
+        ep = select.epoll()
+        fd = ep.fileno()
+
+        with ep as entered:
+            assert entered is ep
+            assert not ep.closed
+
+        assert ep.closed
+        with pytest.raises(OSError) as info:
+            os.fstat(fd)
+        assert info.value.errno == errno.EBADF
+
+    def test_leaving_closes_when_the_block_raises(self) -> None:
+        if sys.platform != "linux":
+            pytest.skip("platform: epoll is Linux-only")
+        ep = select.epoll()
+        fd = ep.fileno()
+        raised = LookupError("from the block")
+
+        with pytest.raises(LookupError) as info:
+            with ep:
+                raise raised
+
+        assert info.value is raised
+        assert ep.closed
+        with pytest.raises(OSError) as gone:
+            os.fstat(fd)
+        assert gone.value.errno == errno.EBADF
+
+    def test_a_closed_object_cannot_be_entered(self) -> None:
+        if sys.platform != "linux":
+            pytest.skip("platform: epoll is Linux-only")
+        ep = select.epoll()
+        with ep:
+            ep.close()  # leaving is then a second close, which does not raise
+
+        entered = False
+        with pytest.raises(ValueError, match="closed"):
+            with ep:
+                entered = True
+        assert not entered
+
+    def test_leaving_unregisters_nothing(self, pipe: tuple[int, int]) -> None:
+        """A duplicate descriptor keeps the epoll instance alive to be asked."""
+        if sys.platform != "linux":
+            pytest.skip("platform: epoll is Linux-only")
+        _, w = pipe
+        with select.epoll() as ep:
+            ep.register(w, select.EPOLLOUT)
+            duplicate = select.epoll.fromfd(os.dup(ep.fileno()))
+
+        with duplicate:
+            assert ep.closed
+            assert duplicate.poll(0) == [(w, select.EPOLLOUT)]
+        assert os.write(w, b"x") == 1, "leaving the block closed a registered file"
+
+    def test_dropping_an_open_object_closes_it_silently(self) -> None:
+        if sys.platform != "linux":
+            pytest.skip("platform: epoll is Linux-only")
+        ep = select.epoll()
+        fd = ep.fileno()
+        os.fstat(fd)
+        gc.collect()  # so no earlier test's garbage warns inside the block
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            del ep
+            with pytest.raises(OSError) as info:
+                os.fstat(fd)
+
+        assert info.value.errno == errno.EBADF
+        assert [str(w.message) for w in caught] == []
+
+    def test_getattribute_is_the_ordinary_lookup(self) -> None:
+        if sys.platform != "linux":
+            pytest.skip("platform: epoll is Linux-only")
+        with select.epoll() as ep:
+            assert ep.__getattribute__("closed") is False
+            assert ep.__getattribute__("fileno")() == ep.fileno()
+            with pytest.raises(AttributeError):
+                ep.__getattribute__("missing")
 
     def test_fromfd_wraps_an_existing_epoll_descriptor(self, pipe: tuple[int, int]) -> None:
         if sys.platform != "linux":
@@ -509,6 +608,36 @@ class TestKqueue:
                 os.close(r)
                 os.close(w)
         assert kq.closed
+
+    def test_kevents_compare_field_by_field(self) -> None:
+        """`low` and `high` tie on the fields before one position and are set
+        the other way after it, so only the field there can order them. `base`
+        and `high` differ in that field alone."""
+        kevent = cast(Any, select).kevent
+        fields = ("ident", "filter", "flags", "fflags", "data", "udata")
+
+        base, same = kevent(*[1] * 6), kevent(*[1] * 6)
+        assert base == same and not base != same
+        assert base <= same and base >= same
+        assert not base < same and not base > same
+        for position in range(len(fields)):
+            tie = [1] * position
+            rest = len(fields) - position - 1
+            low = kevent(*tie, 1, *[2] * rest)
+            high = kevent(*tie, 2, *[1] * rest)
+            assert base != high and not base == high, fields[position]
+            assert low < high and low <= high, fields[position]
+            assert high > low and high >= low, fields[position]
+            assert not high <= low and not low >= high, fields[position]
+        assert kevent(1) != 1
+        with pytest.raises(TypeError):
+            assert kevent(1) < 1
+
+    def test_kevent_repr_names_each_field(self) -> None:
+        kevent = cast(Any, select).kevent
+        text = repr(kevent(7))
+        for field in ("ident=7", "filter=", "flags=", "fflags=", "data=", "udata="):
+            assert f" {field}" in text, text
 
 
 @pytest.mark.skipif(not hasattr(select, "devpoll"), reason="Solaris only")

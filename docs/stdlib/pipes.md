@@ -27,6 +27,7 @@ every bound.
 | `Template.prepend(cmd, kind)` | O(n) | O(1) | Adds a step at the front, shifting every other step. The same checks, with `'.-'` and `'-.'` swapped |
 | `Template.reset()` | O(n) | O(1) | Removes every step |
 | `Template.clone()` | O(n) | O(n) | A new template with its own copy of the steps and the same debug flag; changing one does not change the other |
+| `repr(t)`, `Template.__repr__()` | O(n) | O(n) | Every step in order, as the `(cmd, kind)` pairs passed in: `<Template instance, steps=[('sort', '--')]>`. Not the shell command line; nothing runs |
 | `Template.debug(flag)` | O(1) | O(1) | When true, `open()` and `copy()` print the command line and run it under `set -x` |
 | `Template.open(file, rw)` | O(n²) | O(n) | Builds the command line, starts it with `os.popen()` and returns without waiting. `rw` is `'r'` or `'w'`; with no steps, it is the built-in `open(file, rw)`. Reading or writing the returned object is O(b); closing it waits for the pipeline and returns the status `copy()` would, or `None` for 0 |
 | `Template.copy(infile, outfile)` | O(n²) | O(n) | Builds the command line and runs it with `os.system()`, waiting for it to finish. Returns the wait status of the last command the shell runs: normally the last step, or with temporary files the `rm` that deletes them, so a failed step can still return 0. A failing command raises nothing |

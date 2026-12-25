@@ -1,8 +1,9 @@
 """Tests for docs/stdlib/subprocess.md.
 
 Lib/subprocess.py: ``Popen.__init__`` calls ``_cleanup()``, which polls every
-instance in the module's ``_active`` list - the objects ``__del__`` put
-there because their child had not been waited for - stores ``args`` as
+instance in a copy of the module's ``_active`` list - the objects
+``__del__`` put there because their child was still running - and takes each
+that has exited off it with ``list.remove``, a scan of its own, stores ``args`` as
 given, opens a pipe per stream set to ``PIPE`` (``F_SETPIPE_SZ`` where
 ``pipesize`` is given and the platform has it), one ``os.devnull`` for
 every stream set to ``DEVNULL``, and wraps the parent's ends in file
@@ -27,7 +28,11 @@ TimeoutExpired continues it, and raises ValueError for input once
 with a growing sleep and raises TimeoutExpired past the deadline;
 ``poll()`` is one ``waitpid(WNOHANG)``; ``send_signal`` polls first and
 returns without ``os.kill`` once ``returncode`` is set; ``__exit__``
-closes the three file objects and calls ``wait()``. ``run()`` is
+closes stdout, stderr and stdin in that order and calls ``wait()``, or for
+``KeyboardInterrupt`` ``_wait()`` with a quarter-second timeout it ignores;
+``__del__`` warns and polls once when ``returncode`` is None and appends the
+object to ``_active`` if it still is, except on Windows, where ``_active``
+is None; ``Popen.__repr__`` slices the finished text. ``run()`` is
 ``Popen``, ``communicate``, ``poll``, killing and waiting on
 TimeoutExpired and raising CalledProcessError under ``check``;
 ``call()`` is ``Popen`` and ``wait``, killing on any exception;
@@ -58,10 +63,16 @@ Observation settles every row that has something to observe:
   non-inheritable one is closed even with ``close_fds=False``;
   an ``extra_groups`` generator is consumed once before the spawn, which
   then raises PermissionError without privilege; ``preexec_fn`` runs
-  once, in a process whose pid is ``Popen.pid`` and not the parent's; a Popen dropped while its child runs raises
-  ResourceWarning naming the pid, is polled once by each of the next two
-  constructor calls and removed by a constructor call after the child
-  exits;
+  once, in a process whose pid is ``Popen.pid`` and not the parent's; a Popen
+  dropped while its child runs raises ResourceWarning naming the pid, is polled
+  once by each of the next two constructor calls and removed by a constructor
+  call after the child exits; with k stand-ins on that list whose child runs
+  ahead of k whose child has exited, one constructor call makes k * k
+  comparisons to remove the latter, at 40 and at 80, and none when none has
+  exited; a Popen dropped while its child writes without end to a full pipe is
+  polled once and is on the list with that pipe open; a child already exited is
+  collected as its Popen is dropped, with a ResourceWarning and without joining
+  the list, and a waited one is silent;
 * ``returncode`` is None until ``poll()`` reports the exit; the streams
   are None unless piped; ``universal_newlines`` reports ``text_mode``;
   on Linux ``F_GETPIPE_SZ`` reports at least the fourfold ``pipesize``
@@ -83,7 +94,23 @@ Observation settles every row that has something to observe:
   ``os.kill`` called once, and after the exit is collected calls
   ``os.kill`` zero times; the with statement's exit leaves the pipes
   closed and ``returncode`` set, and a child that writes to its stdout
-  after seeing stdin's EOF, which that exit sends last, fails;
+  after seeing stdin's EOF, which that exit sends last, fails; entering
+  returns the Popen; the exit finds all three pipes closed when it calls
+  ``wait()`` with no timeout, lets a child that sleeps on after its stdin
+  closes finish with its own exit code, also when the block raises, and
+  releases a child that writes without end to a full pipe, on which
+  ``wait()`` alone times out, to report a failed write by its exit code, but
+  only once a duplicate of the read end is closed where there is one; after a
+  KeyboardInterrupt it returns from a child that sleeps a minute with it
+  still running;
+* ``repr()`` of a Popen calls neither ``poll()`` nor ``_internal_poll()`` and
+  shows ``returncode`` None until ``wait()`` has set it, is 80 characters for a
+  1 MiB and a 4 MiB argument, and has a traced peak three to six times as large
+  for the second; a CompletedProcess shows all of a 1 MiB capture and leaves
+  out streams not captured, and two with equal fields are unequal; ``str()`` of
+  the two exceptions holds a 1 MiB command whole and none of the output, names
+  SIGTERM and calls 1000 unknown; the ``[bytes]`` forms are
+  ``types.GenericAlias`` objects;
 * ``run()`` collects both streams, sends input, raises CalledProcessError
   carrying the output under ``check=True``, and on a 300 ms timeout
   raises TimeoutExpired inside five seconds of a child that would sleep
@@ -125,10 +152,12 @@ Lib/subprocess.py, not measured. Not settled either: the account
 database lookups behind a ``user``, ``group`` or group name, which are the
 NSS backend's. Not varied: more than one passed descriptor, argument lists
 beyond four items, ``env`` beyond one entry, output beyond 4 MiB, encodings
-other than UTF-8, ``bufsize``, and the ``user``, ``group``, ``umask`` and
+other than UTF-8, ``bufsize``, the length of a CompletedProcess's ``args`` in
+its ``repr()``, a second ``KeyboardInterrupt``, and the ``user``, ``group``, ``umask`` and
 ``cwd`` arguments.
 """
 
+import contextlib
 import gc
 import inspect
 import os
@@ -142,6 +171,7 @@ import textwrap
 import threading
 import time
 import tracemalloc
+import types
 import warnings
 from collections.abc import Callable, Iterator, Mapping
 from typing import Any, cast
@@ -149,7 +179,7 @@ from typing import Any, cast
 import pytest
 
 PAGE = pathlib.Path(__file__).parent.parent / "docs" / "stdlib" / "subprocess.md"
-EXPECTED_BLOCKS = 5
+EXPECTED_BLOCKS = 6
 WAIT = 10.0
 SHORT = 0.05
 PY = sys.executable
@@ -237,7 +267,9 @@ def _documented() -> tuple[set[str], set[tuple[str, str]]]:
 
     A backticked span is split on ``/``; a segment after the first inherits
     the class of the segment before it, so ``Popen.poll/wait`` names two
-    members of Popen and ``PIPE / STDOUT`` two module names.
+    members of Popen and ``PIPE / STDOUT`` two module names. A span that is
+    not a name, such as ``with process:`` or ``repr(process)``, is the
+    operation as a reader writes it and names nothing.
     """
     names: set[str] = set()
     members: set[tuple[str, str]] = set()
@@ -246,9 +278,9 @@ def _documented() -> tuple[set[str], set[tuple[str, str]]]:
         for span in re.findall(r"`([^`]+)`", operation):
             owner: str | None = None
             for segment in span.split("/"):
-                segment = segment.strip().removesuffix("()").strip()
-                if " " in segment:
-                    segment = segment.split(" ", 1)[0]
+                segment = segment.strip().removesuffix("()")
+                if not re.fullmatch(r"[\w.]+", segment):
+                    continue
                 if "." in segment:
                     class_name, member = segment.split(".", 1)
                     owner = class_name
@@ -321,13 +353,17 @@ def traced_peak(func: Callable[[], Any]) -> int:
 
 @pytest.fixture
 def reaper() -> Iterator[list[subprocess.Popen[Any]]]:
-    """Kills and waits for every process a test leaves running."""
+    """Kills and waits for every process a test leaves running, and closes its pipes."""
     processes: list[subprocess.Popen[Any]] = []
     yield processes
     for process in processes:
         if process.poll() is None:
             process.kill()
         process.wait(WAIT)
+        for pipe in (process.stdin, process.stdout, process.stderr):
+            if pipe is not None:
+                with contextlib.suppress(BrokenPipeError):  # unsent input has no reader now
+                    pipe.close()
 
 
 class TestEveryPublicNameIsDocumented:
@@ -391,6 +427,7 @@ class TestEveryPublicNameIsDocumented:
             ("Popen", "communicate"),
             ("Popen", "text_mode"),
             ("Popen", "__exit__"),
+            ("CompletedProcess", "__repr__"),
             ("CompletedProcess", "check_returncode"),
             ("CompletedProcess", "stderr"),
             ("CalledProcessError", "output"),
@@ -735,6 +772,169 @@ class TestPopenRow:
         assert polls >= 3
         assert entries() == []
 
+    @pytest.mark.skipif(
+        sys.platform == "win32",
+        reason="Windows keeps no _active list: subprocess._cleanup() is a no-op there",
+    )
+    def test_each_exited_child_is_searched_for_among_the_dropped(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        comparisons = 0
+
+        class Dropped:
+            def __init__(self, code: int | None) -> None:
+                self.code = code
+
+            def _internal_poll(self, _deadstate: int | None = None) -> int | None:
+                return self.code
+
+            def __eq__(self, other: object) -> bool:
+                nonlocal comparisons
+                comparisons += 1
+                return self is other
+
+        def constructor_call(running: int, exited: int) -> int:
+            nonlocal comparisons
+            survivors = [Dropped(None) for _ in range(running)]
+            active = [*survivors, *(Dropped(0) for _ in range(exited))]
+            monkeypatch.setattr(subprocess, "_active", active)
+            comparisons = 0
+            process = subprocess.Popen([PY, "-c", "pass"])
+            counted = comparisons
+            process.wait(WAIT)
+            assert list(map(id, active)) == list(map(id, survivors))
+            return counted
+
+        assert constructor_call(40, 0) == 0
+        assert constructor_call(40, 40) == 40 * 40
+        assert constructor_call(80, 80) == 80 * 80
+
+
+def _resource_warnings(drop: Callable[[], None]) -> list[str]:
+    """The messages of the ResourceWarnings about a subprocess that drop() gives."""
+    gc.collect()  # so no earlier test's garbage warns inside the block
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        drop()
+        gc.collect()
+    return [
+        str(warning.message)
+        for warning in caught
+        if issubclass(warning.category, ResourceWarning)
+        and str(warning.message).startswith("subprocess ")
+    ]
+
+
+class TestDroppingRow:
+    """`Popen.__del__()`: one poll, a warning, and the list for a running child."""
+
+    @pytest.mark.skipif(
+        sys.platform == "win32",
+        reason="Windows keeps no _active list, so the pipes close with the Popen",
+    )
+    def test_a_dropped_running_child_keeps_its_popen_and_open_pipe(self) -> None:
+        polled: list[int] = []
+
+        class Counted(subprocess.Popen[bytes]):
+            def _internal_poll(self, *args: Any, **kwargs: Any) -> int | None:
+                polled.append(self.pid)
+                return cast(Any, super())._internal_poll(*args, **kwargs)
+
+        code = "import os\nwhile True: os.write(1, b'x' * 65536)"
+        kept = [Counted([PY, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)]
+        pid = kept[0].pid
+        assert _stdout_of(kept[0]).read(1) == b"x"
+
+        assert _resource_warnings(kept.clear) == [f"subprocess {pid} is still running"]
+        assert polled == [pid]
+
+        active = cast(Any, subprocess)._active
+        (entry,) = [entry for entry in active if entry.pid == pid]
+        assert not entry.stdout.closed
+        # Entries leave the list only in a constructor call, and none has run.
+        entry.kill()
+        entry.wait(WAIT)
+        entry.stdout.close()
+        active.remove(entry)
+
+    def test_an_exited_child_is_collected_as_its_popen_is_dropped(self) -> None:
+        if not hasattr(os, "waitid"):
+            pytest.skip(
+                "platform: os.waitid(), which sees an exit without collecting it, is absent"
+            )
+        kept = [_child("pass")]
+        pid = kept[0].pid
+        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+        assert kept[0].returncode is None
+
+        assert len(_resource_warnings(kept.clear)) == 1
+
+        assert all(entry.pid != pid for entry in cast(Any, subprocess)._active)
+        with pytest.raises(ChildProcessError):
+            os.waitpid(pid, os.WNOHANG)
+
+    def test_a_waited_popen_is_dropped_in_silence(self) -> None:
+        kept = [_finished()]
+
+        assert _resource_warnings(kept.clear) == []
+
+
+class TestReprAndSubscriptRows:
+    """`repr()` of a Popen and a CompletedProcess, and the generic aliases."""
+
+    def test_popen_repr_does_not_poll(self, reaper: list[Any]) -> None:
+        process = _child("import sys; sys.stdin.read()", stdin=subprocess.PIPE)
+        reaper.append(process)
+        process.args = ["prog"]
+        process.poll = process._internal_poll = lambda *_, **__: pytest.fail("polled")  # type: ignore[attr-defined, method-assign]
+        try:
+            assert repr(process) == "<Popen: returncode: None args: ['prog']>"
+        finally:
+            del process.poll, process._internal_poll  # type: ignore[attr-defined]
+        _stdin_of(process).close()
+        process.wait(WAIT)
+        assert repr(process) == "<Popen: returncode: 0 args: ['prog']>"
+
+    def test_popen_repr_builds_the_whole_text_before_cutting_it(self) -> None:
+        process: Any = _finished()
+
+        def peak(size: int) -> int:
+            process.args = ["x" * size]
+            shown: list[str] = []
+            measured = traced_peak(lambda: shown.append(repr(process)))
+            assert len(shown[0]) == 80 and shown[0].endswith("...>")
+            return measured
+
+        one, four = peak(MIB), peak(4 * MIB)
+
+        assert one >= MIB
+        assert 3 * one <= four <= 6 * one, (one, four)
+
+    def test_completed_process_repr_shows_all_the_output(self) -> None:
+        output = b"x" * MIB
+        captured = subprocess.CompletedProcess(["true"], 0, stdout=output, stderr=b"err")
+
+        assert repr(captured) == (
+            f"CompletedProcess(args=['true'], returncode=0, stdout={output!r}, stderr=b'err')"
+        )
+        assert repr(subprocess.CompletedProcess(["true"], 0)) == (
+            "CompletedProcess(args=['true'], returncode=0)"
+        )
+
+    def test_completed_processes_compare_by_identity(self) -> None:
+        one = subprocess.CompletedProcess(["true"], 0, b"", b"")
+        other = subprocess.CompletedProcess(["true"], 0, b"", b"")
+
+        assert vars(one) == vars(other)
+        assert one != other and one == one
+
+    def test_subscripting_gives_a_generic_alias(self) -> None:
+        classes: tuple[Any, ...] = (subprocess.Popen, subprocess.CompletedProcess)
+        for cls in classes:
+            alias = cls[bytes]
+            assert type(alias) is types.GenericAlias
+            assert alias.__origin__ is cls and alias.__args__ == (bytes,)
+
 
 class TestPopenAttributesRow:
     """returncode, the streams, pipesize and the text-mode aliases."""
@@ -1008,6 +1208,110 @@ class TestWaitPollAndSignalRows:
 
         assert late.returncode != 0
 
+    def test_entering_returns_the_popen(self) -> None:
+        process = _child("pass")
+
+        with process as entered:
+            assert entered is process
+
+    @pytest.mark.parametrize("raises", [False, True], ids=["normal", "raising"])
+    def test_leaving_closes_the_pipes_then_waits_without_killing(self, raises: bool) -> None:
+        """The child sleeps on after its stdin closes and then exits with a code of
+        its own, which a killed child would not have."""
+        process = _child(
+            "import os, sys, time; sys.stdin.read(); time.sleep(0.3); os._exit(5)",
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        streams = [_stdin_of(process), _stdout_of(process), _stderr_of(process)]
+        waits: list[tuple[Any, ...]] = []
+        real_wait = process.wait
+
+        def recording_wait(*args: Any, **kwargs: Any) -> int:
+            waits.append((args, kwargs, [stream.closed for stream in streams]))
+            return real_wait(*args, **kwargs)
+
+        process.wait = recording_wait  # type: ignore[method-assign]
+        error = LookupError("from the block")
+        caught: list[BaseException] = []
+
+        try:
+            with process:
+                if raises:
+                    raise error
+        except LookupError as exc:
+            caught.append(exc)
+
+        assert caught == ([error] if raises else [])
+        assert waits == [((), {}, [True, True, True])]
+        assert process.returncode == 5
+
+    @pytest.mark.parametrize("duplicated", [False, True], ids=["sole", "duplicated"])
+    def test_leaving_releases_a_child_blocked_on_a_full_pipe(
+        self, reaper: list[Any], duplicated: bool
+    ) -> None:
+        """A duplicate of the read end keeps the pipe open past the exit's close, so
+        the exit, run in a thread, returns only once the duplicate is closed too.
+        The clock starts when the exit reaches wait(), after it closed stdout."""
+        process = _child(
+            """
+            import os
+            try:
+                while True:
+                    os.write(1, b"x" * 65536)
+            except OSError:
+                os._exit(7)
+            """,
+            stdout=subprocess.PIPE,
+        )
+        reaper.append(process)
+        assert _stdout_of(process).read(1) == b"x"
+        with pytest.raises(subprocess.TimeoutExpired):
+            process.wait(timeout=0.3)
+        duplicate = os.dup(_stdout_of(process).fileno()) if duplicated else None
+
+        waiting = threading.Event()
+        real_wait = process.wait
+
+        def announced_wait(*args: Any, **kwargs: Any) -> int:
+            assert _stdout_of(process).closed
+            waiting.set()
+            return real_wait(*args, **kwargs)
+
+        process.wait = announced_wait  # type: ignore[method-assign]
+
+        def leave() -> None:
+            with process:
+                pass
+
+        leaving = threading.Thread(target=leave, daemon=True)
+        leaving.start()
+        reached_wait = waiting.wait(WAIT)
+        if duplicate is not None:
+            leaving.join(0.3)
+            held = leaving.is_alive()
+            os.close(duplicate)
+            assert held, "the exit returned with the pipe still open"
+        leaving.join(WAIT)
+
+        assert reached_wait
+        assert not leaving.is_alive()
+        assert process.returncode == 7
+
+    def test_leaving_by_a_keyboard_interrupt_waits_only_briefly(self, reaper: list[Any]) -> None:
+        process = _child("import time; time.sleep(60)", stdout=subprocess.PIPE)
+        reaper.append(process)
+
+        def interrupted() -> None:
+            with pytest.raises(KeyboardInterrupt):
+                with process:
+                    raise KeyboardInterrupt
+
+        assert _elapsed(interrupted) < WAIT
+        assert _stdout_of(process).closed
+        assert process.poll() is None
+
 
 class TestRunAndFriendsRows:
     """run(), CompletedProcess, call(), check_call(), check_output(), getoutput()."""
@@ -1149,6 +1453,26 @@ class TestConstantAndExceptionRows:
         assert (called.returncode, called.cmd, called.stderr) == (1, ["false"], b"e")
         assert (expired.cmd, expired.timeout, expired.stderr) == (["sleep"], 2.0, None)
 
+    def test_str_shows_the_command_and_the_status_or_signal(self) -> None:
+        def shown(code: int) -> str:
+            return str(subprocess.CalledProcessError(code, "prog", b"OUTPUT", b"ERRORS"))
+
+        assert shown(3) == "Command 'prog' returned non-zero exit status 3."
+        assert shown(-signal.SIGTERM) == "Command 'prog' died with <Signals.SIGTERM: 15>."
+        assert shown(-1000) == "Command 'prog' died with unknown signal 1000."
+        expired = subprocess.TimeoutExpired("prog", 1.5, b"OUTPUT", b"ERRORS")
+        assert str(expired) == "Command 'prog' timed out after 1.5 seconds"
+
+    def test_str_holds_the_whole_command(self) -> None:
+        command = ["prog", "x" * MIB]
+
+        for error in (
+            subprocess.CalledProcessError(1, command),
+            subprocess.CalledProcessError(-1000, command),
+            subprocess.TimeoutExpired(command, 1.5),
+        ):
+            assert repr(command) in str(error)
+
 
 class TestVersionNotes:
     def test_the_parameters_arrive_on_the_versions_stated(self) -> None:
@@ -1245,6 +1569,14 @@ class TestDocumentedExamples:
                 ),
             ),
             pytest.param(
+                '["sleep", "30"]',
+                ["-9", "True"],
+                marks=pytest.mark.skipif(
+                    sys.platform == "win32",
+                    reason="kill() is TerminateProcess on Windows, so the code is 1, not -9",
+                ),
+            ),
+            pytest.param(
                 '["grep", "beta"]',
                 ["'beta\\n'"],
                 marks=pytest.mark.skipif(
@@ -1254,7 +1586,7 @@ class TestDocumentedExamples:
                 ),
             ),
         ],
-        ids=["basic", "communication", "popen", "timeouts", "chaining"],
+        ids=["basic", "communication", "popen", "timeouts", "with", "chaining"],
     )
     def test_the_stated_output_is_what_the_block_produces(
         self, marker: str, stdout: list[str], tmp_path: pathlib.Path

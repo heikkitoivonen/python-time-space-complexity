@@ -43,6 +43,25 @@ Measurement scope:
 * `shutdown(cancel_futures=True)` behind a worker known to be running a
   blocked task cancels the five queued futures and leaves the running one to
   finish.
+* `ThreadPoolExecutor`, `ProcessPoolExecutor` and (3.14+)
+  `InterpreterPoolExecutor` inherit `Executor.__enter__` and
+  `Executor.__exit__` unchanged (identity). `__enter__()` returns the
+  executor and adds no thread. A pool whose `shutdown` records its calls sees
+  exactly one, `shutdown(wait=True)`, on leaving the block. With a single
+  worker blocked until 50ms after `shutdown()` starts and five tasks queued
+  behind it, every queued future has its result when the block ends and none
+  is cancelled. An exception raised in the block propagates after a 50ms
+  task submitted in it has finished, and `__exit__()` returns `False`. Only
+  the thread pool's exit is run; the other pools' exit is the same inherited
+  method, calling their own `shutdown()`, priced above.
+* `repr()` of a `Future` is exactly `<Future at 0x... state=S>` for pending,
+  running and cancelled futures, before and after
+  `set_running_or_notify_cancel()`, and adds `returned <type name>` or
+  `raised <exception class name>` once finished. With a result and an
+  exception whose `__repr__` and `__str__` record their calls, neither is
+  ever called, and the text for an empty list and a 100,000-item list is
+  the same apart from the address.
+  `Future[int]` is a `types.GenericAlias` whose origin is `Future`.
 * `Future.result()` is the object passed to `set_result()`; `cancel()` runs
   each callback once, returns `True` again on a cancelled future without
   rerunning them, and returns `False` once `set_running_or_notify_cancel()`
@@ -80,6 +99,10 @@ Not settled here:
 * The `fork` start-method test is skipped where `fork` is unavailable; the
   default-start-method boundary at 3.14 is the multiprocessing module's and
   is read from its documentation, not asserted.
+* `Future.__repr__()` tests the stored exception's truth value, so an
+  exception class whose `__bool__` returns `False` is shown as
+  `returned NoneType`, still a type name rather than a repr. Only
+  exceptions with the default truth value are asserted.
 * The 3.14 `thread.WorkerContext` and `interpreter.WorkerContext` classes
   behind `prepare_context()` are undocumented and not priced; the audit lists
   them as unclassified runtime discoveries.
@@ -96,6 +119,7 @@ import sys
 import textwrap
 import threading
 import time
+import types
 from collections.abc import Callable, Iterator
 from concurrent import futures
 from concurrent.futures import _base
@@ -371,6 +395,85 @@ class TestShutdown:
         assert all(future.cancelled() for future in queued)
 
 
+class TestWithBlock:
+    """`with executor:` | O(1): `__enter__()` returns the executor;
+    `Executor.__exit__()` | as `shutdown(wait=True)`: it waits for queued and
+    running tasks instead of cancelling them, and does not swallow exceptions."""
+
+    POOLS: tuple[type[futures.Executor], ...] = (
+        futures.ThreadPoolExecutor,
+        futures.ProcessPoolExecutor,
+        *((cast(Any, futures).InterpreterPoolExecutor,) if PY314 else ()),
+    )
+
+    @pytest.mark.parametrize("pool", POOLS)
+    def test_the_pools_inherit_the_executor_pair(self, pool: type[futures.Executor]) -> None:
+        assert pool.__enter__ is futures.Executor.__enter__
+        assert pool.__exit__ is futures.Executor.__exit__
+
+    def test_enter_returns_the_executor_and_starts_nothing(self) -> None:
+        before = threading.active_count()
+        executor = futures.ThreadPoolExecutor(max_workers=4)
+        try:
+            assert executor.__enter__() is executor
+            assert threading.active_count() == before
+        finally:
+            executor.shutdown()
+        base = futures.Executor()
+        assert base.__enter__() is base
+
+    def test_exit_calls_shutdown_once_with_wait(self) -> None:
+        calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+        class Recording(futures.ThreadPoolExecutor):
+            def shutdown(self, *args: Any, **kwargs: Any) -> None:
+                calls.append((args, kwargs))
+                super().shutdown(*args, **kwargs)
+
+        with Recording(max_workers=1) as executor:
+            executor.submit(int).result()
+            assert calls == []
+        assert calls == [((), {"wait": True})]
+
+    def test_exit_runs_the_queue_instead_of_cancelling_it(self) -> None:
+        entered, release = threading.Event(), threading.Event()
+
+        def blocked() -> bool:
+            entered.set()
+            return release.wait(timeout=10)
+
+        done_at_shutdown: list[bool] = []
+
+        class ReleasingOnShutdown(futures.ThreadPoolExecutor):
+            def shutdown(self, *args: Any, **kwargs: Any) -> None:
+                done_at_shutdown.append(running.done())
+                threading.Timer(0.05, release.set).start()
+                super().shutdown(*args, **kwargs)
+
+        with ReleasingOnShutdown(max_workers=1) as executor:
+            running = executor.submit(blocked)
+            assert entered.wait(timeout=10)
+            queued = [executor.submit(identity, index) for index in range(5)]
+        assert done_at_shutdown == [False]
+        assert running.done() and running.result() is True
+        assert [future.result(timeout=0) for future in queued] == list(range(5))
+        assert not any(future.cancelled() for future in queued)
+
+    def test_exit_lets_the_exception_propagate_after_waiting(self) -> None:
+        finished = threading.Event()
+
+        def task() -> None:
+            time.sleep(0.05)
+            finished.set()
+
+        with pytest.raises(LookupError, match="from the block"):
+            with futures.ThreadPoolExecutor(max_workers=1) as executor:
+                executor.submit(task)
+                raise LookupError("from the block")
+        assert finished.is_set()
+        assert futures.Executor().__exit__(LookupError, LookupError(), None) is False
+
+
 class TestFuture:
     """The Future rows: O(1) accessors returning stored objects, O(c) for
     completion and cancellation."""
@@ -439,6 +542,79 @@ class TestFuture:
         future.set_result(1)
         future.add_done_callback(lambda _: seen.append(threading.current_thread()))
         assert seen == [threading.current_thread()]
+
+
+class TestFutureRepr:
+    """`repr(future)` | O(1) | O(1): the state, and once finished the class
+    name of the result or exception, never its repr."""
+
+    @staticmethod
+    def text(future: futures.Future[Any]) -> str:
+        return re.sub(r" at 0x[0-9a-f]+ ", " at ADDRESS ", repr(future))
+
+    def test_each_state_shows_only_its_name(self) -> None:
+        pending: futures.Future[int] = futures.Future()
+        assert self.text(pending) == "<Future at ADDRESS state=pending>"
+
+        running: futures.Future[int] = futures.Future()
+        assert running.set_running_or_notify_cancel() is True
+        assert self.text(running) == "<Future at ADDRESS state=running>"
+
+        cancelled: futures.Future[int] = futures.Future()
+        assert cancelled.cancel() is True
+        assert self.text(cancelled) == "<Future at ADDRESS state=cancelled>"
+        assert cancelled.set_running_or_notify_cancel() is False
+        assert self.text(cancelled) == "<Future at ADDRESS state=cancelled>"
+
+        returned: futures.Future[Any] = futures.Future()
+        returned.set_result(None)
+        assert self.text(returned) == "<Future at ADDRESS state=finished returned NoneType>"
+
+        raised: futures.Future[Any] = futures.Future()
+        raised.set_exception(KeyError("x" * 10_000))
+        assert self.text(raised) == "<Future at ADDRESS state=finished raised KeyError>"
+
+    def test_the_result_is_never_formatted(self) -> None:
+        formatted: list[str] = []
+
+        class Loud:
+            def __repr__(self) -> str:
+                formatted.append("repr")
+                return "Loud()"
+
+            def __str__(self) -> str:
+                formatted.append("str")
+                return "Loud"
+
+        class LoudError(Loud, Exception):
+            pass
+
+        future: futures.Future[Loud] = futures.Future()
+        future.set_result(Loud())
+        assert self.text(future) == "<Future at ADDRESS state=finished returned Loud>"
+        failed: futures.Future[Loud] = futures.Future()
+        failed.set_exception(LoudError())
+        assert self.text(failed) == "<Future at ADDRESS state=finished raised LoudError>"
+        assert formatted == []
+
+    def test_the_text_does_not_grow_with_the_result(self) -> None:
+        small: futures.Future[list[int]] = futures.Future()
+        small.set_result([])
+        large: futures.Future[list[int]] = futures.Future()
+        large.set_result(list(range(100_000)))
+        assert self.text(small) == self.text(large)
+
+
+class TestSubscriptingFuture:
+    """`Future[int]` | O(1) | O(1): a `types.GenericAlias` on every supported
+    version."""
+
+    def test_it_is_a_generic_alias_of_the_class(self) -> None:
+        alias = futures.Future[int]
+
+        assert isinstance(alias, types.GenericAlias)
+        assert alias.__origin__ is futures.Future
+        assert alias.__args__ == (int,)
 
 
 class TestWaitingSortsOnce:

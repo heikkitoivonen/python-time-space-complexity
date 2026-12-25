@@ -22,14 +22,16 @@ prices. System calls that take no length, such as
 | `mmap.mmap(fileno, length, flags=MAP_SHARED, prot=PROT_WRITE\|PROT_READ, access=ACCESS_DEFAULT, offset=0, *, trackfd=True)` | O(1) | O(1) | Unix. Touches no page, whatever the length, unless `flags` include `MAP_POPULATE`. `length=0` maps from `offset` to the end of the file; a `length` past the end of the file raises `ValueError`. On macOS the file is first flushed to storage |
 | `mmap.mmap(fileno, length, tagname=None, access=ACCESS_DEFAULT, offset=0)` | O(1) | O(1) | Windows. A `length` past the end of the file grows the file; `tagname` names the mapping so another map can share it |
 | `mmap.mmap(-1, length)` | O(1) | O(1) | Anonymous memory, zero-filled a page at a time as it is touched |
-| `mmap.close()`, leaving `with mmap.mmap(...)` | O(p) | O(1) | Unmaps every touched page; the file stays open. Raises `BufferError` while a buffer is exported |
-| `mmap.closed` | O(1) | O(1) | |
+| `with mmap.mmap(...) as mm`, `mmap.__enter__()` | O(1) | O(1) | Hands back the map itself |
+| `mmap.close()`, leaving `with mmap.mmap(...)`, `mmap.__exit__(exc_type, exc_value, traceback)` | O(p) | O(1) | Unmaps every touched page; the file stays open. Raises `BufferError` while a buffer is exported, and the map stays open |
+| `mmap.closed`, `mmap.__getattribute__(name)` | O(1) | O(1) | On a closed map, reading, `len()`, `memoryview()` and iterating raise `ValueError` |
+| `repr(mm)`, `mmap.__repr__()` | O(1) | O(1) | The access mode, length, position and offset, or only `closed=True`; reads no mapped byte |
 
 ### Reading and writing
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `mmap.read([n])` | O(k) | O(k) | k = bytes returned, at most `n`; with no `n`, to the end. A new `bytes` copy |
+| `mmap.read([n])` | O(k) | O(k) | k = bytes returned, at most `n`; with no `n`, or a negative one, to the end. A new `bytes` copy |
 | `mmap.read_byte()` | O(1) | O(1) | Returns an `int` |
 | `mmap.readline()` | O(l) | O(l) | Stops at the first `\n` after the position; the rest of the mapping is not scanned |
 | `mmap.write(bytes)` | O(k) | O(1) | Copies in place. The mapping never grows: data that does not fit raises `ValueError` and writes nothing |
@@ -38,12 +40,14 @@ prices. System calls that take no length, such as
 | `mmap.seek(pos[, whence])` | O(1) | O(1) | Returns the new position on Python 3.13+, `None` before |
 | `mmap.tell()` | O(1) | O(1) | |
 | `mmap.seekable()` | O(1) | O(1) | Always `True`; Python 3.13+ |
-| `mm[i]`, `mm[i] = value` | O(1) | O(1) | An `int` in and out |
-| `mm[i:j]`, `mm[i:j:step]` | O(k) | O(k) | k = slice length; a new `bytes` copy |
-| `mm[i:j] = data` | O(k) | O(1) | `data` must be exactly the slice's length |
-| `len(mm)` | O(1) | O(1) | The mapped length, not the file size |
-| `memoryview(mm)` | O(1) | O(1) | No copy; `close()` and, where available, `resize()` raise `BufferError` until every view is released |
-| Iterating an `mmap`, `x in mm` | O(n) | O(1) | Yields one-byte `bytes` objects, so `in` finds a single byte and is `False` for any longer needle; use `find()` |
+| `mm[i]`, `mm[i] = value`, `mmap.__getitem__(i)`, `mmap.__setitem__(i, value)` | O(1) | O(1) | An `int` in `range(256)` either way |
+| `mm[i:j]`, `mm[i:j:step]`, `mmap.__getitem__(slice)` | O(k) | O(k) | k = bytes selected, not the range stepped over; a new `bytes` copy |
+| `mm[i:j] = data`, `mm[i:j:step] = data`, `mmap.__setitem__(slice, data)` | O(k) | O(1) | `data` is a bytes-like object of exactly the slice's length; any other length raises `IndexError` |
+| `del mm[i]`, `del mm[i:j]`, `mmap.__delitem__(key)` | O(1) | O(1) | Refused: deleting a byte or a range of an open map raises `TypeError` and removes nothing |
+| `len(mm)`, `mmap.__len__()` | O(1) | O(1) | The mapped length, not the file size |
+| `memoryview(mm)`, `mmap.__buffer__(flags)` | O(1) | O(1) | Shares the mapped memory; `close()` and, where available, `resize()` raise `BufferError` until every view is released. `mmap.__buffer__()` is Python 3.12+ |
+| `view.release()`, `mmap.__release_buffer__(view)` | O(1) | O(1) | The map can close again once no view remains. `mmap.__release_buffer__()` is Python 3.12+ |
+| Iterating an `mmap`, `x in mm` | O(n) | O(1) | Indexes one position at a time and yields one-byte `bytes` objects, so `in` finds a single byte and is `False` for a needle of any other length or an `int`; use `find()` |
 
 ### Searching
 
@@ -200,7 +204,7 @@ import re
 with mmap.mmap(-1, 4096) as mm:
     mm.write(b'header;needle;tail;needle')  # the position is now 25
 
-    assert mm.find(b'needle') == -1  # O(r + s) - from the position, which is at the end
+    assert mm.find(b'needle') == -1  # O(r + s) - from the position, past both needles
     assert mm.find(b'needle', 0) == 7  # O(r + s)
     assert mm.rfind(b'needle', 0) == 19  # O(r·s) worst, O(r) here
     assert mm.tell() == 25  # searching does not move the position

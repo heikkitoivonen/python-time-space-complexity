@@ -7,8 +7,8 @@ one factory call and one insertion.
 
 `n` is the keys in the `defaultdict`, `m` is the entries supplied by the other mapping, iterable or
 keyword arguments an operation takes, and `f` is the cost of one call to `default_factory`, both
-the time it takes and the value it returns. Bounds treat hashing a key and comparing keys or values
-as O(1).
+the time it takes and the value it returns. Bounds treat hashing a key, comparing keys or values,
+and rendering one key, value or factory with `repr()` as O(1).
 
 ## Complexity Reference
 
@@ -21,12 +21,15 @@ as O(1).
 | `dd[key]`, key missing | O(1 + f) amortized | O(1 + f) amortized | Calls `__missing__`, which stores and returns the factory's value; with no factory it raises `KeyError` |
 | `dd[key] += 1` | O(1 + f) amortized | O(1 + f) amortized | A read and a store; on a missing key the read stores the factory's value first |
 | `defaultdict.__missing__(key)` | O(1 + f) amortized | O(1 + f) amortized | What `dd[key]` calls on a miss; `get()`, `in`, `setdefault()` and `pop()` never call it |
-| `defaultdict.default_factory` | O(1) | O(1) | Read or reassign at any time; `None` makes a miss raise `KeyError` |
-| `defaultdict.copy()`, `copy.copy(dd)` | O(n) | O(n) | Shallow; the copy keeps the same factory |
-| `dd \| other`, `other \| dd` | O(n + m) | O(n + m) | A new `defaultdict` with the factory of the `defaultdict` operand, the left one if both are; `other` must be a `dict` |
+| `defaultdict.default_factory`, `defaultdict.__getattribute__(name)` | O(1) | O(1) | Read or reassign at any time; `None` makes a miss raise `KeyError`; `__getattribute__` is plain attribute lookup |
+| `defaultdict.copy()`, `copy.copy(dd)`, `defaultdict.__copy__()` | O(n) | O(n) | Shallow; the copy keeps the same factory |
+| `dd \| other`, `defaultdict.__or__(other)`, `other \| dd`, `defaultdict.__ror__(other)` | O(n + m) | O(n + m) | A new `defaultdict` with the factory of the `defaultdict` operand, the left one if both are, unless the left operand is another `dict` subclass or a `frozendict`, whose own `\|` runs first. `other` must be a `dict`, or from Python 3.15 a `frozendict` |
 | `dd \|= other` | O(m) amortized | O(m) amortized | The inherited `dict` update; takes any mapping or iterable of pairs |
 | `defaultdict.fromkeys(iterable, value=None)` | O(m) | O(m) | Inherited; the result's `default_factory` is `None` |
+| `repr(dd)`, `str(dd)`, `defaultdict.__repr__()` | O(n) | O(n) | The factory's repr, then the `dict` repr of the items |
 | `pickle.dumps(dd)` | O(n) | O(n) | Keys and values priced as for a `dict`; the factory has to be picklable too, and a lambda is not |
+| `defaultdict.__reduce__()` | O(1) | O(1) | Returns the class, the factory and an iterator over the items, not a copy of them; `pickle` drains the iterator |
+| `defaultdict[str, int]`, `defaultdict.__class_getitem__(item)` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
 
 ### Inherited from dict
 
@@ -75,6 +78,7 @@ assert counts == {'x': 1}
 members = defaultdict(set)  # set() -> set()
 members['team'].add('alice')
 assert members['team'] == {'alice'}
+assert repr(members) == "defaultdict(<class 'set'>, {'team': {'alice'}})"  # O(n)
 
 nested = defaultdict(lambda: defaultdict(int))  # each miss builds an inner defaultdict
 nested['2024']['jan'] += 5
@@ -92,9 +96,9 @@ assert counts == {'x': 1}
 
 ## Copying, Merging and Pickling
 
-`copy()` and `|` build a new `defaultdict` that keeps the factory. `fromkeys()` is the inherited
-class method, so its result has no factory. Pickling stores the factory along with the items, and
-a lambda cannot be pickled.
+`copy()`, and `|` with a plain `dict`, build a new `defaultdict` that keeps the factory.
+`fromkeys()` is the inherited class method, so its result has no factory. Pickling stores the
+factory along with the items, and a lambda cannot be pickled.
 
 ```python
 import pickle

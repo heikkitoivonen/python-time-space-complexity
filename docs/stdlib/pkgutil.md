@@ -15,8 +15,9 @@ single directory listed. `m` is the module names one search yields - from one pa
 package's `__path__` - `d` is package nesting depth, and `p` is the packages imported. `s` is the entries on a search path (`sys.path`, or a package's
 `__path__`), `r` is the entries in the path `extend_path()` returns, `b` is the bytes in a data
 file, and `a` is the dotted parts of a name. Bounds are for directories on the file system, the
-common case; `sys.meta_path` and `sys.path_hooks` hold a handful of entries and count as O(1), and
-the search bounds take the import system's finder caches as already filled.
+common case; `sys.meta_path` and `sys.path_hooks` hold a handful of entries and count as O(1), as
+does an operation on one name or path string, and the search bounds take the import system's finder
+caches as already filled.
 
 ## Complexity Reference
 
@@ -28,6 +29,9 @@ the search bounds take the import system's finder caches as already filled.
 | `pkgutil.walk_packages(path=None, prefix='', onerror=None)` | O(e log e) plus importing p packages | O(d·(w + m)) plus p packages | Lazy; imports each package it yields, never a plain module, and the imports stay in `sys.modules`. `path=None` walks everything on `sys.path` |
 | `pkgutil.ModuleInfo(module_finder, name, ispkg)` | O(1) | O(1) | A named tuple; what both functions above yield |
 | `ModuleInfo.module_finder`, `ModuleInfo.name`, `ModuleInfo.ispkg` | O(1) | O(1) | Tuple fields |
+| `repr(info)`, `ModuleInfo.__repr__()` | O(1) | O(1) | Every field as `name=value`; the finder shows as its path |
+| `copy.copy(info)`, `ModuleInfo.__getnewargs__()` | O(1) | O(1) | The fields as a plain tuple; the copy shares the finder. Pickling also pickles the finder, O(w) once that has cached its directory's listing, and the result does not equal the original because it has a finder of its own |
+| `copy.replace(info, ...)`, `ModuleInfo.__replace__(...)` | O(1) | O(1) | Python 3.13+; a new `ModuleInfo` sharing every field not replaced |
 
 ### Finders and loaders
 

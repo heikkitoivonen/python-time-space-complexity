@@ -26,7 +26,7 @@ Emission bounds cover the standard stream handlers, constant-cost filters and or
 messages from a fixed call site with no `extra`, `exc_info` or `stack_info`; those three add
 the `makeRecord()`, `formatException()` and `findCaller(stack_info=True)` rows. A custom filter, formatter, `namer` or
 callback adds its own cost; hashing and equality of
-keys and handlers are treated as O(1); and the destination's work - a stream's write, a socket's
+keys and handlers are treated as O(1), as is copying a level's name; and the destination's work - a stream's write, a socket's
 send, an SMTP session - counts as one operation per record. Space excludes output retained by the
 destination.
 
@@ -60,6 +60,9 @@ destination.
 | `Logger.getChild(suffix)` | O(ℓ), then as `getLogger()` | O(ℓ) | Joins the names, even for a logger that already exists, and asks the registry |
 | `Logger.getChildren()` | O(L) | O(children) | Python 3.12+; scans the whole registry for direct children |
 | `Logger.name`, `Logger.level`, `Logger.parent`, `Logger.propagate`, `Logger.handlers`, `Logger.filters`, `Logger.disabled` | O(1) | O(1) | Attributes. Assigning `level` directly leaves every cached `isEnabledFor()` answer stale; `setLevel()` is what clears them |
+| `repr(logger)`, `Logger.__repr__()` | O(a + ℓ) | O(ℓ) | Shows the effective level, so every call takes `getEffectiveLevel()`'s walk |
+| `copy.copy(logger)`, `copy.deepcopy(logger)`, `Logger.__reduce__()` | O(1); as `getLogger(name)` for an unregistered name | O(1); as `getLogger(name)` for an unregistered name | Reduces to `getLogger(name)`, so a copy is the same logger. A logger that is not the one registered under its name raises `pickle.PicklingError`, and the attempt registers a new logger where the name had none |
+| `pickle.dumps(logger)` | O(ℓ); as `getLogger(name)` for an unregistered name | O(ℓ); as `getLogger(name)` for an unregistered name | Only the name is stored, not the level or handlers; loading calls `getLogger(name)`, which creates the logger where it does not exist. Refused like a copy |
 | `logging.root`, `Logger.root`, `Logger.manager` | O(1) | O(1) | The root logger and the registry that owns every named logger |
 
 ### LogRecord
@@ -68,6 +71,7 @@ destination.
 |-----------|------|-------|-------|
 | `logging.LogRecord(name, level, pathname, lineno, msg, args, exc_info, func=None, sinfo=None)` | O(p) | O(p) | Attribute assignment: `pathname` is split for `filename` and `module`; the process id, thread name and, on 3.12+, the asyncio task name are read; `msg % args` is not done here |
 | `LogRecord.getMessage()` | O(k) | O(k) | `str(msg) % args`, redone on every call; each handler's formatter calls it again |
+| `repr(record)`, `LogRecord.__repr__()` | O(ℓ + p + u) | O(ℓ + p + u) | u = characters in `str(msg)`; the arguments are not merged in or converted |
 | `logging.makeLogRecord(dict)` | O(e) | O(e) | A blank record whose `__dict__` is updated with the e keys; how a pickled record from a `SocketHandler` is rebuilt |
 | `logging.getLogRecordFactory()`, `logging.setLogRecordFactory(factory)` | O(1) | O(1) | The callable that builds each record |
 
@@ -86,6 +90,7 @@ destination.
 | `Handler.close()` | O(1) | O(1) | Drops the name registration; subclasses close streams and sockets |
 | `Handler.handleError(record)` | O(D + t) | O(D + t) | With `logging.raiseExceptions` true, writes the traceback and the whole call stack to `sys.stderr`; with it false, nothing |
 | `Handler.addFilter(filter)`, `Handler.removeFilter(filter)` | O(n) | O(1) | n = filters already on the handler, scanned for equality |
+| `repr(handler)`, `Handler.__repr__()` | O(1) | O(1) | The class name and the handler's own level; every handler outside the `StreamHandler` family inherits it |
 | `logging.getHandlerByName(name)` | O(1) | O(1) | Python 3.12+; a lookup in the named-handler registry |
 | `logging.getHandlerNames()` | O(n) | O(n) | Python 3.12+; a fresh frozenset of the n registered names |
 | `logging.lastResort` | O(1) | O(1) | A `WARNING`-level handler on `sys.stderr`, used only by a record that found no handler at all on its walk |
@@ -102,6 +107,8 @@ destination.
 | `logging.FileHandler(filename, mode='a', encoding=None, delay=False, errors=None)` | O(p) | O(p) | Resolves and keeps the absolute path, then opens the file unless `delay=True` |
 | `FileHandler.emit(record)` | O(k) | O(k) | Opens the file on the first record when delayed, then `StreamHandler.emit()`: a `write()` and a `flush()` per record |
 | `FileHandler.close()` | O(1) | O(1) | Flushes and closes the file |
+| `repr(handler)`, `StreamHandler.__repr__()`, `FileHandler.__repr__()` | O(p) | O(p) | Adds the stream's `name`, if it has one, or a file handler's absolute path; rotating and watched handlers inherit the latter |
+| `logging.StreamHandler[str]`, `StreamHandler.__class_getitem__()` | O(1) | O(1) | A `types.GenericAlias` for type annotations; `FileHandler`, rotating and watched handlers inherit it |
 | `logging.NullHandler()` | O(1) | O(1) | What a library installs so its records have somewhere to go |
 | `NullHandler.handle(record)`, `NullHandler.emit(record)` | O(1) | O(1) | Both are stubs; `handle()` is overridden, so the handler's filters are never consulted |
 | `NullHandler.createLock()` | O(1) | O(1) | Sets no lock at all |
@@ -118,6 +125,7 @@ destination.
 | `Formatter.formatStack(stack_info)` | O(1) | O(1) | Returns its argument; the cost was paid in `findCaller()` |
 | `Formatter.usesTime()` | O(f) | O(1) | A substring search for the time field, repeated on every `format()` |
 | `Formatter.converter`, `Formatter.default_time_format`, `Formatter.default_msec_format` | O(1) | O(1) | Attributes; set `converter` to `time.gmtime` for UTC timestamps |
+| `repr(formatter)`, `Formatter.__repr__()` | O(f) | O(f) | Python 3.15+; shows the format string |
 | `logging.BufferingFormatter(linefmt=None)` | O(1) | O(1) | Stores the line formatter; no record is formatted |
 | `BufferingFormatter.format(records)` | O(r + K) with amortized string growth | O(r + K) | K = total characters of the r formatted lines, concatenated one at a time between the header and footer |
 | `BufferingFormatter.formatHeader(records)`, `BufferingFormatter.formatFooter(records)` | O(1) | O(1) | Return `''`; subclasses override them |
@@ -129,6 +137,7 @@ destination.
 |-----------|------|-------|-------|
 | `logging.Filter(name='')` | O(1) | O(1) | Stores the name and its length |
 | `Filter.filter(record)` | O(ℓ) | O(1) | Compares the filter's name as a dotted prefix of the record's logger name; an empty name passes everything |
+| `repr(filter)`, `Filter.__repr__()` | O(ℓ) | O(ℓ) | Python 3.15+; shows the filter's name |
 | `Filterer.addFilter(filter)`, `Filterer.removeFilter(filter)` - on a `Logger` or a `Handler` | O(n) | O(1) | n = filters already attached, scanned for equality; a filter is attached once |
 | `Filterer.filter(record)` - `Logger.filter(record)`, `Handler.filter(record)` | O(F) | O(1) | Each filter in order, stopping at the first that rejects; on 3.12+ a filter may return a `LogRecord`, which replaces the record for the rest of the chain |
 
@@ -141,6 +150,8 @@ destination.
 | `LoggerAdapter.debug(msg, *args, **kwargs)`, `LoggerAdapter.info(msg, *args, **kwargs)`, `LoggerAdapter.warning(msg, *args, **kwargs)`, `LoggerAdapter.error(msg, *args, **kwargs)`, `LoggerAdapter.critical(msg, *args, **kwargs)`, `LoggerAdapter.exception(msg, *args, exc_info=True, **kwargs)`, `LoggerAdapter.log(level, msg, *args, **kwargs)`, `LoggerAdapter.warn(msg, *args, **kwargs)` | as `Logger`, plus `process()` | as `Logger` | The level is checked first, so a suppressed call never reaches `process()` |
 | `LoggerAdapter.isEnabledFor(level)`, `LoggerAdapter.getEffectiveLevel()`, `LoggerAdapter.hasHandlers()`, `LoggerAdapter.setLevel(level)` | as `Logger` | as `Logger` | Delegated to the wrapped logger |
 | `LoggerAdapter.logger`, `LoggerAdapter.extra`, `LoggerAdapter.manager`, `LoggerAdapter.name` | O(1) | O(1) | Attributes; `manager` and `name` read through to the logger |
+| `repr(adapter)`, `LoggerAdapter.__repr__()` | as `repr(logger)` | as `repr(logger)` | Shows the wrapped logger's name and effective level |
+| `logging.LoggerAdapter[logging.Logger]`, `LoggerAdapter.__class_getitem__()` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
 
 ### Module-Level Functions
 
@@ -269,7 +280,9 @@ destination.
 | `QueueHandler.listener` | O(1) | O(1) | Python 3.12+; `None` unless `dictConfig()` built the listener |
 | `logging.handlers.QueueListener(queue, *handlers, respect_handler_level=False)` | O(1) | O(1) | Stores the handlers; no thread yet |
 | `QueueListener.start()` | O(1) | O(1) | Starts one daemon thread; from 3.13.4 a second `start()` raises `RuntimeError` |
-| `QueueListener.stop()` | O(r) plus handling | O(1) | Enqueues the sentinel behind every pending record and joins, so it returns only after all r have been handled; a full bounded queue makes the sentinel's `put_nowait()` raise `queue.Full` instead. From 3.13 a second `stop()` is a no-op, and on 3.14+ the listener is a context manager |
+| `QueueListener.stop()` | O(r) plus handling | O(1) | Enqueues the sentinel behind every pending record and joins, so it returns only after all r have been handled; a full bounded queue makes the sentinel's `put_nowait()` raise `queue.Full` instead. From 3.13 a second `stop()` is a no-op |
+| `with listener:`, `QueueListener.__enter__()` | O(1) | O(1) | Python 3.14+; `start()`, returning the listener itself |
+| Leaving the `with` block, `QueueListener.__exit__()` | O(r) plus handling | O(1) | Python 3.14+; calls `stop()`, also when the block raised, so it waits for the queued records as that row describes |
 | `QueueListener.dequeue(block)`, `QueueListener.enqueue_sentinel()` | O(1) | O(1) | `get()` and `put_nowait()` on the queue |
 | `QueueListener.prepare(record)` | O(1) | O(1) | Returns the record unchanged |
 | `QueueListener.handle(record)` | O(n) plus each handler's `handle()` | O(1) | n = the listener's handlers; every one of them receives the record regardless of its level unless `respect_handler_level` is true |

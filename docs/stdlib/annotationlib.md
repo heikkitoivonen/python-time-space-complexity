@@ -26,6 +26,8 @@ handful of names.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `Format`, `Format.VALUE`, `Format.FORWARDREF`, `Format.STRING` | O(1) | O(1) | `IntEnum` members. `Format.VALUE_WITH_FAKE_GLOBALS` is internal; `get_annotations()` and `call_annotate_function()` reject it with `ValueError` |
+| `repr(Format.VALUE)`, `Format.__repr__()`, `dir(Format.VALUE)`, `Format.__dir__()` | O(1) | O(1) | From `enum.Enum` |
+| `copy.copy(Format.VALUE)`, `copy.deepcopy(Format.VALUE)`, `pickle.dumps(Format.VALUE)`, `Format.__copy__()`, `Format.__deepcopy__(memo)`, `Format.__reduce_ex__(protocol)` | O(1) | O(1) | From `enum.Enum`: a copy is the member itself, and a pickle stores the value, so loading it returns the same member |
 | `get_annotations(obj)` with `format=Format.VALUE` | O(n) | O(n) | Copies the object's cached `__annotations__`. The first access evaluates the expressions, O(e), and raises `NameError` for an undefined name; after that they are never evaluated again |
 | `get_annotations(obj, format=Format.FORWARDREF)` | as `VALUE` when every name resolves, O(e + g) otherwise | as `VALUE`, O(e + g) otherwise | Evaluates, caches and copies like `VALUE` when the expressions evaluate. Otherwise every call attempts the evaluation, then re-runs `__annotate__` over a merged copy of the globals, with each unresolved name as a `ForwardRef`; nothing is cached |
 | `get_annotations(obj, format=Format.STRING)` | O(e) | O(e) | Runs `__annotate__` under a namespace that records every operation, then unparses each result. From 3.14.1 it first runs `__annotate__` under the real globals as well, so the calls inside the annotations run on every `STRING` call, up to the first annotation that raises. Nothing is cached. An object with `__annotations__` but no `__annotate__`, such as a class whose annotations were assigned directly, is converted with `annotations_to_string()` instead, O(n + r) |
@@ -37,6 +39,10 @@ handful of names.
 | `type_repr(value)` | O(r) | O(r) | Qualified name for a class or function, `...` for `Ellipsis`, the source of a template string, `repr()` otherwise |
 | `ForwardRef(arg)` | O(1) | O(1) | Stores the string. An expression other than a bare name is compiled on the first `evaluate()` and the code cached on the reference |
 | `ForwardRef.evaluate()` | O(e + m + l), O(e + m + l + g) for a `FORWARDREF` retry | O(e + m + l), O(e + m + l + g) for a `FORWARDREF` retry | A bare name is a lookup in `locals`, `globals` then builtins; any other expression is an `eval()` of the cached code. With a class owner and no `locals`, the class namespace is copied first, O(m); a given `locals` may be copied, and is merged into a retry, O(l). `format=Format.STRING` returns the source text. `format=Format.FORWARDREF` returns the reference itself for an unresolved bare name; any other expression that fails is retried over a merged copy of the globals and `locals`, and the result carries each unresolved name as a `ForwardRef`, or is the reference itself when the retry fails too |
+| `ref == other`, `ForwardRef.__eq__(other)`, `hash(ref)`, `ForwardRef.__hash__()` | O(e) | O(e) | Compares the source text, `module`, `owner` and `is_class`, and by identity the globals a `FORWARDREF` result was built in. Nothing is evaluated or compiled, so a reference to an undefined name compares and hashes |
+| `ref \| other`, `other \| ref`, `ForwardRef.__or__(other)`, `ForwardRef.__ror__(other)` | O(e + u) | O(e + u) | A `typing.Union`, in which equal references collapse into one; `u` is the number of arguments in `other` when it is already a union, and `e` counts the text of `ref` and of every reference in `other` |
+| `repr(ref)`, `ForwardRef.__repr__()` | O(e) | O(e) | Shows `module`, `is_class` and `owner` where they are set |
+| `class Sub(ForwardRef)`, `ForwardRef.__init_subclass__()` | O(1) | O(1) | Raises `TypeError`: `ForwardRef` cannot be subclassed |
 
 ## Evaluation Is Deferred, Then Cached
 

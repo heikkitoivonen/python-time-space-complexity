@@ -45,6 +45,7 @@ overrides.
 | `dispatcher.handle_accepted(sock, addr)` | O(1) | O(1) | Override it; the default closes the new socket |
 | `dispatcher.handle_close()` | O(1) | O(1) | The default closes the channel |
 | `dispatcher.handle_error()` | O(f) | O(f) | Prints a one-line summary of all f frames of the traceback and closes the channel |
+| `repr(channel)`, `dispatcher.__repr__()` | O(a) | O(a) | a = length of the channel's address as text |
 
 ### dispatcher_with_send
 
@@ -61,6 +62,7 @@ overrides.
 |-----------|------|-------|-------|
 | `asyncore.file_dispatcher(fd, map=None)` | O(1) | O(1) | POSIX only. Takes a descriptor or an object with `fileno()`, duplicates it in a `file_wrapper`, makes it non-blocking and registers the channel |
 | `asyncore.file_wrapper(fd)` | O(1) | O(1) | POSIX only. A socket-like wrapper over `os.dup(fd)`; its `recv()` and `send()` are one `os.read()` and one `os.write()`, O(r) and O(n) |
+| `file_wrapper.__del__()` | O(1) | O(1) | POSIX only. A wrapper collected without `close()` issues a `ResourceWarning` and, unless warnings are raised as errors, closes its descriptor |
 
 ## The Event Loop
 

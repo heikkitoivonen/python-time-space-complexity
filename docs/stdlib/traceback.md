@@ -53,10 +53,18 @@ proportion to that offset in a very long one, such as generated code.
 | `traceback.StackSummary.extract(frame_gen, *, limit=None, lookup_lines=True, capture_locals=False)` | O(d) | O(d) | From `walk_tb()` or `walk_stack()` pairs; `lookup_lines=False` defers each source read to the line's first use |
 | `capture_locals=True` | O(d + v) | O(d + v) | v = locals across the frames, each stored as its `repr()`, whose cost the caller's objects decide |
 | `StackSummary.from_list(a_list)` | O(d) | O(d) | Wraps tuples as `FrameSummary`; keeps `FrameSummary` objects as they are |
+| `len(summary)`, `summary[i]`, iterating a summary | O(1), O(1), O(d) | O(1) | A `StackSummary` is a [list](../builtins/list.md), and its other operations cost what a list's do |
+| `summary[i:j]`, `summary.copy()`, `summary + other` | O(k) | O(k) | k = frames in the result, a plain `list` with no `format()`; pass it to `StackSummary.from_list()` to get one back |
 | `StackSummary.format()` | O(d) | O(d) | One string per frame; a run of more than three identical frames prints three and a `[Previous line repeated k more times]` line |
 | `StackSummary.format_frame_summary(frame_summary)` | O(1) | O(1) | Python 3.11+; override it to change how one frame renders, or return `None` to drop it |
 | `traceback.FrameSummary(filename, lineno, name, *, lookup_line=True, locals=None, line=None)` | O(1) | O(1) | `lookup_line=True` reads the source line now; `line` supplies it instead |
 | `FrameSummary.line` | O(1) | O(1) | Read from `linecache` on first access if it was deferred, then kept |
+| `iter(frame)`, `FrameSummary.__iter__()`, `frame[i]`, `FrameSummary.__getitem__(pos)` | O(1) | O(1) | A frame unpacks and indexes as `(filename, lineno, name, line)`. All four are fetched whichever you ask for, so even `frame[0]` reads a deferred source line; `frame.filename` does not |
+| `len(frame)`, `FrameSummary.__len__()` | O(1) | O(1) | Always 4 |
+| `frame == other`, `FrameSummary.__eq__(other)` | O(1), or O(v) with captured locals | O(1) | Between two frames, compares the file, line number, function and locals, not the columns or the source line. Against a tuple, compares the four values above, reading a deferred line. A `FrameSummary` is not hashable; `tuple(frame)` is |
+| `repr(frame)`, `FrameSummary.__repr__()` | O(1) | O(1) | The file, line number and function; reads no source |
+| `copy.copy(frame)`, `copy.copy(summary)` | O(1), O(d) | O(1), O(d) | The copy of a `StackSummary` is a `StackSummary` holding the same frames |
+| `pickle.dumps(frame)`, `pickle.dumps(summary)` | O(1), O(d), plus O(v) for captured locals | O(1), O(d), plus O(v) for captured locals | From Python 3.13.3, raises `TypeError` for frames extracted from a traceback or a stack, which hold their code objects. `StackSummary.from_list(map(tuple, summary))` can be pickled, without the columns and locals |
 | `FrameSummary.filename`, `FrameSummary.lineno`, `FrameSummary.name`, `FrameSummary.locals` | O(1) | O(1) | Stored fields |
 | `FrameSummary.end_lineno`, `FrameSummary.colno`, `FrameSummary.end_colno` | O(1) | O(1) | Python 3.11+; the columns are `None` for a frame from a stack rather than a traceback |
 
@@ -66,6 +74,10 @@ proportion to that offset in a very long one, such as generated code.
 |-----------|------|-------|-------|
 | `traceback.TracebackException(exc_type, exc_value, exc_traceback, *, limit=None, lookup_lines=True, capture_locals=False, compact=False, max_group_width=15, max_group_depth=10)` | O(F) | O(F) | Extracts every traceback in the chain and every group member now, then holds no frame |
 | `TracebackException.from_exception(exc, *, limit=None, ...)` | O(F) | O(F) | The constructor with type, value and traceback taken from `exc` |
+| `str(te)`, `TracebackException.__str__()` | O(1) | O(1) | The message, stored at construction: the exception's own `__str__()` is not called again. From Python 3.12 it includes any "Did you mean" suggestion |
+| `te == other`, `TracebackException.__eq__(other)` | O(F), or O(F + v) with captured locals | O(e) | Compares the stacks, types, messages and notes, then the chained exceptions and group members, and stops at the first difference. Recursive along the chain, so it can raise `RecursionError` on a very long one. A `TracebackException` is not hashable |
+| `copy.copy(te)` | O(1) | O(1) | Shares the stack and the chained exceptions |
+| `pickle.dumps(te)` | O(F), or O(F + v) with captured locals | O(F), or O(F + v) with captured locals | From Python 3.13.3, raises `TypeError` if any traceback in it has a frame; pickle the text from `format()` instead |
 | `TracebackException.format(*, chain=True)` | O(F) | O(F) | A generator; `chain=False` leaves out causes and contexts, not group members |
 | `TracebackException.print(*, file=None, chain=True)` | O(F) | O(d + e) | Python 3.11+; writes each line as it is formatted, so only one traceback's lines are held at a time |
 | `TracebackException.format_exception_only(*, show_group=False)` | O(1) | O(1) | A generator; `show_group=True` (3.13+) adds every nested group member, O(e) |
@@ -233,6 +245,41 @@ rebuilt = traceback.StackSummary.from_list([('app.py', 10, 'main', 'run()')])  #
 assert rebuilt.format() == ['  File "app.py", line 10, in main\n    run()\n']
 ```
 
+## Comparing Failures
+
+A `FrameSummary` behaves as the four-tuple `(filename, lineno, name, line)` when it is unpacked,
+indexed or compared with a tuple. Two `TracebackException` objects are equal when everything they
+recorded is, so the same failure caught twice compares equal, though neither can go in a `set`.
+The formatted text can.
+
+```python
+import traceback
+
+def parse(text):
+    return int(text)
+
+failures = []
+for text in ['x', 'x', 'y']:
+    try:
+        parse(text)
+    except ValueError as exc:
+        failures.append(traceback.TracebackException.from_exception(exc))  # O(F)
+
+first, repeat, other = failures
+assert first == repeat  # O(F) - same frames, type and message
+assert first != other
+assert str(first) == "invalid literal for int() with base 10: 'x'"  # O(1) - stored
+
+unique = {''.join(failure.format()) for failure in failures}  # O(F) each
+assert len(unique) == 2
+
+frame = first.stack[-1]
+filename, lineno, name, line = frame  # O(1)
+assert (name, line) == ('parse', 'return int(text)')
+assert frame == (filename, lineno, name, line)
+assert frame == other.stack[-1]  # O(1) - the same place in the code
+```
+
 ## Suggestions for Name and Attribute Errors
 
 On Python 3.12+, building a `TracebackException` for a `NameError` or `AttributeError` searches
@@ -368,6 +415,8 @@ assert log.getvalue().count("invalid literal for int() with base 10: 'not a numb
   `AttributeError` and `ImportError`, and `print_last()` reads `sys.last_exc`
 - **Python 3.13+**: `format_exception_only()` takes `show_group`, and
   `TracebackException.exc_type_str` replaces the deprecated `exc_type`
+- **Python 3.13.3+**: a `FrameSummary` extracted from a traceback or a stack can no longer be
+  pickled, nor can a `StackSummary` or `TracebackException` holding one
 - **Python 3.15+**: an `AttributeError` suggestion reads "Did you mean '.timeout' instead of
   '.timeuot'?", and a `ModuleNotFoundError` gets a module-name suggestion, at O(E)
 

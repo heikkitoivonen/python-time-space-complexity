@@ -51,8 +51,17 @@ Measurement scope:
   connected and is true before.
 * `file_dispatcher` (POSIX only) over a pipe registers a duplicate of the
   descriptor, accepts an object with `fileno()`, leaves the original
-  non-blocking, and reads and writes through the duplicate; an unclosed
-  `file_wrapper` warns with `ResourceWarning`.
+  non-blocking, and reads and writes through the duplicate. A `file_wrapper`
+  collected unclosed warns with `ResourceWarning` and closes its duplicate:
+  over the write end of a pipe, the read end sees end of file only after
+  the wrapper is deleted. One collected after `close()` warns nothing. With
+  `ResourceWarning` raised as an error, the warning reaches
+  `sys.unraisablehook` and the duplicate stays open.
+* With the ` at 0x...` identity suffix removed, `repr()` of a channel with no
+  address is `<asyncore.dispatcher>`, and after `bind(("127.0.0.1", 0))` it
+  is `<asyncore.dispatcher 127.0.0.1:0>`. Growing a string address, or the
+  host of a `(host, 80)` pair, from 10 to 10,000 characters makes it exactly
+  9,990 characters longer.
 * asyncio: a `SelectorEventLoop` over a counting selector, with 20 idle
   stream connections open, makes no register, modify or unregister call over
   50 passes while calling `select()` on each; on Linux `DefaultSelector` is
@@ -77,6 +86,9 @@ Not settled here:
   synchronously; no name service is queried here. That epoll reports only
   ready descriptors is the kernel's contract, not measured, and Windows'
   default proactor loop is not measured either.
+* `file_wrapper.__del__()` is priced O(1) as a fixed number of descriptor
+  checks, at most one warning and at most one `os.close()`; the cost of deallocation and of the warning filters is not
+  priced or timed.
 * `handle_error()` is O(f) by `compact_traceback()`, which walks the
   traceback once; the frame count is observed, its time is not.
 * The kernel's cost for `select()`, `poll()`, `send()` and `recv()` is
@@ -551,6 +563,35 @@ class TestHandleError:
         assert list(channels.values()) == [channel]
 
 
+class TestRepr:
+    """`repr(channel)`, `dispatcher.__repr__()` | O(a) | O(a): the address
+    is formatted into the text, so the repr grows with it."""
+
+    @staticmethod
+    def without_id(text: str) -> str:
+        return re.sub(r" at 0x[0-9a-f]+>$", ">", text)
+
+    def test_it_shows_the_address_once_bound(self, asyncore: Any) -> None:
+        channels: dict[int, Any] = {}
+        channel = asyncore.dispatcher(map=channels)
+        channel.create_socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            assert self.without_id(repr(channel)) == "<asyncore.dispatcher>"
+            channel.bind(("127.0.0.1", 0))
+            assert self.without_id(repr(channel)) == "<asyncore.dispatcher 127.0.0.1:0>"
+        finally:
+            channel.close()
+
+    @pytest.mark.parametrize("port", [None, 80], ids=["path", "host-and-port"])
+    def test_it_grows_with_the_address(self, asyncore: Any, port: int | None) -> None:
+        lengths = []
+        for size in (10, 10_000):
+            channel = asyncore.dispatcher(map={})
+            channel.addr = "x" * size if port is None else ("x" * size, port)
+            lengths.append(len(self.without_id(repr(channel))))
+        assert lengths[1] - lengths[0] == 10_000 - 10
+
+
 class TestDispatcherWithSendCopies:
     """`send()` is O(u + n): it concatenates onto the buffer. `handle_write()`
     is O(u): after a partial send the rest becomes a new buffer, so draining is
@@ -639,6 +680,55 @@ class TestFileDispatcher:
         finally:
             os.close(r)
             os.close(w)
+
+    def test_collecting_an_unclosed_wrapper_closes_its_descriptor(self, asyncore: Any) -> None:
+        r, w = os.pipe()
+        os.set_blocking(r, False)
+        try:
+            wrapper = asyncore.file_wrapper(w)
+            os.close(w)
+            with pytest.raises(BlockingIOError):
+                os.read(r, 1)
+            with pytest.warns(ResourceWarning):
+                del wrapper
+            assert os.read(r, 1) == b""
+        finally:
+            os.close(r)
+
+    def test_collecting_a_closed_wrapper_is_silent(self, asyncore: Any) -> None:
+        r, w = os.pipe()
+        try:
+            wrapper = asyncore.file_wrapper(r)
+            wrapper.close()
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                del wrapper
+            assert caught == []
+        finally:
+            os.close(r)
+            os.close(w)
+
+    def test_a_warning_raised_as_an_error_leaves_the_descriptor_open(
+        self, asyncore: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        r, w = os.pipe()
+        os.set_blocking(r, False)
+        unraisable: list[type[BaseException] | None] = []
+        monkeypatch.setattr(sys, "unraisablehook", lambda u: unraisable.append(u.exc_type))
+        try:
+            wrapper = asyncore.file_wrapper(w)
+            duplicate = wrapper.fileno()
+            os.close(w)
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", ResourceWarning)
+                del wrapper
+            assert unraisable == [ResourceWarning]
+            with pytest.raises(BlockingIOError):
+                os.read(r, 1)
+            os.close(duplicate)
+            assert os.read(r, 1) == b""
+        finally:
+            os.close(r)
 
 
 class CountingSelector(selectors.DefaultSelector):

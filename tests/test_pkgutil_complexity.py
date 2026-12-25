@@ -23,6 +23,16 @@ Measurement scope:
   The total entries are held constant while w and m move separately. A name
   in two path directories is yielded once, from the first; a `str` path
   raises `ValueError`.
+* A `ModuleInfo`'s `==` and `hash()` are asserted to be the tuple's own, its
+  `repr()` to call the finder's once, and `copy.copy()` to call
+  `__getnewargs__()` once and share every field. From 3.13 `copy.replace()`
+  and `__replace__()` are asserted to share every field not replaced. The
+  `repr()` of one whose finder has cached a directory of 2,000 or 20,000
+  modules is the same text as before the caching. Its pickle is the same
+  length at both sizes until the finder caches its listing, then grows more
+  than 5x between them, while `copy.copy()` still shares the finder. At
+  every protocol the unpickled copy has a finder of its own for the same path
+  and does not equal the original.
 * `walk_packages()` over a tree with a package holding a module imports the
   package and its parent and not the module; with no path it walks and
   imports a package on a one-entry `sys.path`. Its generator imports and lists
@@ -79,8 +89,14 @@ Not settled here:
 * Import cost: `walk_packages()` and `get_data()` run each package's
   `__init__.py`, which the caller writes. Packages are empty in every test.
 * Zip archives on the path are outside the page's scope and are not measured.
+* Pickling a `ModuleInfo` is measured with the `FileFinder` a directory gets.
+  The pickled listing is seen in the pickle's length, not read back from the
+  finder, which keeps it in a private attribute. What another finder pickles,
+  or whether it pickles at all, is that finder's own; a zip archive's
+  holds the archive's index through 3.12.
 * `ImpImporter` and `ImpLoader` methods beyond construction are not
-  measured; they are deprecated and exist only through 3.11.
+  measured; they are deprecated and exist only through 3.11. Neither class
+  defines a dunder method besides `__init__`.
 * Names the audit finds at runtime that the official documentation does not
   list are left off the page: `read_code`, `iter_importer_modules` and
   `iter_zipimport_modules` are undocumented helpers.
@@ -88,10 +104,12 @@ Not settled here:
 
 from __future__ import annotations
 
+import copy
 import importlib
 import importlib.util
 import os
 import pathlib
+import pickle
 import pkgutil
 import re
 import subprocess
@@ -299,6 +317,123 @@ class TestModuleInfo:
         assert isinstance(info, tuple)
         assert pkgutil.ModuleInfo._fields == ("module_finder", "name", "ispkg")
         assert info == (info.module_finder, "pkg", True)
+
+    def test_equality_and_hash_are_the_tuples_own(self) -> None:
+        info: Any = pkgutil.ModuleInfo(object(), "mod", False)  # type: ignore[arg-type]
+
+        assert pkgutil.ModuleInfo.__eq__ is tuple.__eq__
+        assert pkgutil.ModuleInfo.__hash__ is tuple.__hash__
+        assert hash(info) == hash(tuple(info))
+
+
+class CountingFinder:
+    """A stand-in finder that counts its `repr()` calls."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def __repr__(self) -> str:
+        self.calls += 1
+        return "<finder>"
+
+
+class TestModuleInfoProtocols:
+    """The `repr`, copy and replace rows | O(1) | O(1): three fields, shared.
+
+    Only pickling follows the finder into the listing it has cached, which
+    varying the directory's size before and after a lookup separates from the
+    `ModuleInfo` itself.
+    """
+
+    @staticmethod
+    def _info(root: pathlib.Path, modules: int) -> Any:
+        """The first `ModuleInfo` of a directory whose finder has cached nothing."""
+        root.mkdir()
+        for index in range(modules):
+            (root / f"m{index}.py").touch()
+        return next(pkgutil.iter_modules([str(root)]))
+
+    def test_repr_shows_each_field_and_formats_the_finder_once(self) -> None:
+        finder = CountingFinder()
+        info: Any = pkgutil.ModuleInfo(finder, "mod", False)  # type: ignore[arg-type]
+
+        assert repr(info) == "ModuleInfo(module_finder=<finder>, name='mod', ispkg=False)"
+        assert finder.calls == 1
+
+    def test_copying_goes_through_getnewargs_and_shares_the_fields(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        info: Any = pkgutil.ModuleInfo(*(object() for _ in range(3)))  # type: ignore[arg-type]
+        args = info.__getnewargs__()
+        assert type(args) is tuple
+        assert len(args) == 3
+        assert all(a is b for a, b in zip(args, info, strict=True))
+
+        calls: list[Any] = []
+        kind: Any = pkgutil.ModuleInfo
+        original = kind.__getnewargs__
+
+        def counting(self: Any) -> Any:
+            calls.append(self)
+            return original(self)
+
+        monkeypatch.setattr(kind, "__getnewargs__", counting)
+        copied = copy.copy(info)
+
+        assert len(calls) == 1
+        assert copied is not info
+        assert type(copied) is pkgutil.ModuleInfo
+        assert all(a is b for a, b in zip(copied, info, strict=True))
+
+    @pytest.mark.skipif(sys.version_info < (3, 13), reason="__replace__ is Python 3.13+")
+    def test_replace_shares_every_other_field(self) -> None:
+        replace: Any = vars(copy)["replace"]
+        info: Any = pkgutil.ModuleInfo(*(object() for _ in range(3)))  # type: ignore[arg-type]
+        for index, field in enumerate(info._fields):
+            changed = {field: object()}
+            expected = list(info)
+            expected[index] = changed[field]
+            for result in (replace(info, **changed), info.__replace__(**changed)):
+                assert type(result) is pkgutil.ModuleInfo
+                assert result is not info
+                assert all(a is b for a, b in zip(result, expected, strict=True))
+
+    def test_only_pickling_carries_the_listing_the_finder_cached(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        # Equal-length directory names, so the paths pickle to the same length.
+        infos = {n: self._info(tmp_path / f"{n:06}", n) for n in (2_000, 20_000)}
+        before = {n: len(pickle.dumps(info)) for n, info in infos.items()}
+        shown = {n: repr(info) for n, info in infos.items()}
+        for info in infos.values():
+            assert info.module_finder.find_spec("no_such_module") is None  # caches the listing
+
+        after = {n: len(pickle.dumps(info)) for n, info in infos.items()}
+
+        assert before[2_000] == before[20_000]
+        assert after[2_000] > before[2_000] * 5, f"{before} bytes before, {after} after"
+        assert after[20_000] > after[2_000] * 5, f"{after} bytes pickled"
+        for n, info in infos.items():
+            assert repr(info) == shown[n]
+            assert repr(str(tmp_path / f"{n:06}")) in shown[n]
+            assert copy.copy(info).module_finder is info.module_finder
+
+    @pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+    def test_an_unpickled_one_has_its_own_finder_and_is_not_equal(
+        self, tmp_path: pathlib.Path, protocol: int
+    ) -> None:
+        info = self._info(tmp_path / "root", 1)
+
+        loaded: Any = pickle.loads(pickle.dumps(info, protocol))
+
+        assert type(loaded) is pkgutil.ModuleInfo
+        assert loaded[1:] == info[1:] == ("m0", False)
+        finder: Any = loaded.module_finder
+        assert type(finder) is type(info.module_finder)
+        assert finder is not info.module_finder
+        assert finder.path == info.module_finder.path
+        assert loaded != info
+        assert copy.copy(info) == info
 
 
 class TestWalkPackagesImportsPackages:

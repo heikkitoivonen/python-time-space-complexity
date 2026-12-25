@@ -21,15 +21,17 @@ rows assume the cache is warm; an uncached lookup costs O(d).
 | `prop.fget`, `prop.fset`, `prop.fdel` | O(1) | O(1) | The stored function, or `None` |
 | `prop.__doc__` | O(1) | O(1) | `doc`, or the getter's docstring |
 | `prop.__name__` | O(1) | O(1) | Python 3.13+: the name it was bound to in a class body, else the getter's `__name__` |
+| `property.__set_name__(owner, name)` | O(1) | O(1) | Stores `name`; class creation calls it once for each name a class body binds to a property, never for one assigned to the class later. The `AttributeError` messages below name the property by the stored name; one with none stored is named by its getter's `__name__`, if it has one, on Python 3.13+, and goes unnamed otherwise |
+| `prop.name`, `property.__getattribute__(name)` | O(1) | O(1) | |
 
 ### Attribute Access
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `obj.attr` | O(1) | O(1) | Plus one call of the getter, on every access; without one, raises `AttributeError`; an instance `__dict__` entry of the same name is ignored |
-| `obj.attr = value` | O(1) | O(1) | Plus one call of the setter; without one, raises `AttributeError` and stores nothing |
-| `del obj.attr` | O(1) | O(1) | Plus one call of the deleter; without one, raises `AttributeError` |
-| `Class.attr` | O(1) | O(1) | Returns the property object itself and calls nothing |
+| `obj.attr`, `property.__get__(obj, type(obj))` | O(1) | O(1) | Plus one call of the getter, on every access; without one, raises `AttributeError` ("property 'attr' of 'Class' object has no getter"); an instance `__dict__` entry of the same name is ignored |
+| `obj.attr = value`, `property.__set__(obj, value)` | O(1) | O(1) | Plus one call of the setter; without one, raises `AttributeError` ("... has no setter") and stores nothing |
+| `del obj.attr`, `property.__delete__(obj)` | O(1) | O(1) | Plus one call of the deleter; without one, raises `AttributeError` ("... has no deleter") |
+| `Class.attr`, `property.__get__(None, Class)` | O(1) | O(1) | Returns the property object itself and calls nothing; `__get__(None)` with no owner raises `TypeError` |
 | `obj.attr` where a base class defines the property | O(1) | O(1) | The cached lookup does not grow with d |
 
 ## Defining Properties
@@ -177,6 +179,41 @@ box = Box()
 vars(box)["size"] = 7  # Bypasses the property
 assert box.size == 42  # The property still answers
 assert vars(box)["size"] == 7
+```
+
+### The Descriptor Protocol
+
+Reading, assigning and deleting the attribute call the property's `__get__()`, `__set__()` and
+`__delete__()`, each of which calls the getter, setter or deleter once, or raises `AttributeError`
+when the property has none. `__get__(None, Class)` returns the property itself. Class creation calls `__set_name__()` with the name the property is bound to,
+which the error messages report.
+
+```python
+class Meter:
+    def __init__(self):
+        self._reading = 0
+
+    @property
+    def reading(self):
+        return self._reading
+
+    @reading.setter
+    def reading(self, value):
+        self._reading = value
+
+prop = Meter.__dict__["reading"]
+meter = Meter()
+
+prop.__set__(meter, 5)                       # O(1) - the same as meter.reading = 5
+assert prop.__get__(meter, Meter) == 5       # O(1) - the same as meter.reading
+assert prop.__get__(None, Meter) is prop     # O(1) - the same as Meter.reading
+
+try:
+    prop.__delete__(meter)                   # No deleter
+except AttributeError as error:
+    assert str(error) == "property 'reading' of 'Meter' object has no deleter"
+else:
+    raise AssertionError("expected AttributeError")
 ```
 
 ### Inherited Properties

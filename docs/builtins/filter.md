@@ -19,9 +19,12 @@ function k is O(1).
 |-----------|------|-------|-------|
 | `filter(function, iterable)` | O(1) | O(1) | Calls `iter(iterable)` once and takes no items; `function` is not called yet, and a non-iterable raises `TypeError` here |
 | `filter(None, iterable)` | O(1) | O(1) | Keeps the truthy items; `filter(bool, iterable)` gives the same result |
-| `next()` on a filter object | O(s·k) | O(1) | s = items taken to reach the next kept item; when none is left, the whole rest of the input is taken before `StopIteration` |
+| `iter()` on a filter object, `filter.__iter__()` | O(1) | O(1) | Returns the filter object itself |
+| `next()` on a filter object, `filter.__next__()` | O(s·k) | O(1) | s = items taken to reach the next kept item; when none is left, the whole rest of the input is taken before `StopIteration` |
 | Iterating a filter object | O(n·k) | O(1) | Kept items are handed out one at a time, not accumulated |
 | `list(filter(function, iterable))` | O(n·k) | O(m) | Holds the m kept items |
+| Attribute lookup on a filter object, `filter.__getattribute__(name)` | O(1) | O(1) | |
+| `filter.__reduce__()` | O(1) | O(1) | Returns `(filter, (function, iterator))` holding the function and the underlying iterator themselves, not copies; see [Copying and Pickling](#copying-and-pickling) |
 
 ## Basic Usage
 
@@ -149,6 +152,40 @@ assert by_filter == by_listcomp == by_loop == [3, 4, 5]
 
 lazy = (x for x in numbers if x > 2)                     # O(1) - like filter()
 assert next(lazy) == 3
+```
+
+## Copying and Pickling
+
+`filter.__reduce__()` takes no item and copies nothing, so pickling a filter object or
+deep-copying it costs what pickling or copying its function and its underlying iterator costs.
+`copy.copy()` copies neither: the copy is a second filter on the same iterator, and each item goes
+to whichever of the two asks for it first. A filter pickles only when its function and its
+iterator both do, so one with a lambda function or over a generator does not.
+
+```python
+import copy
+import pickle
+
+source = iter([0, 1, 2, 3, 4, 5])
+kept = filter(None, source)
+
+assert kept.__reduce__() == (filter, (None, source))    # O(1) - the iterator itself
+
+shallow = copy.copy(kept)                    # O(1) - shares the iterator
+assert next(kept) == 1
+assert next(shallow) == 2                    # the copy resumes where kept stopped
+assert next(kept) == 3
+
+restored = pickle.loads(pickle.dumps(kept))  # pickles the list iterator, and its list
+assert list(restored) == [4, 5]
+assert list(kept) == [4, 5]                  # the original is not advanced
+
+try:
+    pickle.dumps(filter(lambda x: x > 0, [1, 2]))
+except pickle.PicklingError as exc:
+    assert "lambda" in str(exc)
+else:
+    raise AssertionError("a lambda function pickled")
 ```
 
 ## Common Patterns

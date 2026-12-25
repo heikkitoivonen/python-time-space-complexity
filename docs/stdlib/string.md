@@ -10,9 +10,10 @@ string again on every call.
 processed), `p` is its placeholders (replacement fields, or interpolations for a t-string), `u` is
 its distinct placeholder names, `k` is the characters in one field name, `v` is the characters all substituted values produce as text, and
 `w` is the characters one value produces. `a` is the arguments passed to a
-`templatelib.Template`. Mapping lookups and attribute access are O(1), and a `$` placeholder
-name counts as O(1) to copy or compare; producing a value's text (`str()`, `repr()`, `format()`)
-is priced by the characters it produces.
+`templatelib.Template`, `b` is the characters in the two strings that meet when two are added, and
+`r` is the characters in a `repr()`. Mapping lookups and attribute access are O(1), and a `$`
+placeholder name counts as O(1) to copy or compare; producing a value's text (`str()`, `repr()`,
+`format()`) is priced by the characters it produces.
 
 ## Complexity Reference
 
@@ -35,13 +36,14 @@ is priced by the characters it produces.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `string.Template(template)` | O(1) | O(1) | Stores the string; nothing is parsed until a method runs |
+| `class Sub(string.Template)`, `Template.__init_subclass__()` | O(d) | O(d) | d = characters in the subclass's pattern: the string it assigns to `pattern`, or one built from its `delimiter`, `idpattern` and `braceidpattern`. Compiled as the class statement runs, whether or not the class is ever used; the expressions that cost [`re.compile`](re.md) more than linear time cost it here too |
 | `Template.substitute(mapping={}, /, **kwds)` | O(n + v) | O(n + v) | Scans the whole template on every call; raises `KeyError` for a missing name and `ValueError` for a malformed placeholder; keywords take precedence over `mapping` |
 | `Template.safe_substitute(mapping={}, /, **kwds)` | O(n + v) | O(n + v) | Leaves missing and malformed placeholders in the result instead of raising |
 | `Template.is_valid()` | O(n) | O(1) | Python 3.11+; `False` if any placeholder is malformed |
 | `Template.get_identifiers()` | O(n + p·u) | O(u) | Python 3.11+; names in first-seen order, each checked against a list of the names already found |
 | `Template.template` | O(1) | O(1) | The string passed in; reassigning it changes what the next call scans |
 | `Template.delimiter`, `Template.idpattern`, `Template.braceidpattern`, `Template.flags` | O(1) | O(1) | Class attributes a subclass overrides; they are compiled into its `pattern` when the subclass is defined |
-| `Template.pattern` | O(1) | O(1) | The compiled regular expression, shared by every instance of the class; no call recompiles it |
+| `Template.pattern` | O(1) | O(1) | The compiled regular expression, shared by every instance of the class; no call recompiles it. On Python 3.14+ `Template`'s own is compiled on first use rather than with the module |
 
 ### Formatter
 
@@ -65,10 +67,17 @@ is priced by the characters it produces.
 | `string.templatelib.Template(*args)` | O(a) | O(a) | When strings and interpolations alternate, as a literal produces them; consecutive strings are joined one concatenation at a time, which is quadratic in the number of strings joined |
 | `templatelib.Template.strings`, `templatelib.Template.interpolations` | O(1) | O(1) | Tuples stored on the template, the same object on every access |
 | `templatelib.Template.values` | O(p) | O(p) | Built from the interpolations on every access |
-| Iterating a `templatelib.Template` | O(p) | O(1) | Strings and interpolations in order, empty strings skipped |
-| `templatelib.Template + templatelib.Template` | O(p) | O(p) | Copies both operands' parts into a new template, plus the characters of the two strings that meet; adding a `str` raises `TypeError` |
+| `iter(template)`, `templatelib.Template.__iter__()` | O(1) | O(1) | A new lazy iterator on every call |
+| Iterating a `templatelib.Template` | O(p) | O(1) | O(1) per step. Strings and interpolations in order, empty strings skipped |
+| `templatelib.Template + templatelib.Template`, `templatelib.Template.__add__(other)` | O(p + b) | O(p + b) | Builds a new template holding both operands' interpolations and strings, the last string of one joined to the first of the other; adding a `str` on either side raises `TypeError` |
+| `repr(template)`, `str(template)`, `templatelib.Template.__repr__()` | O(r) | O(r) | Shows the strings and interpolations, `repr()` of every value included; neither call renders the text |
+| `templatelib.Template.__reduce__()` | O(1) | O(1) | Holds the stored `strings` and `interpolations` tuples themselves; `copy.copy(template)` rebuilds a new template from them in O(p) |
+| `templatelib.Template[T]`, `templatelib.Template.__class_getitem__(T)` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
 | `string.templatelib.Interpolation(value, expression='', conversion=None, format_spec='')` | O(1) | O(1) | Stores its arguments |
 | `Interpolation.value`, `Interpolation.expression`, `Interpolation.conversion`, `Interpolation.format_spec` | O(1) | O(1) | Stored attributes |
+| `repr(interpolation)`, `Interpolation.__repr__()` | O(r) | O(r) | `repr()` of the value and of the three other attributes |
+| `Interpolation.__reduce__()` | O(1) | O(1) | `(Interpolation, (value, expression, conversion, format_spec))`, holding the value itself; pickling needs a value that pickles |
+| `Interpolation[T]`, `Interpolation.__class_getitem__(T)` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
 | `string.templatelib.convert(obj, /, conversion)` | O(w) | O(w) | `str()`, `repr()` or `ascii()` for `'s'`, `'r'`, `'a'`; `obj` unchanged for `None` |
 
 ## Character Constants
@@ -298,15 +307,16 @@ assert render(built) == 'x = 42'
 
 ### Combining Templates
 
-`+` builds a new template from both operands' parts, so it costs the size of the result, and it
-accepts only another template. Growing one template with `+=` in a loop therefore copies
-everything accumulated so far on each step. Collect the parts in a list and build the template once
-instead, alternating strings and interpolations so no strings need joining.
+`+` builds a new template from both operands' parts, so it costs the parts in the result plus the
+characters of the two strings that meet, and it accepts only another template. Growing one template
+with `+=` in a loop therefore copies everything accumulated so far on each step. Collect the parts
+in a list and build the template once instead, alternating strings and interpolations so no strings
+need joining.
 
 ```python
 from string.templatelib import Interpolation, Template
 
-greeting = t'Hi {"Ada"}' + t', from {"Bob"}'  # O(p)
+greeting = t'Hi {"Ada"}' + t', from {"Bob"}'  # O(p + b)
 assert greeting.strings == ('Hi ', ', from ', '')
 
 try:
@@ -321,6 +331,41 @@ for index in range(3):
     parts += [f'item {index}: ', Interpolation(index, 'index')]
 listing = Template(*parts)  # O(a) - once, not per item
 assert listing.values == (0, 1, 2)
+```
+
+### Comparing and Copying Templates
+
+Neither `Template` nor `Interpolation` defines `==`, so both compare and hash by identity: two
+evaluations of one literal are unequal, and a template holding an unhashable value is still
+hashable. Compare `strings` and the interpolations' attributes to compare contents. Pickling a
+template pickles every value it holds, so one value that refuses makes the template refuse too.
+
+```python
+import copy
+import pickle
+
+def contents(template):  # O(p)
+    fields = [
+        (field.value, field.expression, field.conversion, field.format_spec)
+        for field in template.interpolations
+    ]
+    return template.strings, fields
+
+price = 42
+first, second = t'cost {price}', t'cost {price}'
+
+assert first != second  # O(1) - identity
+assert contents(first) == contents(second)
+
+shown = "Template(strings=('cost ', ''), interpolations=(Interpolation(42, 'price', None, ''),))"
+assert repr(first) == str(first) == shown  # O(r) - the parts, not 'cost 42'
+
+copied = copy.copy(first)  # O(p) - a new template holding the same interpolations
+assert copied is not first
+assert copied.interpolations[0] is first.interpolations[0]
+
+restored = pickle.loads(pickle.dumps(first))
+assert contents(restored) == contents(first)
 ```
 
 ## Common Patterns
@@ -371,6 +416,7 @@ assert config == 'host = localhost\nport = 8080\nkeep = $UNSET\n'
 ## Version Notes
 
 - **Python 3.11+**: Added `Template.is_valid()` and `Template.get_identifiers()`
+- **Python 3.13.15+ and 3.14.7+**: A `Template` subclass may set `pattern` to an already compiled expression, which is kept as it is; earlier versions raise `ValueError`
 - **Python 3.14+**: Added `string.templatelib` and t-string literals
 - **Python 3.14+**: `Formatter` accepts `{.name}` and `{[index]}` in automatically numbered fields, as `str.format()` does; earlier versions raise `KeyError`
 

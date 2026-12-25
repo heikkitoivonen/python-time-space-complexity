@@ -8,8 +8,8 @@ made as you walk to them, and cache what they compute.
 
 `n` is the characters of source. For the table a method is called on, `s` is the names in it and
 `t` is its direct child tables. `b` is the blocks nested inside functions, and `f` is the names
-bound by the functions enclosing such a block. Hashing a name and comparing two names are treated
-as O(1).
+bound by the functions enclosing such a block. `k` is the characters of a table's name and
+filename, or of a symbol's name. Hashing a name and comparing two names are treated as O(1).
 
 ## Complexity Reference
 
@@ -31,6 +31,8 @@ as O(1).
 | `SymbolTable.lookup(name)` | O(t) first time, O(1) after | O(1) | The first lookup of a name scans every child table for ones bound to it, then caches the `Symbol` on this table object. `KeyError` for a name the table does not hold |
 | `SymbolTable.get_symbols()` | O(s·(1 + t)) first time, O(s) after | O(s) | One `lookup()` per name, so a table with many functions is quadratic on the first call; later calls reuse the cached symbols in a new list |
 | `SymbolTable.get_children()` | O(t) | O(t) | A new list on every call. A child keeps the same wrapper, and its caches, only while something still references it |
+| `repr(table)`, `SymbolTable.__repr__()` | O(k) | O(k) | A function's reads `<Function SymbolTable for f in app.py>`, the module's `<SymbolTable for module app.py>`; no symbol or child is listed |
+| `pickle.dumps(table)`, `copy.deepcopy(table)` | O(1) | O(1) | Raise `TypeError`: the compiler's own table cannot be pickled, so keep the source and build again |
 
 ### Function
 
@@ -56,12 +58,14 @@ as O(1).
 | `Symbol.is_cell()` | O(1) | O(1) | Python 3.15+. A scope test like `is_free()` |
 | `Symbol.is_namespace()`, `Symbol.get_namespaces()` | O(1) | O(1) | The child tables bound to the name, found by the `lookup()` that made the symbol; the same list is returned every time |
 | `Symbol.get_namespace()` | O(1) | O(1) | `ValueError` unless exactly one table is bound to the name |
+| `repr(symbol)`, `Symbol.__repr__()` | O(k) | O(k) | The name alone up to 3.12; from 3.13 its scope and flags follow, as in `<symbol 'os': LOCAL, DEF_IMPORT>` |
+| `pickle.dumps(symbol)` | O(k) | O(k) | `TypeError` for a symbol that is a namespace, because it holds its child tables; `copy.deepcopy()` refuses those too |
 
 ### SymbolTableType
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `symtable.SymbolTableType.MODULE`, `FUNCTION`, `CLASS`, `ANNOTATION`, `TYPE_ALIAS`, `TYPE_PARAMETERS`, `TYPE_VARIABLE` | O(1) | O(1) | Python 3.13+. A `StrEnum`, so each member compares equal to its string value |
+| `symtable.SymbolTableType.MODULE`, `FUNCTION`, `CLASS`, `ANNOTATION`, `TYPE_ALIAS`, `TYPE_PARAMETERS`, `TYPE_VARIABLE` | O(1) | O(1) | Python 3.13+. A `StrEnum`, so each member compares equal to its string value, and `str()` returns that value. [The `enum` page](enum.md) prices its other dunder methods |
 
 ## Building a Symbol Table
 
@@ -159,7 +163,9 @@ else:
 
 The caches live on the wrapper objects. `get_children()` hands back the same wrapper for a child
 only while something holds it, so a walk that drops the children and asks for them again starts
-their lookups from scratch.
+their lookups from scratch. Tables and symbols compare by identity, so a symbol kept from a dropped
+child is unequal to the one a later lookup makes. The tables and symbols of two `symtable()` calls
+on the same source are unequal too.
 
 ```python
 import symtable

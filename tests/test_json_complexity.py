@@ -88,6 +88,14 @@ Measurement scope:
   by identity, and carries the five attributes; a direct construction
   agrees, and one with a 100,000-character `msg` carries all of it in
   `str(error)`.
+* `JSONDecodeError.__reduce__()` returns the error's own `msg`, `doc` and
+  `pos` by identity, and neither it nor `pickle.dumps()` calls `count` or
+  `rfind` on the document. With `pos` fixed at 5,
+  a pickle grows by exactly the 900,000 characters added to an ASCII
+  document, and by the 900,000 added to `msg`. Unpickling at every protocol and
+  `copy.copy()` each repeat the one `count` and one `rfind` over
+  `[0, pos)`, replace a `lineno` overwritten after construction, and drop
+  `__notes__`; the copy keeps the document by identity.
 * `dump()` and exhausted `iterencode()` on twice `sys.getrecursionlimit()`
   nested dictionaries raise `RecursionError`; both accept 100 levels.
   The exact failure depth depends on the frames already active, so only
@@ -151,12 +159,14 @@ Not settled here:
 
 from __future__ import annotations
 
+import copy
 import io
 import json
 import json.encoder
 import math
 import os
 import pathlib
+import pickle
 import queue
 import random
 import re
@@ -851,6 +861,24 @@ class TestDecodingHooks:
         assert pairs_seen == [[("b", 1), ("a", 2)]]
         assert dict_calls == []
 
+    @pytest.mark.skipif(sys.version_info < (3, 15), reason="version: array_hook is 3.15+")
+    def test_array_hook_receives_each_finished_list_innermost_first(self) -> None:
+        calls: list[Any] = []
+
+        def hook(values: list[Any]) -> tuple[Any, ...]:
+            assert type(values) is list
+            calls.append(list(values))
+            return tuple(values)
+
+        text = '[[1, 2], [], {"a": [3]}]'
+        options: dict[str, Any] = {"array_hook": hook}
+        expected = ((1, 2), (), {"a": (3,)})
+
+        assert json.loads(text, **options) == expected
+        assert calls == [[1, 2], [], [3], [(1, 2), (), {"a": (3,)}]]
+        assert json.load(io.StringIO(text), **options) == expected
+        assert json.JSONDecoder(**options).decode(text) == expected
+
     def test_number_hooks_receive_the_literal_text(self) -> None:
         ints: list[str] = []
         floats: list[str] = []
@@ -980,6 +1008,73 @@ class TestDecodeErrorCostsItsPosition:
         error = json.JSONDecodeError(msg, "", 0)
 
         assert str(error) == msg + ": line 1 column 1 (char 0)"
+
+
+class TestDecodeErrorCarriesItsDocument:
+    """`JSONDecodeError.__reduce__()` | O(1) | O(1): hands over `msg`, `doc`
+    and `pos` themselves, so a pickle holds the whole document, and
+    unpickling or `copy.copy()` runs the constructor's scan again."""
+
+    def test_it_returns_the_errors_own_objects_without_a_scan(self) -> None:
+        doc = RecordingDoc("a\nb\ncd")
+        error = json.JSONDecodeError("bad", doc, 5)
+        RecordingDoc.calls = []
+
+        cls, args = error.__reduce__()
+
+        assert cls is json.JSONDecodeError
+        assert len(args) == 3
+        assert args[0] is error.msg
+        assert args[1] is doc
+        assert args[2] is error.pos
+        pickle.dumps(error)
+        assert RecordingDoc.calls == []
+
+    def test_a_pickle_holds_the_whole_document_and_message(self) -> None:
+        def size(msg_length: int, doc_length: int) -> int:
+            error = json.JSONDecodeError("m" * msg_length, "x" * doc_length, 5)
+            return len(pickle.dumps(error))
+
+        base = size(100_000, 100_000)
+
+        assert size(100_000, 1_000_000) - base == 900_000
+        assert size(1_000_000, 100_000) - base == 900_000
+
+    @pytest.mark.parametrize(
+        "duplicate",
+        [
+            pytest.param(copy.copy, id="copy"),
+            *(
+                pytest.param(
+                    lambda error, protocol=protocol: pickle.loads(pickle.dumps(error, protocol)),
+                    id=f"pickle-{protocol}",
+                )
+                for protocol in range(pickle.HIGHEST_PROTOCOL + 1)
+            ),
+        ],
+    )
+    def test_a_duplicate_is_built_by_the_constructor(
+        self, duplicate: Callable[[json.JSONDecodeError], json.JSONDecodeError]
+    ) -> None:
+        error = json.JSONDecodeError("bad", RecordingDoc("a\nb\ncd"), 5)
+        error.lineno = 99
+        error.add_note("while loading the settings")
+        RecordingDoc.calls = []
+
+        twin = duplicate(error)
+
+        assert twin is not error
+        assert RecordingDoc.calls == [("count", ("\n", 0, 5)), ("rfind", ("\n", 0, 5))]
+        assert (twin.msg, twin.doc, twin.pos) == ("bad", "a\nb\ncd", 5)
+        assert (twin.lineno, twin.colno) == (3, 2)
+        assert str(twin) == str(error)
+        assert not hasattr(twin, "__notes__")
+
+    def test_a_shallow_copy_shares_the_document(self) -> None:
+        doc = "".join(["[1, ", "oops]"])
+        error = json.JSONDecodeError("bad", doc, 4)
+
+        assert copy.copy(error).doc is doc
 
 
 class TestNestingIsBoundedByRecursion:

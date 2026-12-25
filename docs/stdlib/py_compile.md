@@ -22,7 +22,7 @@ priced at O(1).
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `py_compile.PycInvalidationMode` | O(1) | O(1) | Enum of the three modes below |
+| `py_compile.PycInvalidationMode` | O(1) | O(1) | Enum of the three modes below. [The `enum` page](enum.md) prices its dunder methods |
 | `PycInvalidationMode.TIMESTAMP` | O(1) | O(1) | Records the source's mtime and size; the default unless `SOURCE_DATE_EPOCH` is non-empty |
 | `PycInvalidationMode.CHECKED_HASH` | O(1) | O(1) | Records a hash of the source, checked when import loads the `.pyc`; hashing adds an O(n) pass, cheap next to compiling. The default when `SOURCE_DATE_EPOCH` is non-empty |
 | `PycInvalidationMode.UNCHECKED_HASH` | O(1) | O(1) | Records the hash; import does not check it by default |
@@ -31,7 +31,8 @@ priced at O(1).
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `py_compile.PyCompileError` | O(e) | O(e) | e = length of the error message, formatted once when the exception is constructed; `.msg`, `.file`, `.exc_type_name` and `.exc_value` are then O(1) attributes |
+| `py_compile.PyCompileError` | O(e) | O(e) | e = length of the file name and the default error message, which is formatted once when the exception is constructed, even if a `msg` argument replaces it; `.msg`, `.file`, `.exc_type_name` and `.exc_value` are then O(1) attributes. `copy.copy()` and `pickle.loads()` of one raise `AttributeError`, so pass `.msg` between processes |
+| `str(error)`, `PyCompileError.__str__()` | O(1) | O(1) | Returns `.msg` itself. The default message lays a `SyntaxError` out as at the end of a traceback; any other type, `IndentationError` included, reads `Sorry: <type>: <its text>` |
 
 ## Compiling Python Files
 

@@ -6,10 +6,22 @@ method resolution order (MRO), and store both on the class. The MRO is computed 
 created and kept as `__mro__`.
 
 `n` is the entries in the class namespace, `h` the classes in the resulting MRO,
-`len(C.__mro__)`, `b` the direct bases, and `s` the direct subclasses of a class. Attribute names are
-hashed in O(1), and a class's `__slots__` are treated as a few names. The bounds are for `type`
-itself: a custom metaclass, `__prepare__`, `__init_subclass__` or `__set_name__` adds whatever work
-its own code does.
+`len(C.__mro__)`, `b` the direct bases, `s` the direct subclasses of a class, and `t` the
+inheritance paths from a class down to its subclasses, direct and indirect: one per subclass under
+single inheritance, and one per route where multiple inheritance reaches a subclass along several.
+A class's namespace and its table of subclasses keep the slot of a deleted attribute, or of a
+subclass that was collected or given other bases, until the table is next resized, so s, t and the p
+of `type.__dir__()` count those slots too. Attribute names are hashed in O(1), storing a new one in a
+namespace is amortized O(1) as in a dict, a class's module and qualified names are treated as
+constant length, a metaclass's MRO as a few classes, and a class's `__slots__` as a few names. The
+bounds are for `type` itself: a custom metaclass, `__prepare__`, `__init_subclass__` or
+`__set_name__` adds whatever work its own code does. Recursion over a class's bases or subclasses is
+not counted in the Space column.
+
+`type`'s own methods are what every class gets as class-level behaviour: `repr(C)`, `C.attr` and
+`C.attr = value` run them. Called by name, the ones `object` also defines are reached through
+`type`, as in `type.__repr__(C)`, because `C.__repr__` finds `object.__repr__`, the method for C's
+instances.
 
 ## Complexity Reference
 
@@ -20,6 +32,9 @@ its own code does.
 | `type(obj)` | O(1) | O(1) | Returns the object's class itself; an overridden `__class__` attribute does not change it |
 | `type(name, bases, namespace)`, zero or one base | O(n + h) | O(n + h) | Copies the namespace, and stores a new MRO tuple of h classes on the class |
 | `type(name, bases, namespace)`, several bases | O(n + b²h²) worst case | O(n + h) | Adds the C3 merge that `type.mro()` performs |
+| `cls(*args, **kwargs)`, `type.__call__(*args, **kwargs)` | O(1) | O(1) | Plus what `cls.__new__` and `__init__` cost, when `__new__` returns an instance of `cls` itself, as the default does. `__init__` runs only when the result is an instance of `cls` or of a subclass, and it is the result's own class's `__init__`. A type that cannot be instantiated, such as `type(iter([]))`, raises `TypeError` |
+| `cls(*args, **kwargs)`, `__new__` returns an object of another class | O(h) | O(1) | h = the length of that class's MRO, scanned for `cls` to decide whether `__init__` runs; plus what `__new__` and any `__init__` cost |
+| `type.__prepare__(name, bases, **kwds)` | O(1) | O(1) | Returns a new empty dict for the class body to fill; keyword arguments are accepted and ignored |
 
 ### Method Resolution Order
 
@@ -35,7 +50,21 @@ its own code does.
 |-----------|------|-------|-------|
 | `C.__bases__`, `C.__base__`, `C.__name__`, `C.__qualname__` | O(1) | O(1) | Stored on the class |
 | `C.__dict__` | O(1) | O(1) | A read-only `mappingproxy` view of the namespace, not a copy |
-| `C.__subclasses__()` | O(s) | O(s) | A new list of the direct subclasses that are still alive |
+| `C.__subclasses__()`, `type.__subclasses__()` | O(s) | O(s) | A new list of the direct subclasses that are still alive |
+| `C.attr`, found or missing, `type.__getattribute__(name)` | O(1) | O(1) | Plus what a descriptor's `__get__` costs. One lookup along the metaclass's MRO and one along `C.__mro__`, cached per class and name as in [getattr()](getattr.md); uncached, both MROs are walked, O(h), and a first lookup may also visit each base link above the class, at most once, to enable the cache. A data descriptor on the metaclass, such as `__name__`, takes precedence over `C.__mro__`, which takes precedence over the metaclass's other attributes, so a metaclass method is visible on the class but not on its instances. A missing name raises `AttributeError`; a metaclass's `__getattr__` is then called by `C.attr`, not by `type.__getattribute__` |
+| `C.attr = value`, `del C.attr`, `type.__setattr__(name, value)`, `type.__delattr__(name)` | O(1 + t) | O(1) | Invalidates the attribute cache of the class and of each subclass whose cache is still valid, so the first assignment after the subclasses have been used costs the most. A data descriptor on the metaclass handles the assignment instead, at its own cost: `__name__` stores the name, while `__bases__` recomputes the MRO of the class and of every subclass. A built-in or other immutable type raises `TypeError`, as does a name that is not a `str`; deleting a missing attribute raises `AttributeError` |
+| `C.attr = value`, `del C.attr`, for a special method with a type slot, such as `__eq__` or `__len__` | O((1 + t)·m) | O(1) | m = the longest MRO among the class and its subclasses: on every assignment, the class and each subclass that inherits the method from it look the method up again along their MROs. A special method without a slot, such as `__enter__`, costs as a plain name does |
+| `type.__dir__()` | O(p) | O(n) | p = the class-dictionary entries merged, n = the names returned, unsorted. Merges the class's dictionary, then each base's following `__bases__`, not the MRO, so a base reached along several inheritance paths is merged once per path; metaclass attributes are not listed. [dir()](dir.md) sorts the result |
+| `sys.getsizeof(C)`, `type.__sizeof__()` | O(1) | O(1) | The class object and the key table its instances' `__dict__`s share, which a class whose instances have no `__dict__` does not have; the class `__dict__`, `__mro__` and methods are separate objects and are not counted. A built-in type reports the fixed size of a static type object |
+| `repr(C)`, `type.__repr__()` | O(1) | O(1) | `<class 'module.QualName'>`, with the module left out when it is `builtins`, as for built-in types |
+
+### Type Checks and Unions
+
+| Operation | Time | Space | Notes |
+|-----------|------|-------|-------|
+| `type.__instancecheck__(instance)` | O(h) | O(1) | h = `len(type(instance).__mro__)`, plus on a miss the MRO length of the class `instance.__class__` names, and what reading `instance.__class__` costs. O(1) when `type(instance)` is exactly the class; otherwise scans that MRO, and on a miss reads `instance.__class__` and, when it names another class, scans that class's MRO too. [isinstance()](isinstance.md) makes the same check without calling it when the metaclass is exactly `type` |
+| `type.__subclasscheck__(subclass)` | O(h) | O(1) | For a class `subclass`: h = `len(subclass.__mro__)`, scanned for the class until a match. An object that is not a class and has no `__bases__` tuple, such as an `int`, raises `TypeError`; [issubclass()](issubclass.md) makes the same check without calling it when the metaclass is exactly `type` |
+| `C \| other`, `other \| C`, `type.__or__(other)`, `type.__ror__(other)` | O(k) | O(k) | k = the members of both operands, 1 for a class and the member count for a union, for members that are classes or `None`. Returns a new `types.UnionType` with duplicates dropped, or the class itself when both operands are the same class, as in `int \| int`. An operand such as a `str` gives `NotImplemented`, and `\|` then raises `TypeError` |
 
 ## Getting an Object's Type
 
@@ -205,6 +234,114 @@ else:
 assert Base.__subclasses__() == [Left, Right]  # O(s) - Far is not direct
 ```
 
+## Class-Level Behaviour
+
+### Calling a Class
+
+`C(...)` runs `type.__call__`, which calls `__new__` and then, when the result is an instance of
+the class, `__init__`. A `__new__` that returns some other object skips `__init__`.
+
+```python
+calls = []
+
+class Point:
+    def __new__(cls, x):
+        calls.append("__new__")
+        return super().__new__(cls)
+
+    def __init__(self, x):
+        calls.append("__init__")
+        self.x = x
+
+class Lookup:
+    def __new__(cls, key):
+        return key  # Not a Lookup instance
+
+    def __init__(self, key):
+        raise AssertionError("not called")
+
+point = Point(3)  # type.__call__: __new__, then __init__
+assert calls == ["__new__", "__init__"]
+assert Lookup("key") == "key"  # __init__ is skipped
+```
+
+### Looking Up Class Attributes
+
+After the metaclass's data descriptors, such as `__name__`, `C.attr` searches the class's MRO and
+then the metaclass's other attributes, so a metaclass attribute is visible on the class but not on
+its instances. Because `C.__mro__` comes before the metaclass's methods, `C.__repr__` is the method
+for C's instances; `repr(C)` and `type.__repr__(C)` run the class-level one.
+
+```python
+class Meta(type):
+    greeting = "from the metaclass"
+
+class Widget(metaclass=Meta):
+    size = 10
+
+assert Widget.size == 10                        # O(1) - found on Widget's MRO
+assert Widget.greeting == "from the metaclass"  # Then the metaclass
+assert not hasattr(Widget(), "greeting")        # Instances do not see it
+
+assert repr(Widget) == type.__repr__(Widget)    # <class '__main__.Widget'>
+try:
+    Widget.__repr__()                           # object.__repr__, which needs an instance
+except TypeError:
+    pass
+else:
+    raise AssertionError("expected TypeError")
+```
+
+### Assigning to a Class
+
+Assigning to or deleting a class attribute invalidates the cached lookups of the class and its
+subclasses, so they see the change at once. Built-in types refuse it.
+
+```python
+class Base:
+    limit = 10
+
+class Child(Base):
+    pass
+
+assert Child.limit == 10
+Base.limit = 20                 # O(1 + t) - invalidates Child's cached lookup
+assert Child.limit == 20
+
+del Base.limit
+assert not hasattr(Child, "limit")
+
+try:
+    int.limit = 1
+except TypeError as error:
+    assert "immutable type" in str(error)
+else:
+    raise AssertionError("expected TypeError")
+```
+
+### Unions
+
+`X | Y` on classes builds a `types.UnionType` from the members of both operands, dropping
+duplicates; `None | X` reaches `type.__ror__`.
+
+```python
+import types
+
+number = int | float                     # O(k) - a new union
+assert isinstance(number, types.UnionType)
+assert number.__args__ == (int, float)
+assert (float | number).__args__ == (float, int)  # Duplicates are dropped
+assert int | int is int
+assert (None | int).__args__ == (type(None), int)
+
+try:
+    int | "float"
+except TypeError:
+    pass
+else:
+    raise AssertionError("expected TypeError")
+```
+
 ## Performance Best Practices
 
 ✅ **Do**:
@@ -217,6 +354,9 @@ assert Base.__subclasses__() == [Left, Right]  # O(s) - Far is not direct
 
 - Creating a class per call or per object: each costs at least O(n + h) and keeps its own MRO tuple
 - Relying on `obj.__class__` when the real class matters; `type(obj)` cannot be overridden
+- Assigning to a class with many subclasses on a hot path: each assignment invalidates their cached
+  lookups, and a special method with a type slot is looked up again on every subclass that inherits
+  it
 
 ## Related Functions
 

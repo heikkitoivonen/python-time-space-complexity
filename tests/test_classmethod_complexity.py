@@ -18,7 +18,9 @@ Measurement scope:
 * binding: `Cls.method is not Cls.method`, `__self__` is the class when read
   through the class and through an instance, an instance attribute of the same
   name shadows the classmethod, and a staticmethod reads back as the same
-  function each time;
+  function each time. `classmethod.__get__()` called with an instance binds
+  its type and with an owner binds the owner, and a classmethod subclass's
+  `__get__` runs once per attribute read through the class or an instance;
 * inheritance: a classmethod defined on a base and called on a subclass
   receives the subclass, and a staticmethod factory naming its class does not;
 * cached lookup: reading a classmethod defined at the root of a 1,000-class
@@ -38,13 +40,33 @@ Measurement scope:
   value on 3.11 and 3.12 and as a bound method on 3.13+, run on 3.11 to
   3.14;
 * copied attributes and `__wrapped__`;
+* `repr()` of a classmethod is `<classmethod(...)>` around the wrapped
+  callable's repr, which it calls once: a 100,000-character wrapped repr
+  comes back whole inside it, and wrapping a precomputed 1,000,000-character
+  repr traces a peak of at least 1,000,000 bytes, the lower bound of the
+  row's O(r) space; the upper bound is read from source, below;
+* `classmethod[int]` and `classmethod.__class_getitem__(int)` are equal
+  `types.GenericAlias` objects whose origin is `classmethod` on 3.14+, and a
+  tuple argument is kept as the alias's `__args__` by identity, not copied;
+  before 3.14 subscripting raises `TypeError`;
+* each dunder the audit gates on `builtins.classmethod` is documented on the
+  page only through its own `classmethod.__x__(` mention;
 * every fenced block runs in a subprocess; the blocks assert their own results.
 
 Not settled here:
 
 * O(1) for applying the decorator and for calling the bound method: cm_init
   copies four attributes and the call prepends one argument, neither of which
-  depends on the function. That is read from source, not measured.
+  depends on the function. That is read from source, not measured. So is
+  O(1) for `classmethod.__get__()` on a function beyond the lookup that
+  reaches it: on 3.13+ cm_descr_get makes one PyMethod_New call, and on 3.11
+  and 3.12 it first defers to the wrapped object's `__get__`, which for a
+  function also builds one method. The O(r) time and the upper bound of the
+  O(r) space of `classmethod.__repr__()` follow from cm_repr formatting one
+  `%R` into a string of r characters plus its fixed text, and
+  `classmethod.__class_getitem__()` stores its argument in a new alias
+  (Py_GenericAlias in Objects/genericaliasobject.c, v3.14.11); neither is
+  timed.
 * O(d) space for the first lookup after a change: assign_version_tag recurses
   through the bases to give each invalidated one a new tag, so modifying the
   root of a chain costs C stack proportional to d. Read from source; the
@@ -65,10 +87,14 @@ import subprocess
 import sys
 import textwrap
 import time
+import tracemalloc
+import types
 from collections.abc import Callable
 from typing import Any
 
 import pytest
+
+from scripts import audit_documentation as audit
 
 PAGE = pathlib.Path(__file__).parent.parent / "docs" / "builtins" / "classmethod.md"
 EXPECTED_BLOCKS = 8
@@ -156,6 +182,42 @@ class TestBindingTheClass:
 
         assert type(Example.__dict__["info"]) is classmethod
         assert Example.__dict__["info"] is Example.__dict__["info"]
+
+    def test_get_binds_the_owner_or_the_instance_s_type(self) -> None:
+        class Example:
+            @classmethod
+            def info(cls) -> str:
+                return cls.__name__
+
+        class Child(Example):
+            pass
+
+        descriptor = Example.__dict__["info"]
+        obj = Child()
+
+        assert descriptor.__get__(obj).__self__ is Child
+        assert descriptor.__get__(None, Child).__self__ is Child
+        assert descriptor.__get__(obj, Example).__self__ is Example
+        assert descriptor.__get__(obj) == obj.info
+        assert descriptor.__get__(obj) is not descriptor.__get__(obj)
+
+    def test_reading_the_attribute_calls_get_once(self) -> None:
+        calls: list[object] = []
+
+        class Counting(classmethod):
+            def __get__(self, instance: object, owner: type | None = None) -> Any:
+                calls.append(owner)
+                return super().__get__(instance, owner)
+
+        class Example:
+            @Counting
+            def info(cls: Any) -> str:
+                return cls.__name__
+
+        assert Example.info() == "Example"
+        assert calls == [Example]
+        assert Example().info() == "Example"
+        assert calls == [Example, Example]
 
     def test_a_staticmethod_reads_back_as_the_same_function(self) -> None:
         class Both:
@@ -304,6 +366,97 @@ class TestVersionNotes:
         assert wrapped.__qualname__ == make.__qualname__  # type: ignore[attr-defined]
         assert wrapped.__module__ == make.__module__
         assert wrapped.__doc__ == "Docstring."
+
+
+class TestReprEmbedsTheWrappedCallable:
+    """`repr(classmethod(func))`, `classmethod.__repr__()` | O(r) | O(r),
+    r = characters in the wrapped callable's `repr()`, which the text embeds,
+    plus the cost of that call."""
+
+    def test_the_text_wraps_the_callable_s_repr(self) -> None:
+        def make(cls: type) -> type:
+            return cls
+
+        assert repr(classmethod(make)) == f"<classmethod({make!r})>"
+
+    def test_it_calls_the_wrapped_repr_once_and_keeps_it_whole(self) -> None:
+        calls: list[None] = []
+
+        class Long:
+            def __call__(self, cls: type) -> None:
+                pass
+
+            def __repr__(self) -> str:
+                calls.append(None)
+                return "x" * 100_000
+
+        text = repr(classmethod(Long()))
+
+        assert calls == [None]
+        assert text == "<classmethod(" + "x" * 100_000 + ")>"
+
+    def test_it_allocates_the_wrapped_repr_s_length(self) -> None:
+        precomputed = "x" * 1_000_000
+
+        class Long:
+            def __call__(self, cls: type) -> None:
+                pass
+
+            def __repr__(self) -> str:
+                return precomputed
+
+        wrapped = classmethod(Long())
+        assert not tracemalloc.is_tracing(), "an earlier peak would count"
+        tracemalloc.start()
+        try:
+            text = repr(wrapped)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        assert len(text) == len(precomputed) + len("<classmethod()>")
+        assert peak >= len(precomputed), f"repr() peaked at {peak} bytes"
+
+
+class TestSubscriptingTheClass:
+    """`classmethod[T]`, `classmethod.__class_getitem__(item)` | O(1) | O(1) |
+    Python 3.14+; a `types.GenericAlias`."""
+
+    @pytest.mark.skipif(sys.version_info < (3, 14), reason="added in 3.14")
+    def test_it_is_a_generic_alias_that_keeps_its_arguments(self) -> None:
+        args = tuple(range(2_000, 4_000))
+        subscript: Any = classmethod
+
+        alias = subscript[int]
+        wide = subscript[args]
+
+        assert isinstance(alias, types.GenericAlias)
+        assert alias.__origin__ is classmethod
+        assert alias.__args__ == (int,)
+        assert classmethod.__class_getitem__(int) == alias  # type: ignore[attr-defined]
+        assert wide.__args__ is args, "the arguments were copied"
+
+    @pytest.mark.skipif(sys.version_info >= (3, 14), reason="subscriptable from 3.14")
+    def test_it_raises_before_3_14(self) -> None:
+        subscript: Any = classmethod
+
+        assert not hasattr(classmethod, "__class_getitem__")
+        with pytest.raises(TypeError, match="not subscriptable"):
+            subscript[int]
+
+
+@pytest.mark.parametrize("dunder", sorted(audit.audited_dunders(classmethod)))
+def test_the_page_covers_each_dunder_only_through_its_own_mention(dunder: str) -> None:
+    name = f"builtins.classmethod.{dunder}"
+    text = PAGE.read_text(encoding="utf-8")
+    removed = text.replace(f"`classmethod.{dunder}(", "`removed(")
+
+    assert removed != text, f"classmethod.{dunder}() is not on the classmethod page"
+    assert audit.documents_name(text, "builtins", name, dedicated=True)
+    assert not audit.documents_name(removed, "builtins", name, dedicated=True)
+    # Another class's dunder does not stand in for it, while a bare one does.
+    assert not audit.documents_name(f"`staticmethod.{dunder}()`", "builtins", name, dedicated=True)
+    assert audit.documents_name(f"`{dunder}()`", "builtins", name, dedicated=True)
 
 
 def _blocks() -> list[tuple[int, str]]:

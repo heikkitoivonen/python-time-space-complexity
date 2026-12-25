@@ -25,8 +25,11 @@ A regular expression search is priced as linear in the text it searches.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `telnetlib.Telnet(host=None, port=0[, timeout])` | O(1) | O(1) | Unconnected without `host`; with one, calls `open()` before returning. `timeout` is the socket's timeout for every blocking call |
-| `Telnet.open(host, port=0[, timeout])` | O(1) | O(1) | Connects with `socket.create_connection()`; port 0 means 23 |
-| `Telnet.close()` | O(1) | O(1) | Closes the socket. A `with` block calls it on exit, and so does garbage collection |
+| `Telnet.open(host, port=0[, timeout])` | O(1) | O(1) | Connects with `socket.create_connection()`; port 0 means 23. Connects a closed object again; text still in the cooked queue from the old connection is read first |
+| `Telnet.close()` | O(1) | O(1) | Closes the socket and sends nothing first. Text already in the cooked queue can still be read with `read_very_lazy()` |
+| `with tn`, `Telnet.__enter__()` | O(1) | O(1) | Returns the `Telnet` itself and connects nothing; without a host it is not connected until `open()` |
+| Leaving the `with` block, `Telnet.__exit__(*args)` | O(1) | O(1) | Calls `close()`, also when the block raises, and lets the exception propagate |
+| Dropping the last reference, `Telnet.__del__()` | O(1) | O(1) | Calls `close()`, so a connection left open gives no `ResourceWarning`; a socket kept from `get_socket()` is closed too |
 | `Telnet.write(buffer)` | O(m) | O(1), O(m) with a 255 byte | Takes bytes; a `str` raises `TypeError`. Doubles each 255 (`IAC`) byte, copying the buffer only when it holds one, and blocks until `sendall()` has sent it all |
 | `Telnet.get_socket()`, `Telnet.fileno()` | O(1) | O(1) | The socket and its descriptor; `fileno()` lets a `Telnet` be registered with `selectors` |
 | `Telnet.sock` | O(1) | O(1) | The socket; `None` before `open()` and after `close()` |

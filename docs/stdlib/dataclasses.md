@@ -3,8 +3,8 @@
 The `dataclasses` decorator reads a class's annotations, writes the methods a data-holding class
 needs — `__init__`, `__repr__`, `__eq__` and optionally ordering and hashing — as Python source,
 compiles them, and attaches them to the class. That work happens once, when the class statement
-runs; after it, an instance is an ordinary object, and the generated `__init__`, `__repr__`,
-comparisons and `__hash__` each cost O(n) in its fields.
+runs; after it, an instance is an ordinary object, and the generated `__init__` called with
+positional arguments, `__repr__`, comparisons and `__hash__` each cost O(n) in its fields.
 
 `asdict()` and `astuple()` are the exception. They walk everything an instance reaches and copy
 it, so their cost follows the whole structure rather than the class.
@@ -12,9 +12,10 @@ it, so their cost follows the whole structure rather than the class.
 `n` is the fields of one class, inherited fields included, and `N` is the values `asdict()` or
 `astuple()` visits: every field, container element and dictionary key under the instance, with a
 value reached by two paths counted twice. Each field's own `==`, `<`, `hash()` and `repr()`, a
-`default_factory`, `__post_init__`, a `dict_factory` or `tuple_factory`, and the `copy.deepcopy()`
-of a value `asdict()` does not recurse into are priced at O(1). The bounds assume a hierarchy a few
-dataclasses deep: decorating a class also reads the field table of every dataclass base.
+`default_factory`, `__post_init__`, a `dict_factory` or `tuple_factory`, a descriptor default's
+own `__set_name__`, and the `copy.deepcopy()` of a value `asdict()` does not recurse into are
+priced at O(1). The bounds assume a hierarchy a few dataclasses deep: decorating a class also
+reads the field table of every dataclass base.
 
 ## Complexity Reference
 
@@ -30,13 +31,16 @@ dataclasses deep: decorating a class also reads the field table of every datacla
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| Generated `__init__(...)` | O(n) | O(n) | Assigns the fields; `slots=True` stores them more compactly at the same bound |
+| `cls(...)`, generated `__init__()` | O(n), or O(n·k) with k keyword arguments | O(n) | Assigns the fields; each keyword argument is matched by a scan of the parameter names; `slots=True` stores the fields more compactly at the same bound |
 | Attribute access on an instance | O(1) | O(1) | An instance `__dict__` lookup, or a slot descriptor with `slots=True` |
-| Generated `__repr__()` | O(n) | O(n) | Formats every field with `repr=True`, the default, into one string |
-| Generated `__eq__(other)` | O(n) | O(n), O(1) from 3.13 | Before 3.13 it builds a tuple of each side's fields; from 3.13 it compares field by field |
-| Generated `__lt__`, `__le__`, `__gt__`, `__ge__` | O(n) | O(n) | With `order=True`; each builds a tuple of each side's fields on every version |
-| Generated `__hash__()` | O(n) | O(n) | Hashes a tuple of the fields; generated for `eq=True, frozen=True` or `unsafe_hash=True`, while `eq=True` alone sets `__hash__` to `None` unless the class defines one |
-| Generated `__setattr__`, `__delattr__` | O(1) | O(1) | With `frozen=True`; raise `FrozenInstanceError` on an instance of the decorated class |
+| `repr(obj)`, generated `__repr__()` | O(n) | O(n) | Formats every field with `repr=True`, the default, into one string |
+| `a == b`, generated `__eq__()` | O(n) | O(n), O(1) from 3.13 | Before 3.13 it builds a tuple of each side's fields; from 3.13 it compares field by field |
+| `a < b`, `a <= b`, `a > b`, `a >= b`, generated `__lt__()`, `__le__()`, `__gt__()`, `__ge__()` | O(n) | O(n) | With `order=True`; each builds a tuple of each side's fields on every version |
+| `hash(obj)`, generated `__hash__()` | O(n) | O(n) | Hashes a tuple of the fields; generated for `eq=True, frozen=True` or `unsafe_hash=True`, while `eq=True` alone sets `__hash__` to `None` unless the class defines one |
+| `obj.x = value`, `del obj.x`, generated `__setattr__()`, `__delattr__()` | O(1), O(n) on 3.11 with `slots=True` | O(1) | With `frozen=True`; raise `FrozenInstanceError` on an instance of the decorated class |
+| `copy.copy(obj)`, generated `__getstate__()`, `__setstate__(state)` | O(n) | O(n) | With `frozen=True` and `slots=True`; the state is a list of the field values, which `pickle` uses too |
+| `copy.replace(obj, **changes)`, generated `__replace__(**changes)` | O(n²) | O(n) | Python 3.13+; the same work as `dataclasses.replace()` |
+| `case cls(x, y)` in a `match`, generated `__match_args__` | O(1) | O(1) | Unless `match_args=False`, a tuple of the positional `__init__` field names, built by the decorator; keyword-only fields are left out |
 
 ### Field
 
@@ -46,6 +50,9 @@ dataclasses deep: decorating a class also reads the field table of every datacla
 | `Field.name`, `Field.type`, `Field.default`, `Field.default_factory`, `Field.init`, `Field.repr`, `Field.hash`, `Field.compare`, `Field.kw_only` | O(1) | O(1) | Plain attributes recorded when the class is decorated |
 | `Field.metadata` | O(1) | O(1) | A read-only view of the mapping passed to `field()`, not a copy |
 | `Field.doc` | O(1) | O(1) | Python 3.14+ |
+| `repr(a_field)`, `Field.__repr__()` | O(r) | O(r) | r = length of the result, which formats every attribute, including the `repr()` of `type`, `default`, `default_factory` and `metadata` |
+| A `field()` in a class body, `Field.__set_name__(owner, name)` | O(1) | O(1) | Called once as the class is created; passes the call on to a default whose class defines `__set_name__`, so a descriptor default learns its name |
+| `dataclasses.Field[T]`, `Field.__class_getitem__(params)` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
 
 ### Module functions
 
@@ -54,14 +61,15 @@ dataclasses deep: decorating a class also reads the field table of every datacla
 | `dataclasses.fields(class_or_instance)` | O(n) | O(n) | Builds the tuple on every call, nothing is cached; `InitVar` and `ClassVar` pseudo-fields are left out |
 | `dataclasses.asdict(obj, *, dict_factory=dict)` | O(N) | O(N) | Recurses into dataclasses, lists, tuples and dicts and deep-copies anything else |
 | `dataclasses.astuple(obj, *, tuple_factory=tuple)` | O(N) | O(N) | The same walk, into tuples |
-| `dataclasses.replace(obj, /, **changes)` | O(n) | O(n) | Calls `__init__`, and so `__post_init__`; an `init=False` field in `changes` raises |
+| `dataclasses.replace(obj, /, **changes)` | O(n²) | O(n) | Calls `__init__` with every init field by keyword, and so `__post_init__`; an `init=False` field in `changes` raises |
 | `dataclasses.is_dataclass(obj)` | O(1) | O(1) | True for a dataclass and for its instances |
 
 ### Markers, constants and exceptions
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `dataclasses.InitVar[T]`, `InitVar.type` | O(1) | O(1) | A parameter that reaches `__post_init__` and is not stored; `.type` is `T` |
+| `dataclasses.InitVar[T]`, `InitVar.__class_getitem__(type)`, `InitVar.type` | O(1) | O(1) | A parameter that reaches `__post_init__` and is not stored; the subscription returns an `InitVar` instance, not a `types.GenericAlias`, and `.type` is `T` |
+| `repr(InitVar[T])`, `InitVar.__repr__()` | O(r) | O(r) | r = length of the result: a class's `__name__`, or `repr(T)` for anything else, such as `list[int]` |
 | `dataclasses.KW_ONLY` | O(1) | O(1) | A marker in the field order; fields after it default to keyword-only |
 | `dataclasses.MISSING` | O(1) | O(1) | The sentinel for "no default", distinct from `None` |
 | `dataclasses.FrozenInstanceError` | O(1) | O(1) | An `AttributeError`, raised by a frozen instance's `__setattr__` and `__delattr__` |
@@ -213,7 +221,7 @@ class Measurement:
 first = Measurement(3)
 assert (first.value, first.scaled) == (3, 6)
 
-assert replace(first, value=4).scaled == 8  # O(n), and __post_init__ again
+assert replace(first, value=4).scaled == 8  # O(n²), and __post_init__ again
 
 # A field __init__ does not accept is refused:
 # ValueError before Python 3.13, TypeError from 3.13
@@ -403,9 +411,12 @@ else:
 - **Python 3.10+**: `KW_ONLY`, and `kw_only`, `match_args` and `slots` on the decorator
 - **Python 3.11+**: a default whose class sets `__hash__` to `None` is rejected, not only
   `list`, `dict` and `set`
+- **Python 3.12+**: the generated `__setattr__` and `__delattr__` of a frozen `slots=True` class
+  drop from O(n) to O(1)
 - **Python 3.13+**: the generated `__eq__` compares field by field instead of building two
   tuples, so its space drops from O(n) to O(1); `replace()` raises `TypeError` rather than
-  `ValueError` for an `init=False` field; `copy.replace()` accepts a dataclass instance
+  `ValueError` for an `init=False` field; `copy.replace()` accepts a dataclass instance through
+  a generated `__replace__()`
 
 ## Related Modules
 

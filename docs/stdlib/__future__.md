@@ -47,6 +47,7 @@ is O(1).
 | `_Feature.optional`, `_Feature.getOptionalRelease()` | O(1) | O(1) | The release that first accepted the import, a 5-tuple shaped like `sys.version_info`; the method returns the attribute itself |
 | `_Feature.mandatory`, `_Feature.getMandatoryRelease()` | O(1) | O(1) | The release the feature became the default, or `None` when that is undetermined, as it is for `annotations` |
 | `_Feature.compiler_flag` | O(1) | O(1) | The bit to pass as `compile(..., flags=...)` to turn the feature on in dynamically compiled code |
+| `repr(feature)`, `_Feature.__repr__()` | O(1) | O(1) | `_Feature(optional, mandatory, compiler_flag)`, formatted from the three fixed-size values |
 
 ## Postponed Annotations
 

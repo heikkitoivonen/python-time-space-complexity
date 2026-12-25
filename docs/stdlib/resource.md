@@ -5,8 +5,9 @@ is Unix only: it does not exist on Windows or WASI, and which limits and counter
 depends on the platform. The module keeps no state of its own: every call reads the current
 value.
 
-Almost everything here is constant time. The one size variable is `t`, the threads in the calling
-process: on Linux, `getrusage(RUSAGE_SELF)` sums the counters of every thread.
+Almost everything here is constant time. The one size variable is `t`, the threads in the process a
+call acts on: on Linux, `getrusage(RUSAGE_SELF)` sums the counters of every thread, and setting a
+finite CPU-time limit while the process's CPU timer is idle reads every thread's CPU time.
 
 ## Complexity Reference
 
@@ -33,8 +34,8 @@ process: on Linux, `getrusage(RUSAGE_SELF)` sums the counters of every thread.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `resource.getrlimit(resource)` | O(1) | O(1) | Returns `(soft, hard)`; an unknown resource raises `ValueError` |
-| `resource.setrlimit(resource, limits)` | O(1) | O(1) | `limits` is `(soft, hard)`; a soft limit above the hard one, or raising the hard limit without privilege, raises `ValueError` |
-| `resource.prlimit(pid, resource[, limits])` | O(1) | O(1) | Linux only; reads, or sets and returns the previous, limits of process `pid` (0 is the caller) |
+| `resource.setrlimit(resource, limits)` | O(1); O(t) for `RLIMIT_CPU` | O(1) | `limits` is `(soft, hard)`; a soft limit above the hard one, or raising the hard limit without privilege, raises `ValueError`. On Linux, a finite soft `RLIMIT_CPU` starts the process's CPU timer if it is idle, which reads every thread's CPU time once; while the timer runs, changing the limit is O(1) |
+| `resource.prlimit(pid, resource[, limits])` | O(1); O(t) to set `RLIMIT_CPU` | O(1) | Linux only; reads, or sets and returns the previous, limits of process `pid` (0 is the caller). Setting `RLIMIT_CPU` costs what it does in `setrlimit()`, with t the threads of process `pid` |
 | `resource.RLIM_INFINITY` | O(1) | O(1) | The value of an unlimited soft or hard limit |
 | `resource.RLIMIT_CPU`, `resource.RLIMIT_FSIZE`, `resource.RLIMIT_NOFILE`, `resource.RLIMIT_AS` and the other `RLIMIT_*` names | O(1) | O(1) | Integer resource numbers; a name the platform lacks is not an attribute |
 
@@ -43,7 +44,7 @@ process: on Linux, `getrusage(RUSAGE_SELF)` sums the counters of every thread.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `resource.getpagesize()` | O(1) | O(1) | Bytes in one system page |
-| `resource.error` | O(1) | O(1) | A deprecated alias of `OSError` |
+| `resource.error` | O(1) | O(1) | A deprecated alias of `OSError`, which the [exceptions](../builtins/exceptions.md) page prices |
 
 ## Measuring Usage
 

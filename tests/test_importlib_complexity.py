@@ -77,6 +77,47 @@ Measurement scope:
   finder answers iteration, `len()` and `in` without calling it, calls it
   once after `sys.path` grows however often it is then iterated, and once
   more after `importlib.invalidate_caches()`.
+  Each of `iter()`, `len()`, `[index]` and `in` asks for the parent path
+  once; assignment and `repr()` never do, so after `sys.path` grows `repr()`
+  still shows the stored entries, and the next read replaces an assigned
+  one. `iter()` of a path three namespace packages deep asks once at each
+  level; `in` compares with all 500 stored entries on a miss. Before 3.14
+  `tuple()` also takes the length of what it copies, so each level read
+  its parent twice, 2^depth reads of `sys.path`; the class was private
+  then and the page does not price it. `[0]` over a `sys.path` of 1,000 and
+  100,000 entries costs more than 10x in a timing test and `repr()` under
+  5x. Growing `sys.path` recomputes a namespace package's `__path__` without
+  calling a meta path finder.
+* Two `find_spec()` calls for one unloaded module or regular package give equal
+  specs with equal, distinct loaders; for a namespace package they give
+  unequal specs over the same portions. Comparing two specs with 10 and
+  1,000 search locations calls the locations' `__eq__` 10 and 1,000 times,
+  and `repr()` contains each; a different `loader_state` alone leaves specs
+  equal and any other attribute does not; `hash()` of a spec raises
+  `TypeError`. The
+  three file loaders, and an `importlib.abc.FileLoader` subclass, compare
+  unequal once one has an extra attribute and still hash alike; the three
+  also differ from a subclass instance.
+* From 3.12 `__subclasshook__` on `Traversable`, `PackageMetadata` and
+  `SimplePath`, over MROs 10 and 200 classes deep with every member at the
+  far end, reads each class's dictionary once per member and the defining
+  class's twice, counted by a metaclass property. Over the same depths it
+  adds an empty `__annotations__` to each of the 10 and 200 classes lacking
+  the members on 3.12 and 3.13, and no name to any class from 3.14; an
+  existing `__annotations__` is kept. On 3.11 it reads no class's dictionary,
+  and raises `TypeError` when called from a function and returns
+  `NotImplemented` from the top level of a script. A counting stand-in for
+  `issubclass` in `typing` sees one `issubclass(C, Generic)` per member and class lacking it from 3.14 and
+  none on 3.12 and 3.13; that each walks the MRO of `C`, the second factor
+  of L, is `is_subtype_with_mro` in Objects/typeobject.c. Unasserted, the
+  hook over MROs 300 and 3,000 deep costs 50x or more on 3.14 and near 11x
+  on 3.12.
+  Where each of those classes annotates every member without assigning it,
+  the count is one per member and class on 3.12 and 3.13 too.
+  `issubclass()` against each protocol, and `isinstance()` against the two
+  metadata ones, raise
+  `TypeError` on every version, as does subscripting `Traversable` and
+  `PackageMetadata`. `Traversable`'s `/` is one `joinpath()` call.
 * From 3.15 the `discover()` defaults return `()`. `FileFinder.discover()`
   over 10 and 1,000 modules yields every module and calls `find_spec()`
   once per module per call: 20 and 2,000 calls for two calls each.
@@ -169,6 +210,19 @@ Measurement scope:
   and warns before. `packages_distributions()` reads `top_level.txt` and
   not `RECORD` for a distribution that has one, and `RECORD` for one that
   does not.
+* `EntryPoint` equality, hash and `<` follow name, value and group and
+  ignore `dist`; comparing with `None`, a `str` or an equal-looking tuple
+  raises `AttributeError`, and so does assignment. `repr()` of 2 and 200
+  `EntryPoints` spells out 2 and 200.
+* A `PackagePath` from `Distribution.files` has `dist`, `size` and `hash`;
+  the results of `/` on either side, `copy.copy()` and a pickle round trip
+  have none, and `locate()` and `read_text()` on them raise
+  `AttributeError`. The same `RECORD` path in two distributions compares
+  and hashes equal while `read_text()` differs.
+* A missing `metadata[key]` is `None` before 3.15, warning from 3.12, and
+  raises `KeyError` from 3.15. Over 20,000 headers a missing `in` traces
+  more than 500 KB on 3.11 and under 100 KB from 3.12, as `get()` and
+  iteration do on every version.
 * `Distribution.files` returns only entries whose file exists on 3.12+,
   calling `Path.exists()` once per entry, and every entry before 3.12.
   `metadata['Version']` over 100 and 3,000 headers costs between 5x and
@@ -221,9 +275,8 @@ Not settled here:
 * `importlib.readers`, `importlib.simple`, `importlib.resources.readers`,
   `importlib.resources.simple` and the `importlib.metadata` helpers
   (`FastPath`, `Lookup`, `Prepared`, `Sectioned`, `Pair`, `FileHash`,
-  `FreezableDefaultDict`, `DeprecatedNonAbstract`, `SimplePath`,
-  `diagnose`) are undocumented internals and are left off the page on
-  purpose. `Loader.exec_module()`, `MetaPathFinder.find_spec()` and
+  `FreezableDefaultDict`, `DeprecatedNonAbstract`, `diagnose`) are
+  undocumented internals and are left off the page on purpose. `Loader.exec_module()`, `MetaPathFinder.find_spec()` and
   `PathEntryFinder.find_spec()` are documented but defined by no ABC, so
   the audit cannot resolve them on any interpreter.
 * `as_file()` on a directory inside a zip archive copies the tree (3.12+),
@@ -251,11 +304,16 @@ Not settled here:
   entry that does not exist is relisted on every `distributions()` call,
   since its missing mtime clears the listing cache; only existing entries
   are asserted listed once.
-* Path lengths, name lengths and the size of `sys.meta_path` are not varied.
+* Path lengths, name lengths and the size of `sys.meta_path` are not varied,
+  nor is what a loader keeps in its instance attributes, whose comparison
+  `FileLoader.__eq__()` pays. The rest of a first `isinstance()` check
+  against `Traversable`, the `ABCMeta` walk over registrations and
+  subclasses, is not priced on the page; only the hook is.
 """
 
 from __future__ import annotations
 
+import copy
 import importlib
 import importlib.abc
 import importlib.machinery
@@ -264,6 +322,7 @@ import importlib.resources
 import importlib.util
 import os
 import pathlib
+import pickle
 import py_compile
 import re
 import subprocess
@@ -271,7 +330,9 @@ import sys
 import sysconfig
 import textwrap
 import time
+import tracemalloc
 import types
+import typing
 import warnings
 import zipfile
 from collections.abc import Callable, Iterator
@@ -286,6 +347,7 @@ EXPECTED_BLOCKS = 15
 bootstrap_external: Any = importlib.import_module("importlib._bootstrap_external")
 metadata_path_finder: Any = importlib.metadata.MetadataPathFinder
 resources_abc: Any = importlib.import_module("importlib.resources.abc")
+SimplePath: Any = importlib.import_module("importlib.metadata._meta").SimplePath
 
 
 def best_ns(func: Callable[[], Any], repeats: int = 5) -> float:
@@ -1088,6 +1150,114 @@ class TestReloadRunsOneBody:
             importlib.reload(types.ModuleType("never_imported"))
 
 
+class TestSpecsAndLoadersCompareByValue:
+    """`ModuleSpec.__eq__()` | O(r), and `FileLoader.__eq__()` and
+    `__hash__()` | O(1): value comparisons, over the search locations for a
+    spec and over the instance attributes for a loader."""
+
+    def test_two_finds_of_a_module_are_equal_and_of_a_namespace_package_are_not(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        write_module(tmp_path, "found_twice", "")
+        (tmp_path / "regular_pkg").mkdir()
+        write_module(tmp_path / "regular_pkg", "__init__", "")
+        (tmp_path / "namespace_pkg").mkdir()
+        sys.path.insert(0, str(tmp_path))
+
+        for name in ("found_twice", "regular_pkg"):
+            first, second = importlib.util.find_spec(name), importlib.util.find_spec(name)
+            assert first is not None and first is not second and first == second
+            assert first.loader is not None and second is not None
+            assert first.loader is not second.loader and first.loader == second.loader
+        first = importlib.util.find_spec("namespace_pkg")
+        second = importlib.util.find_spec("namespace_pkg")
+        assert first is not None and second is not None and first != second
+        assert list(first.submodule_search_locations or ()) == list(
+            second.submodule_search_locations or ()
+        )
+        with pytest.raises(TypeError, match="unhashable"):
+            hash(first)
+
+    def test_loader_state_alone_is_left_out_of_the_comparison(self) -> None:
+        def spec(**changes: Any) -> ModuleSpec:
+            built = ModuleSpec("pkg.mod", None, origin="o")
+            for name, value in changes.items():
+                setattr(built, name, value)
+            return built
+
+        assert spec() == spec(loader_state=1)
+        for changes in (
+            {"name": "pkg.other"},
+            {"loader": object()},
+            {"origin": "p"},
+            {"submodule_search_locations": []},
+            {"cached": "c"},
+            {"has_location": True},
+        ):
+            assert spec() != spec(**changes), changes
+
+    def test_spec_comparison_and_repr_visit_each_search_location(self) -> None:
+        class Entry(str):
+            compared = 0
+            __hash__ = str.__hash__
+
+            def __eq__(self, other: object) -> bool:
+                Entry.compared += 1
+                return str.__eq__(self, other)
+
+        for size in (10, 1_000):
+            specs = [ModuleSpec("pkg", None, is_package=True) for _ in range(2)]
+            for spec in specs:
+                spec.submodule_search_locations = [Entry(f"entry{i}") for i in range(size)]
+            Entry.compared = 0
+            assert specs[0] == specs[1]
+            assert Entry.compared == size
+            assert repr(specs[0]).count("'entry") == size
+        assert repr(ModuleSpec("x", None, origin="o")) == (
+            "ModuleSpec(name='x', loader=None, origin='o')"
+        )
+
+    @pytest.mark.parametrize(
+        "loader_class",
+        [
+            SourceFileLoader,
+            importlib.machinery.SourcelessFileLoader,
+            importlib.machinery.ExtensionFileLoader,
+        ],
+    )
+    def test_loaders_compare_attributes_and_hash_name_and_path(self, loader_class: Any) -> None:
+        loader, twin = loader_class("mod", "mod.x"), loader_class("mod", "mod.x")
+        assert loader == twin and len({loader, twin}) == 1
+        assert hash(loader) == hash(twin) == hash("mod") ^ hash("mod.x")
+        assert loader != loader_class("mod", "other.x") and loader != "mod.x"
+
+        class Derived(loader_class):
+            pass
+
+        assert loader != Derived("mod", "mod.x")
+        twin.extra = 1
+        assert loader != twin and hash(loader) == hash(twin)
+
+    def test_the_abc_file_loader_compares_the_same_way(self) -> None:
+        class Loader(importlib.abc.FileLoader):
+            def get_source(self, fullname: str) -> str:
+                return ""
+
+        loader, twin = Loader("mod", "mod.x"), Loader("mod", "mod.x")
+        assert loader == twin and hash(loader) == hash(twin)
+        cast("Any", twin).extra = 1
+        assert loader != twin and hash(loader) == hash(twin)
+
+    def test_finder_repr_shows_the_path_and_lists_nothing(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        finder = FileFinder(str(tmp_path), (SourceFileLoader, [".py"]))
+        write_module(tmp_path, "listed_name", "")
+        assert finder.find_spec("listed_name") is not None
+        monkeypatch.setattr(bootstrap_external, "_path_stat", None)
+        assert repr(finder) == f"FileFinder({str(tmp_path)!r})"
+
+
 class TestNamespacePackages:
     """`NamespaceLoader` | `__path__` is recomputed when `sys.path` changes."""
 
@@ -1106,6 +1276,14 @@ class TestNamespacePackages:
             str(tmp_path / "two" / "ns_probe"),
             str(tmp_path / "one" / "ns_probe"),
         ]
+
+        finder = CountingFinder()
+        sys.meta_path.insert(0, finder)
+        (tmp_path / "three" / "ns_probe").mkdir(parents=True)
+        sys.path.insert(0, str(tmp_path / "three"))
+        assert len(package.__path__) == 3 and finder.calls == []
+        sys.meta_path.remove(finder)
+
         assert importlib.import_module("ns_probe.b").__file__ == str(
             tmp_path / "two" / "ns_probe" / "b.py"
         )
@@ -1162,6 +1340,92 @@ class TestNamespacePathRecomputesOnChange:
         importlib.invalidate_caches()
         list(namespace)
         assert len(calls) == 2
+
+    def test_every_read_checks_the_parent_and_repr_and_assignment_do_not(self) -> None:
+        namespace_path: Any = cast("Any", importlib.machinery).NamespacePath
+        checks: list[None] = []
+
+        class Watched(namespace_path):
+            def _get_parent_path(self) -> Any:
+                checks.append(None)
+                return super()._get_parent_path()
+
+        searches: list[str] = []
+
+        def finder(name: str, path: Any) -> ModuleSpec:
+            searches.append(name)
+            spec = ModuleSpec(name, None, is_package=True)
+            spec.submodule_search_locations = ["found"]
+            return spec
+
+        path = Watched("ns_dunders", ["first", "second"], finder)
+        checks.clear()
+        for read in (iter, len, lambda p: p[0], lambda p: "first" in p):
+            before = len(checks)
+            read(path)
+            assert len(checks) == before + 1
+        assert (path[1], path[-1], list(path)) == ("second", "second", ["first", "second"])
+
+        checks.clear()
+        path[0] = "assigned"
+        assert repr(path) == "NamespacePath(['assigned', 'second'])"
+        sys.path.append("a-changed-parent-path")
+        path[1] = "stale"
+        assert repr(path) == "NamespacePath(['assigned', 'stale'])"
+        assert checks == [] and searches == []
+
+        assert list(path) == ["found"] and searches == ["ns_dunders"]
+        assert repr(path) == "NamespacePath(['found'])"
+
+    def test_a_nested_path_checks_every_enclosing_level(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (tmp_path / "ns_outer" / "ns_middle" / "ns_inner").mkdir(parents=True)
+        sys.path.insert(0, str(tmp_path))
+        inner = importlib.import_module("ns_outer.ns_middle.ns_inner")
+        namespace_path: Any = cast("Any", importlib.machinery).NamespacePath
+        checked: list[str] = []
+        original = namespace_path._get_parent_path
+        monkeypatch.setattr(
+            namespace_path,
+            "_get_parent_path",
+            lambda self: checked.append(self._name) or original(self),
+        )
+
+        iter(inner.__path__)
+
+        assert checked == ["ns_outer.ns_middle.ns_inner", "ns_outer.ns_middle", "ns_outer"]
+
+    def test_membership_scans_the_stored_entries(self) -> None:
+        class Entry(str):
+            compared = 0
+            __hash__ = str.__hash__
+
+            def __eq__(self, other: object) -> bool:
+                Entry.compared += 1
+                return str.__eq__(self, other)
+
+        entries = [Entry(f"entry{index}") for index in range(500)]
+        path = cast("Any", importlib.machinery).NamespacePath("ns_scan", entries, lambda *_: None)
+        assert "absent" not in path
+        assert Entry.compared == 500
+
+    @pytest.mark.timing
+    def test_a_read_follows_the_parent_path_and_repr_does_not(self) -> None:
+        namespace_path: Any = cast("Any", importlib.machinery).NamespacePath
+        original = list(sys.path)
+        reads: dict[int, float] = {}
+        reprs: dict[int, float] = {}
+        for size in (1_000, 100_000):
+            sys.path[:] = original + [f"no-such-entry-{index}" for index in range(size)]
+            path = namespace_path("ns_timed", ["only"], lambda name, parent: None)
+            reads[size] = best_ns(lambda path=path: path[0], 20)
+            reprs[size] = best_ns(lambda path=path: repr(path), 20)
+
+        read_ratio = reads[100_000] / reads[1_000]
+        repr_ratio = reprs[100_000] / reprs[1_000]
+        assert 10 < read_ratio < 2_000, f"100x the parent path cost path[0] {read_ratio:.1f}x"
+        assert repr_ratio < 5, f"100x the parent path cost repr() {repr_ratio:.1f}x"
 
     def test_a_namespace_package_path_is_one(self, tmp_path: pathlib.Path) -> None:
         (tmp_path / "ns_public").mkdir()
@@ -1677,6 +1941,8 @@ class TestResources:
         assert set(contents) >= {"data.txt", "__init__.py"}
         assert hasattr(resources, "Package")
         assert hasattr(resources, "Anchor") is (sys.version_info >= (3, 12))
+        assert hasattr(resources, "Resource") is (sys.version_info < (3, 13))
+        assert getattr(resources, "Resource", str) is str
 
     def test_traversable_resources_defaults_go_through_files(self, tmp_path: pathlib.Path) -> None:
         (tmp_path / "data.txt").write_bytes(b"payload")
@@ -1774,6 +2040,164 @@ class TestNamespacePackageResources:
         assert root.joinpath() is root
         with pytest.raises(resources_abc.TraversalError):
             root.joinpath("absent")
+
+
+class TestProtocolMachinery:
+    """`__subclasshook__(C)` | O(L), O(L²) from 3.14, the annotations its
+    search leaves behind on 3.12 and 3.13, and the checks and subscriptions the
+    protocols refuse.
+    Every member is supplied by the class at the far end of the MRO, so each is
+    looked for in all of them."""
+
+    PROTOCOLS: tuple[Any, ...] = (
+        resources_abc.Traversable,
+        importlib.metadata.PackageMetadata,
+        SimplePath,
+    )
+
+    @staticmethod
+    def _chain(protocol: Any, depth: int, annotated: bool = False) -> tuple[type, list[type]]:
+        """A `depth`-deep chain whose root has the members, and the classes whose
+        `__dict__` is read; `annotated` classes annotate the members they lack."""
+        visits: list[type] = []
+
+        class Meta(type):
+            @property
+            def __dict__(cls) -> Any:  # type: ignore[override]
+                visits.append(cls)
+                return type.__dict__["__dict__"].__get__(cls)
+
+        # 3.11 keeps no list of the members
+        names = getattr(protocol, "__protocol_attrs__", ())
+        members = {name: (lambda self: None) for name in names}
+        cls: type = Meta("Root", (), members)
+        for _ in range(depth):
+            body = {"__annotations__": dict.fromkeys(names, int)} if annotated else {}
+            cls = Meta("Sub", (cls,), body)
+        return cls, visits
+
+    @pytest.mark.skipif(sys.version_info < (3, 12), reason="version: the 3.11 hook raises")
+    @pytest.mark.parametrize("protocol", PROTOCOLS)
+    def test_the_hook_walks_the_mro_once_per_member(self, protocol: Any) -> None:
+        members = len(protocol.__protocol_attrs__)
+        for depth in (10, 200):
+            cls, visits = self._chain(protocol, depth)
+            visits.clear()
+            assert protocol.__subclasshook__(cls) is True
+
+            # One read in each class that lacks a member and two in the one that has it
+            reads = [visits.count(base) for base in cls.__mro__]
+            assert reads == [members] * depth + [2 * members, 0]
+        assert protocol.__subclasshook__(object) is NotImplemented
+
+    @pytest.mark.skipif(sys.version_info < (3, 12), reason="version: the 3.11 hook raises")
+    @pytest.mark.parametrize("protocol", PROTOCOLS)
+    def test_a_class_lacking_or_annotating_a_member_can_cost_a_subclass_test(
+        self, protocol: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        tested: list[Any] = []
+        monkeypatch.setattr(
+            typing,
+            "issubclass",
+            lambda cls, parent: tested.append((cls, parent)) or issubclass(cls, parent),
+            raising=False,
+        )
+        members = len(protocol.__protocol_attrs__)
+        for depth in (10, 200):
+            cls, _ = self._chain(protocol, depth)
+            tested.clear()
+            assert protocol.__subclasshook__(cls) is True
+            expected = members * depth if sys.version_info >= (3, 14) else 0
+            assert tested == [(cls, typing.Generic)] * expected, len(tested)
+
+            cls, _ = self._chain(protocol, depth, annotated=True)
+            tested.clear()
+            assert protocol.__subclasshook__(cls) is True
+            assert tested == [(cls, typing.Generic)] * (members * depth), len(tested)
+
+    @pytest.mark.skipif(
+        sys.version_info < (3, 12), reason="version: the 3.11 hook searches nothing"
+    )
+    @pytest.mark.parametrize("protocol", PROTOCOLS)
+    def test_the_search_leaves_annotations_on_3_12_and_3_13(self, protocol: Any) -> None:
+        for depth in (10, 200):
+            cls, _ = self._chain(protocol, depth)
+            before = [set(vars(base)) for base in cls.__mro__]
+            assert protocol.__subclasshook__(cls) is True
+            added = [
+                set(vars(base)) - names for base, names in zip(cls.__mro__, before, strict=True)
+            ]
+
+            # The root has every member and `object` is not reached
+            left = {"__annotations__"} if sys.version_info < (3, 14) else set()
+            assert added == [left] * depth + [set(), set()]
+            if left:
+                stored = [vars(base)["__annotations__"] for base in cls.__mro__[:depth]]
+                assert stored == [{}] * depth
+                assert len({id(annotations) for annotations in stored}) == depth
+
+    @pytest.mark.skipif(
+        sys.version_info < (3, 12), reason="version: the 3.11 hook searches nothing"
+    )
+    @pytest.mark.parametrize("protocol", PROTOCOLS)
+    def test_the_search_keeps_existing_annotations(self, protocol: Any) -> None:
+        root, _ = self._chain(protocol, 0)
+        annotations = {"unrelated": int}
+        cls: Any = type(root)("Sub", (root,), {"__annotations__": annotations})
+
+        assert protocol.__subclasshook__(cls) is True
+        assert cls.__annotations__ is annotations
+        assert annotations == {"unrelated": int}
+
+    @pytest.mark.skipif(sys.version_info >= (3, 12), reason="version: later hooks search the MRO")
+    @pytest.mark.parametrize("protocol", PROTOCOLS)
+    def test_the_311_hook_searches_nothing(self, protocol: Any) -> None:
+        cls, visits = self._chain(protocol, 10)
+        visits.clear()
+        with pytest.raises(TypeError, match="[Pp]rotocols"):
+            protocol.__subclasshook__(cls)
+        assert visits == []
+
+        # At the top level of a script the hook's caller has no caller of its own
+        script = (
+            f"from {protocol.__module__} import {protocol.__name__} as protocol\n"
+            "print(protocol.__subclasshook__(int))\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True, check=True
+        )
+        assert result.stdout.strip() == "NotImplemented"
+
+    def test_the_checks_each_protocol_refuses(self) -> None:
+        with pytest.raises(TypeError, match="non-method members"):
+            issubclass(pathlib.Path, resources_abc.Traversable)
+        assert isinstance(pathlib.Path(), resources_abc.Traversable)
+        assert not isinstance(3, resources_abc.Traversable)
+        for protocol in self.PROTOCOLS[1:]:
+            with pytest.raises(TypeError, match="runtime_checkable"):
+                isinstance(3, protocol)
+            with pytest.raises(TypeError, match="runtime_checkable"):
+                issubclass(int, protocol)
+
+    def test_subscribing_a_protocol_raises_and_subclassing_does_not(self) -> None:
+        for protocol in self.PROTOCOLS[:2]:
+            with pytest.raises(TypeError, match="not a generic class"):
+                protocol[int]
+            assert protocol in types.new_class("Sub", (protocol,)).__mro__
+
+    def test_truediv_is_one_joinpath_call(self) -> None:
+        joined: list[tuple[Any, ...]] = []
+
+        class Node(resources_abc.Traversable):
+            name = "node"
+            iterdir = is_dir = is_file = open = lambda self, *args: None
+
+            def joinpath(self, *descendants: Any) -> Any:
+                joined.append(descendants)
+                return "joined"
+
+        node: Any = cast("Any", Node)()
+        assert node / "a/b" == "joined" and joined == [("a/b",)]
 
 
 class TestMetadataLookups:
@@ -2038,6 +2462,29 @@ class TestEntryPointsReadEveryDistribution:
         else:
             assert (built, matches) == (0, 9)
 
+    def test_entry_points_compare_by_name_value_and_group(self) -> None:
+        def entry(name: str, value: str = "m:f", group: str = "g", dist: Any = None) -> Any:
+            built = importlib.metadata.EntryPoint(name, value, group)
+            vars(built)["dist"] = dist
+            return built
+
+        one, other = entry("a", dist="one"), entry("a", dist="other")
+        assert one == other and hash(one) == hash(other) and len({one, other}) == 1
+        for different in (entry("b"), entry("a", "m:g"), entry("a", group="h")):
+            assert one != different and one < different
+        assert repr(one) == "EntryPoint(name='a', value='m:f', group='g')"
+        for foreign in (None, "a", ("a", "m:f", "g")):
+            with pytest.raises(AttributeError, match="_key"):
+                bool(one == foreign)
+            with pytest.raises(AttributeError, match="_key"):
+                bool(one < foreign)
+        with pytest.raises(AttributeError, match="immutable"):
+            one.name = "z"
+
+        for size in (2, 200):
+            points = importlib.metadata.EntryPoints(entry(f"e{i}") for i in range(size))
+            assert repr(points).count("EntryPoint(") == size
+
     @pytest.mark.timing
     def test_select_and_indexing_are_linear(self) -> None:
         costs: dict[int, tuple[float, float, float]] = {}
@@ -2139,6 +2586,60 @@ class TestDistributionFiles:
         assert ("inferred-1.0.dist-info", "RECORD") in reads
 
 
+class TestPackagePathDunders:
+    """`PackagePath` dunders | O(1), and what the derived path leaves behind."""
+
+    @staticmethod
+    def _paths(tmp_path: pathlib.Path) -> list[Any]:
+        paths: list[Any] = []
+        for name in ("one", "two"):
+            site = tmp_path / name
+            site.mkdir()
+            info = make_dist(site, name, record="shared/data.txt,sha256=abc,3\n")
+            (site / "shared").mkdir()
+            (site / "shared" / "data.txt").write_text(name, encoding="utf-8")
+            files = importlib.metadata.Distribution.at(info).files
+            assert files is not None
+            paths.append(files[0])
+        return paths
+
+    def test_derived_and_copied_paths_lose_the_distribution(self, tmp_path: pathlib.Path) -> None:
+        path = self._paths(tmp_path)[0]
+        assert path.size == 3 and path.hash.value == "abc" and path.read_text() == "one"
+
+        derived = [path / "x", "x" / path, copy.copy(path), pickle.loads(pickle.dumps(path))]
+        for made in derived:
+            assert type(made) is importlib.metadata.PackagePath
+            assert not any(hasattr(made, name) for name in ("dist", "size", "hash"))
+            with pytest.raises(AttributeError, match="dist"):
+                made.locate()
+            with pytest.raises(AttributeError, match="dist"):
+                made.read_text()
+        assert [str(made) for made in derived[:2]] == ["shared/data.txt/x", "x/shared/data.txt"]
+        assert derived[2] == derived[3] == path
+        assert path.__reduce__()[0] is importlib.metadata.PackagePath
+
+    def test_equality_order_and_hash_ignore_the_distribution(self, tmp_path: pathlib.Path) -> None:
+        one, two = self._paths(tmp_path)
+        assert one.read_text() == "one" and two.read_text() == "two"
+        assert one == two and hash(one) == hash(two) and len({one, two}) == 1
+        assert one <= two and one >= two and not one < two and not one > two
+        assert one < importlib.metadata.PackagePath("z")
+
+    def test_the_path_is_relative_to_the_distribution(self, tmp_path: pathlib.Path) -> None:
+        path = self._paths(tmp_path)[0]
+        assert os.fspath(path) == "shared/data.txt" and bytes(path) == b"shared/data.txt"
+        assert str(path) == "shared/data.txt"
+        assert repr(path) == "PackagePath('shared/data.txt')"
+        assert path.locate() == tmp_path / "one" / "shared" / "data.txt"
+        site = path.dist.locate_file("shared")
+        assert site / "data.txt" == path.locate()
+
+    def test_a_missing_package_names_itself(self) -> None:
+        error = importlib.metadata.PackageNotFoundError("absent")
+        assert str(error) == "No package metadata was found for absent"
+
+
 class TestPackageMetadataScans:
     """`metadata[key]` | O(h) and `PackageMetadata.json` | O(h²)."""
 
@@ -2158,6 +2659,47 @@ class TestPackageMetadataScans:
         assert len(meta) == 7 and set(meta) >= {"Name", "Version", "Summary"}
         assert meta.json["classifier"] == ["Topic :: c0", "Topic :: c1", "Topic :: c2"]
         assert meta.json["summary"] == "last"
+
+    def test_iteration_is_lazy_and_repeats_names(self, tmp_path: pathlib.Path) -> None:
+        meta = self._metadata(tmp_path, 3)
+        names = iter(meta)
+        assert isinstance(names, types.GeneratorType) and next(names) == "Metadata-Version"
+        assert list(names).count("Classifier") == 3
+
+    def test_a_missing_key_raises_from_3_15(self, tmp_path: pathlib.Path) -> None:
+        meta = self._metadata(tmp_path, 3)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            if sys.version_info >= (3, 15):
+                with pytest.raises(KeyError, match="Absent"):
+                    meta["Absent"]
+            else:
+                assert meta["Absent"] is None
+        warned = [warning.category for warning in caught]
+        assert warned == ([DeprecationWarning] if (3, 12) <= sys.version_info < (3, 15) else [])
+
+    def test_membership_copies_the_names_on_3_11_alone(self, tmp_path: pathlib.Path) -> None:
+        peaks: dict[str, int] = {}
+        meta = self._metadata(tmp_path, 20_000)
+        operations: dict[str, Callable[[], object]] = {
+            "in": lambda: "Absent" in meta,
+            "get": lambda: meta.get("Absent"),
+            "iter": lambda: sum(1 for _ in meta),
+        }
+        for label, operation in operations.items():
+            operation()
+            tracemalloc.start()
+            try:
+                operation()
+                peaks[label] = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+
+        assert peaks["get"] < 100_000 and peaks["iter"] < 100_000, peaks
+        if sys.version_info < (3, 12):
+            assert peaks["in"] > 500_000, peaks
+        else:
+            assert peaks["in"] < 100_000, peaks
 
     @pytest.mark.timing
     def test_one_key_is_linear_and_json_is_quadratic(self, tmp_path: pathlib.Path) -> None:

@@ -24,9 +24,13 @@ Measurement scope:
   place of the function, or a keyword beside it raise TypeError.
 * `Class.method` and `obj.method` are the wrapped function itself, the same
   object on every access, where an ordinary method gives a new bound method
-  each time. Calling the wrapper, the class attribute or the instance
-  attribute calls the function once with exactly the positional and keyword
-  arguments given.
+  each time. `staticmethod.__get__()` returns the function for an instance
+  alone, for `None` and an owner, and for an instance and an unrelated owner,
+  and raises TypeError for `None` with no owner; a staticmethod subclass's
+  `__get__` runs once per attribute read through the class or an instance.
+  Calling the wrapper, `staticmethod.__call__()`, the class attribute or the
+  instance attribute calls the function once with exactly the positional and
+  keyword arguments given.
 * an instance `__dict__` entry with the method's name is returned for that
   instance only; the class and other instances still see the function.
 * timing: reading a static method defined on the root of a chain of 1,000
@@ -34,19 +38,38 @@ Measurement scope:
   MRO predicts x100. Assigning to the leaf class before every read, which
   drops the cached lookup, makes 10x the depth cost more than x4.
 * a static method that is also abstract is listed in `__abstractmethods__`.
+* `repr()` of a staticmethod is `<staticmethod(...)>` around the wrapped
+  object's repr, which it calls once: a 100,000-character wrapped repr comes
+  back whole inside it, and wrapping a precomputed 1,000,000-character repr
+  traces a peak of at least 1,000,000 bytes, the lower bound of the row's
+  O(r) space; the upper bound is read from source, below.
+* `staticmethod[int]` and `staticmethod.__class_getitem__(int)` are equal
+  `types.GenericAlias` objects whose origin is `staticmethod` on 3.14+, and a
+  tuple argument is kept as the alias's `__args__` by identity, not copied;
+  before 3.14 subscripting raises TypeError.
+* each dunder the audit gates on `builtins.staticmethod` is documented on the
+  page only through its own `staticmethod.__x__(` mention.
 * every fenced block runs in its own subprocess and asserts its own results,
   and a mutated assertion in one is asserted to fail.
 
 Not settled here:
 
 * What the wrapped function costs is the caller's; the tests hold it at O(1).
+* O(1) for `staticmethod.__get__()` and `staticmethod.__call__()` beyond the
+  call they make: sm_descr_get returns the stored object and sm_call hands
+  its arguments to PyObject_Call. The O(r) time and the upper bound of the
+  O(r) space of `staticmethod.__repr__()` follow from sm_repr formatting one
+  `%R` into a string of r characters plus its fixed text, and
+  `staticmethod.__class_getitem__()` stores its argument in a new alias
+  (Py_GenericAlias in Objects/genericaliasobject.c, v3.14.11). These are read
+  from source, not timed.
 * On 3.11 to 3.13 building the wrapper reads the function's
   `__annotations__`, which turns a function's annotation tuple into a dict
   once per function, O(a) in its a annotations. That is read from source,
   not timed; the page treats a function's annotations, and a call's
   arguments, as fixed-size.
 * Not varied: static methods on classes with multiple inheritance, and
-  staticmethod subclasses.
+  staticmethod subclasses other than one that counts its `__get__` calls.
 """
 
 from __future__ import annotations
@@ -57,11 +80,15 @@ import subprocess
 import sys
 import textwrap
 import time
+import tracemalloc
+import types
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from typing import Any
 
 import pytest
+
+from scripts import audit_documentation as audit
 
 PAGE = pathlib.Path(__file__).parent.parent / "docs" / "builtins" / "staticmethod.md"
 EXPECTED_BLOCKS = 6
@@ -180,7 +207,52 @@ class TestAccessReturnsTheFunction:
         Host.method(1)
         Host().method(2, key="a")
         wrapper(3, key="b")
-        assert calls == [((1,), {}), ((2,), {"key": "a"}), ((3,), {"key": "b"})]
+        wrapper.__call__(4, key="c")  # type: ignore[operator]
+        assert calls == [
+            ((1,), {}),
+            ((2,), {"key": "a"}),
+            ((3,), {"key": "b"}),
+            ((4,), {"key": "c"}),
+        ]
+
+    def test_get_returns_the_function_whatever_it_is_given(self) -> None:
+        def helper() -> None:
+            pass
+
+        class Host:
+            method = staticmethod(helper)
+
+        class Other:
+            pass
+
+        descriptor = Host.__dict__["method"]
+        host = Host()
+
+        assert descriptor.__get__(host) is helper
+        assert descriptor.__get__(None, Host) is helper
+        assert descriptor.__get__(host, Other) is helper
+        for args in ((None,), (None, None)):
+            with pytest.raises(TypeError, match=r"__get__\(None, None\) is invalid"):
+                descriptor.__get__(*args)
+
+    def test_reading_the_attribute_calls_get_once(self) -> None:
+        calls: list[object] = []
+
+        class Counting(staticmethod):
+            def __get__(self, instance: object, owner: type | None = None) -> Any:
+                calls.append(owner)
+                return super().__get__(instance, owner)
+
+        def helper() -> None:
+            pass
+
+        class Host:
+            method = Counting(helper)
+
+        assert Host.method is helper
+        assert calls == [Host]
+        assert Host().method is helper
+        assert calls == [Host, Host]
 
 
 class TestInstanceAttributesShadow:
@@ -253,6 +325,97 @@ class TestAbstractStaticMethods:
         assert Parser.__abstractmethods__ == frozenset({"parse"})
         with pytest.raises(TypeError, match="abstract"):
             Parser()  # type: ignore[abstract]
+
+
+class TestReprEmbedsTheWrappedObject:
+    """`repr(sm)`, `staticmethod.__repr__()` | O(r) | O(r), r = characters in
+    the wrapped object's `repr()`, which the text embeds, plus the cost of
+    that call."""
+
+    def test_the_text_wraps_the_function_s_repr(self) -> None:
+        def helper() -> None:
+            pass
+
+        assert repr(staticmethod(helper)) == f"<staticmethod({helper!r})>"
+
+    def test_it_calls_the_wrapped_repr_once_and_keeps_it_whole(self) -> None:
+        calls: list[None] = []
+
+        class Long:
+            def __call__(self) -> None:
+                pass
+
+            def __repr__(self) -> str:
+                calls.append(None)
+                return "x" * 100_000
+
+        text = repr(staticmethod(Long()))
+
+        assert calls == [None]
+        assert text == "<staticmethod(" + "x" * 100_000 + ")>"
+
+    def test_it_allocates_the_wrapped_repr_s_length(self) -> None:
+        precomputed = "x" * 1_000_000
+
+        class Long:
+            def __call__(self) -> None:
+                pass
+
+            def __repr__(self) -> str:
+                return precomputed
+
+        wrapped = staticmethod(Long())
+        assert not tracemalloc.is_tracing(), "an earlier peak would count"
+        tracemalloc.start()
+        try:
+            text = repr(wrapped)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        assert len(text) == len(precomputed) + len("<staticmethod()>")
+        assert peak >= len(precomputed), f"repr() peaked at {peak} bytes"
+
+
+class TestSubscriptingTheClass:
+    """`staticmethod[T]`, `staticmethod.__class_getitem__(item)` | O(1) |
+    O(1) | Python 3.14+; a `types.GenericAlias`."""
+
+    @pytest.mark.skipif(sys.version_info < (3, 14), reason="version: added in 3.14")
+    def test_it_is_a_generic_alias_that_keeps_its_arguments(self) -> None:
+        args = tuple(range(2_000, 4_000))
+        subscript: Any = staticmethod
+
+        alias = subscript[int]
+        wide = subscript[args]
+
+        assert isinstance(alias, types.GenericAlias)
+        assert alias.__origin__ is staticmethod
+        assert alias.__args__ == (int,)
+        assert staticmethod.__class_getitem__(int) == alias  # type: ignore[attr-defined]
+        assert wide.__args__ is args, "the arguments were copied"
+
+    @pytest.mark.skipif(sys.version_info >= (3, 14), reason="version: subscriptable from 3.14")
+    def test_it_raises_before_3_14(self) -> None:
+        subscript: Any = staticmethod
+
+        assert not hasattr(staticmethod, "__class_getitem__")
+        with pytest.raises(TypeError, match="not subscriptable"):
+            subscript[int]
+
+
+@pytest.mark.parametrize("dunder", sorted(audit.audited_dunders(staticmethod)))
+def test_the_page_covers_each_dunder_only_through_its_own_mention(dunder: str) -> None:
+    name = f"builtins.staticmethod.{dunder}"
+    text = PAGE.read_text(encoding="utf-8")
+    removed = text.replace(f"`staticmethod.{dunder}(", "`removed(")
+
+    assert removed != text, f"staticmethod.{dunder}() is not on the staticmethod page"
+    assert audit.documents_name(text, "builtins", name, dedicated=True)
+    assert not audit.documents_name(removed, "builtins", name, dedicated=True)
+    # Another class's dunder does not stand in for it, while a bare one does.
+    assert not audit.documents_name(f"`classmethod.{dunder}()`", "builtins", name, dedicated=True)
+    assert audit.documents_name(f"`{dunder}()`", "builtins", name, dedicated=True)
 
 
 def _blocks() -> list[tuple[int, str]]:

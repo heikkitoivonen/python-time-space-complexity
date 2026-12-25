@@ -38,17 +38,31 @@ Measurement scope:
   refused request builds no handler and closes the connection; a handler
   that raises reaches `handle_error()`, which prints the traceback, and the
   next request is served; `finish()` runs after `handle()` raises.
+* `with server`: entering returns the server itself and calls neither
+  `serve_forever()` nor `handle_request()`.
+  Leaving calls `server_close()` once and `shutdown()` never, with and without
+  an exception in the block, which propagates; `BaseServer` defines both
+  methods and every server class resolves to them. Leaving takes one join per
+  tracked thread at 10 and 200 threads, and one blocking `waitpid()`
+  per child at 10 and 1,000 pids; closing again then joins and waits for
+  nothing. No server class raises when closed a second time.
+* A `serve_forever()` left running in another thread when the block ends is
+  alive 1,000 wakeups later; with a 0.05 s `poll_interval` those take under
+  10 s, where waiting out each interval would take 50 s. `shutdown()` still
+  ends it.
 * `ThreadingMixIn`: with 10 and then 200 handler threads blocked, the next
   `process_request()` calls `is_alive()` exactly 10 and 200 times and tracks
-  11 and 201 threads; with `daemon_threads` it calls it 0 times and tracks
-  none. `server_close()` has not returned 0.2 s after it starts while a
+  11 and 201 threads; with `daemon_threads` true or `block_on_close` false it
+  calls it 0 times and tracks none. `server_close()` has not returned 0.2 s after it starts while a
   handler is blocked, and returns at once with `block_on_close` false or
-  `daemon_threads` true. A raising handler reaches `handle_error()` and the
-  request is shut down.
+  `daemon_threads` true; `block_on_close` set to false after the request does
+  not spare it the wait, and the next request's thread is tracked too. A
+  raising handler reaches `handle_error()` and the request is shut down.
 * `ForkingMixIn` with `os.waitpid` patched: `collect_children()`,
   `service_actions()` and `handle_timeout()` each call it once per tracked
   pid, at 10 and 1,000 pids; at `max_children` one blocking `waitpid(-1, 0)`
-  comes first; `server_close()` waits with flags 0, reaping every child, or
+  comes first, and at two more than that three do, also from `server_close()`
+  with `block_on_close` false; `server_close()` waits with flags 0, reaping every child, or
   with `WNOHANG` when `block_on_close` is false, leaving running ones
   tracked. A real fork is exercised by the page's
   `ForkingTCPServer` example, which runs in a subprocess.
@@ -93,6 +107,12 @@ Not settled here:
   contract and the `OSError` guard in `_handle_request_noblock()`; the
   truncation test, the page's datagram block and its mutation test skip
   there.
+* What a running `serve_forever()` does on Windows once its socket is closed is
+  read from source: there is no `poll()` there, and `SelectSelector.select()`
+  passes on the `OSError` Winsock raises for a closed handle, which ends the
+  loop. The page states the spin for POSIX only, and its test skips on Windows.
+  A socket closed before the loop has registered it is not tried.
+  Another file reusing the closed descriptor's number is not varied.
 * The audit's API inventory lists `max_children`, `block_on_close` and
   `daemon_threads` under `ThreadingMixIn`, following the official docs'
   shared directive for both mix-ins; `max_children` exists only on
@@ -100,6 +120,14 @@ Not settled here:
   it. `BaseServer.fileno()`, `get_request()` and `server_bind()` are
   documented on `BaseServer` but defined on `TCPServer`, so the audit lists
   them as unresolved; the page keeps the documented names.
+* `waitpid(-1)` also reaps children the server did not start. The page takes
+  the server's children to be the process's only ones, and no test adds others.
+* That `shutdown()` waits for children at `max_children` follows from the loop
+  collecting them in `service_actions()`, after one look at the flag and
+  before the next; the blocking `waitpid()` is observed, a `shutdown()` during
+  it is not.
+* An exception raised by `server_close()` itself, which would replace the one
+  leaving the `with` block, is not tried.
 * Handler cost, request size on a stream, and the number of simultaneous
   clients beyond the counts above are not varied.
 """
@@ -119,6 +147,7 @@ import textwrap
 import threading
 import time
 import tracemalloc
+from collections import Counter
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -562,8 +591,111 @@ class TestHandleRequest:
             server.close_request(object())  # type: ignore[arg-type]
 
 
+def server_classes() -> list[type[socketserver.BaseServer]]:
+    """Every server class this platform and version has, `BaseServer` included."""
+    found = [cls for name, cls in vars(socketserver).items() if name.endswith("Server")]
+    assert len(found) >= 5
+    return found
+
+
+class RecordingServer(socketserver.TCPServer):
+    """Records the calls that serve, stop or close it."""
+
+    def __init__(self) -> None:
+        self.events: list[str] = []
+        super().__init__(LOOPBACK, socketserver.BaseRequestHandler)
+
+    def serve_forever(self, poll_interval: float = 0.5) -> None:
+        self.events.append("serve_forever")
+
+    def handle_request(self) -> None:
+        self.events.append("handle_request")
+
+    def shutdown(self) -> None:
+        self.events.append("shutdown")
+
+    def server_close(self) -> None:
+        self.events.append("server_close")
+        super().server_close()
+
+
+class TestContextManager:
+    """`with server:` | O(1) to enter, `server_close()` to leave: it neither
+    serves nor stops a loop, and the mix-ins' waiting is part of leaving."""
+
+    def test_entering_returns_the_server_and_serves_nothing(self) -> None:
+        server = RecordingServer()
+        try:
+            assert server.__enter__() is server
+            assert server.events == []
+        finally:
+            server.server_close()
+
+    def test_leaving_closes_and_does_not_shut_down(self) -> None:
+        with RecordingServer() as server:
+            assert server.fileno() != -1
+
+        assert server.events == ["server_close"]
+        assert server.fileno() == -1
+
+    def test_an_exception_in_the_block_closes_and_propagates(self) -> None:
+        server = RecordingServer()
+
+        with pytest.raises(ValueError, match="from the block"), server:
+            raise ValueError("from the block")
+
+        assert server.events == ["server_close"]
+        assert server.fileno() == -1
+
+    def test_every_server_class_inherits_both_methods(self) -> None:
+        for cls in server_classes():
+            for name in ("__enter__", "__exit__"):
+                assert getattr(cls, name) is vars(socketserver.BaseServer)[name], cls
+
+    def test_closing_twice_is_safe(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)  # a short relative path for the Unix servers
+        for cls in server_classes():
+            unix = "Unix" in cls.__name__
+            address: Any = f"{cls.__name__}.sock" if unix else LOOPBACK
+            with cls(address, socketserver.BaseRequestHandler) as server:
+                pass
+            server.server_close()
+
+    @pytest.mark.skipif(
+        sys.platform == "win32",
+        reason="Windows has no poll(), and select() raises for a closed socket",
+    )
+    def test_a_running_loop_spins_on_the_closed_socket(self) -> None:
+        class Counting(socketserver.TCPServer):
+            wakeups = 0
+
+            def service_actions(self) -> None:
+                self.wakeups += 1
+
+        server = Counting(LOOPBACK, socketserver.BaseRequestHandler)
+        loop = threading.Thread(target=server.serve_forever, args=(0.05,))
+        loop.start()
+        try:
+            with server:
+                assert wait_for(lambda: server.wakeups > 0)
+            closed_at = server.wakeups
+            # At one wakeup per interval, 10 s would give 200.
+            assert wait_for(lambda: server.wakeups >= closed_at + 1000, limit=10)
+            assert loop.is_alive()
+        finally:
+            server.shutdown()
+            loop.join()
+
+
 class CountingThread(threading.Thread):
     alive_checks = 0
+    joined: list[threading.Thread] = []
+
+    def join(self, timeout: float | None = None) -> None:
+        CountingThread.joined.append(self)
+        super().join(timeout)
 
     def is_alive(self) -> bool:
         CountingThread.alive_checks += 1
@@ -591,11 +723,15 @@ class TestThreadingMixIn:
             servers.append(server)
             return server
 
+        make.release = release  # type: ignore[attr-defined]
         yield make
         release.set()
         for server in servers:
             server.block_on_close = True
             server.server_close()
+            closer = getattr(server, "closer", None)
+            if closer is not None:
+                closer.join()  # it may still be joining, and recording that, for the test
 
     @pytest.mark.parametrize("threads", [10, 200])
     def test_each_request_checks_every_tracked_thread(
@@ -611,8 +747,13 @@ class TestThreadingMixIn:
         assert CountingThread.alive_checks == threads
         assert len(server._threads) == threads + 1  # noqa: SLF001
 
-    def test_daemon_threads_are_not_tracked(self, blocked: Callable[..., Any]) -> None:
-        server = blocked(daemon_threads=True)
+    @pytest.mark.parametrize(
+        "attributes", [{"block_on_close": False}, {"daemon_threads": True}], ids=str
+    )
+    def test_threads_can_be_left_untracked(
+        self, blocked: Callable[..., Any], attributes: dict[str, bool]
+    ) -> None:
+        server = blocked(**attributes)
         for _ in range(50):
             server.process_request(FakeRequest(), ("peer", 0))
 
@@ -620,11 +761,12 @@ class TestThreadingMixIn:
         server.process_request(FakeRequest(), ("peer", 0))
 
         assert CountingThread.alive_checks == 0
-        assert len(server._threads) == 0  # noqa: SLF001
+        assert not isinstance(server._threads, list) or not server._threads  # noqa: SLF001
 
     @staticmethod
     def close_returns_within(server: socketserver.ThreadingTCPServer, seconds: float) -> bool:
         closer = threading.Thread(target=server.server_close)
+        server.closer = closer  # type: ignore[attr-defined]
         closer.start()
         closer.join(seconds)
         return not closer.is_alive()
@@ -645,6 +787,31 @@ class TestThreadingMixIn:
         server.process_request(FakeRequest(), ("peer", 0))
 
         assert self.close_returns_within(server, 5)
+
+    def test_block_on_close_is_too_late_after_a_request(self, blocked: Callable[..., Any]) -> None:
+        server = blocked()
+        server.process_request(FakeRequest(), ("peer", 0))
+        server.block_on_close = False
+        server.process_request(FakeRequest(), ("peer", 0))
+
+        assert len(server._threads) == 2  # noqa: SLF001
+        assert not self.close_returns_within(server, 0.2)
+
+    @pytest.mark.parametrize("threads", [10, 200])
+    def test_leaving_a_with_block_joins_every_tracked_thread(
+        self, blocked: Callable[..., Any], threads: int
+    ) -> None:
+        with blocked() as server:
+            for _ in range(threads):
+                server.process_request(FakeRequest(), ("peer", 0))
+            tracked = list(server._threads)  # noqa: SLF001
+            assert len(tracked) == threads
+            blocked.release.set()  # type: ignore[attr-defined]
+            CountingThread.joined = []
+
+        assert Counter(CountingThread.joined) == Counter(tracked)
+        server.server_close()
+        assert len(CountingThread.joined) == threads
 
     def test_a_failing_thread_is_reported_and_shut_down(self) -> None:
         class Fail(socketserver.BaseRequestHandler):
@@ -708,6 +875,27 @@ class TestForkingMixIn:
         assert server.calls[0] == (-1, 0)
         assert len(server.active_children) == server.max_children - 1
         assert len(server.calls) == server.max_children
+
+    def test_over_max_children_it_blocks_until_fewer_are_left(self, server: Any) -> None:
+        server.block_on_close = False
+        server.active_children = set(range(10_000, 10_000 + server.max_children + 2))
+
+        server.server_close()
+
+        assert server.calls[:3] == [(-1, 0)] * 3
+        assert server.calls.count((-1, 0)) == 3
+        assert len(server.active_children) == server.max_children - 1
+
+    @pytest.mark.parametrize("children", [10, 1_000])
+    def test_leaving_a_with_block_waits_for_every_child(self, server: Any, children: int) -> None:
+        server.max_children = children + 1
+        with server:
+            server.active_children = set(range(10_000, 10_000 + children))
+
+        waits = [(pid, 0) for pid in range(10_000, 10_000 + children)]
+        assert sorted(server.calls) == waits
+        server.server_close()
+        assert sorted(server.calls) == waits
 
     @pytest.mark.parametrize("block", [True, False])
     def test_server_close_waits_unless_told_not_to(self, server: Any, block: bool) -> None:

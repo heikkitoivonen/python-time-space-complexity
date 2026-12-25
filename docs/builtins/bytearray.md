@@ -20,7 +20,8 @@ the slice covered, or the items of an iterable), `m` is the bytes in a pattern (
 `suffix`, `sep`), `p` is the parts handed to `join()`, and `w` is the bytes in the result where
 that differs from `n`. An item of an iterable is an `int` in `range(256)`, read at O(1), and
 the `decode()` row assumes a codec and error handler whose cost and output are proportional to
-their input, as the byte-oriented codecs are. A structured codec can cost more.
+their input, as the byte-oriented codecs are. A structured codec can cost more. The `%` row
+assumes values whose formatting costs what it emits.
 
 ## Complexity Reference
 
@@ -28,21 +29,26 @@ their input, as the byte-oriented codecs are. A structured codec can cost more.
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `len(ba)` | O(1) | O(1) | |
-| `ba[i]`, `ba[i] = v` | O(1) | O(1) | An `int` in `range(256)` either way |
-| `ba[a:b]`, `ba[a:b:step]` | O(k) | O(k) | A new `bytearray` of the k bytes covered; `memoryview(ba)` is the O(1) alternative |
-| `ba[a:b] = data` | O(n + k) | O(k), O(n) when the buffer grows or compacts | O(k) when the slice keeps its length; a change of length shifts the tail, except when it shortens a slice at the front, where the start offset moves instead. `data` is copied to a temporary unless it is another `bytearray` |
-| `del ba[i]`, `del ba[a:b]` | O(n) | O(1), O(n) on compaction | Shifts the tail; deleting a prefix advances the start offset instead, amortized O(1) |
-| `x in ba` | O(n) | O(1) | `x` is an `int` or bytes-like; one longer than the bytearray returns at once |
-| `ba + other` | O(n + k) | O(n + k) | A new `bytearray` |
-| `ba += other` | O(k) amortized | O(k) amortized | In place; `other` is any bytes-like |
-| `ba * count` | O(n·count) | O(n·count) | A new `bytearray`; an empty one, at O(1), for a count of 0 or less |
-| `ba *= count` | O(n·count), O(n) worst case when count ≤ 0 | O(n·count) | Grows in place; a count of 0 or less empties the buffer and releases it, as `clear()` does |
-| `ba == other`, `ba != other` | O(n) | O(1) | O(1) when the lengths differ; `<` and the other orderings walk to the first difference |
-| `for x in ba` | O(n) | O(1) | One `int` per byte; `iter(ba)` on its own is O(1) |
+| `len(ba)`, `bytearray.__len__()` | O(1) | O(1) | |
+| `ba[i]`, `ba[i] = v`, `bytearray.__getitem__(i)`, `bytearray.__setitem__(i, v)` | O(1) | O(1) | An `int` in `range(256)` either way |
+| `ba[a:b]`, `ba[a:b:step]`, `bytearray.__getitem__(slice)` | O(k) | O(k) | A new `bytearray` of the k bytes covered; `memoryview(ba)` is the O(1) alternative |
+| `ba[a:b] = data`, `bytearray.__setitem__(slice, data)` | O(n + k) | O(k), O(n) when the buffer grows or compacts | O(k) when the slice keeps its length; a change of length shifts the tail, except when it shortens a slice at the front, where the start offset moves instead. `data` is copied to a temporary unless it is another `bytearray` |
+| `del ba[i]`, `del ba[a:b]`, `bytearray.__delitem__(key)` | O(n) | O(1), O(n) on compaction | Shifts the tail; deleting a prefix advances the start offset instead, amortized O(1) |
+| `x in ba`, `bytearray.__contains__(x)` | O(n) | O(1) | `x` is an `int` or bytes-like; one longer than the bytearray returns at once |
+| `ba + other`, `bytearray.__add__(other)` | O(n + k) | O(n + k) | A new `bytearray` |
+| `ba += other`, `bytearray.__iadd__(other)` | O(k) amortized | O(k) amortized | In place; `other` is any bytes-like |
+| `ba * count`, `count * ba`, `bytearray.__mul__(count)`, `bytearray.__rmul__(count)` | O(n·count) | O(n·count) | A new `bytearray`; an empty one, at O(1), for a count of 0 or less |
+| `ba *= count`, `bytearray.__imul__(count)` | O(n·count), O(n) worst case when count ≤ 0 | O(n·count) | Grows in place; a count of 0 or less empties the buffer and releases it, as `clear()` does |
+| `ba % values`, `bytearray.__mod__(values)` | O(n + w) | O(n + w) | A new `bytearray`; w = result length |
+| `bytearray.__rmod__(other)` | O(1), O(k + w) when `other` is a bytearray | O(1), O(k + w) when `other` is a bytearray | Returns `NotImplemented` for any other `other`, so `5 % ba` raises `TypeError`; a bytearray `other` is formatted with `ba` as its values. `b"%s" % ba` never reaches it: `bytes` formats it |
+| `ba == other`, `ba != other`, `bytearray.__eq__(other)`, `bytearray.__ne__(other)` | O(n) | O(1) | O(1) when the lengths differ |
+| `ba < other`, `ba <= other`, `ba > other`, `ba >= other`, `bytearray.__lt__(other)`, `bytearray.__le__(other)`, `bytearray.__gt__(other)`, `bytearray.__ge__(other)` | O(min(n, k)) | O(1) | Stops at the first byte that differs, and compares the lengths only when there is none |
+| `iter(ba)`, `bytearray.__iter__()` | O(1) | O(1) | |
+| `for x in ba` | O(n) | O(1) | One `int` per byte |
 | `hash(ba)` | O(1) | O(1) | Raises `TypeError`; a bytearray is not hashable |
 | `bytes(ba)` | O(n) | O(n) | An immutable copy |
-| `memoryview(ba)` | O(1) | O(1) | Shares the buffer and pins its length: any resize raises `BufferError` until the view is released |
+| `memoryview(ba)`, `bytearray.__buffer__(flags)` | O(1) | O(1) | Shares the buffer and pins its length: any resize raises `BufferError` until the view is released. `bytearray.__buffer__()` is Python 3.12+ |
+| `view.release()`, `bytearray.__release_buffer__(view)` | O(1) | O(1) | The length is free to change again once no view remains. `bytearray.__release_buffer__()` is Python 3.12+ |
 
 ### Mutation
 
@@ -103,6 +109,15 @@ receiver.
 | `decode(encoding='utf-8', errors='strict')` | O(n) | O(n) | |
 | `hex(sep, bytes_per_sep)` | O(n) | O(n) | Two characters per byte |
 | `bytearray.fromhex(string)` | O(k) | O(k) | k = characters in `string`; the inverse of `hex()`. Class method, covered on [bytearray()](bytearray_func.md) |
+
+### Object protocol
+
+| Operation | Time | Space | Notes |
+|-----------|------|-------|-------|
+| `ba.name`, `bytearray.__getattribute__(name)` | O(1) | O(1) | |
+| `repr(ba)`, `str(ba)`, `bytearray.__repr__()`, `bytearray.__str__()` | O(n) | O(n) | `str()` returns the same text, and under `python -b` also issues a `BytesWarning` |
+| `sys.getsizeof(ba)`, `bytearray.__sizeof__()`, `bytearray.__alloc__()` | O(1) | O(1) | Read the allocation, so each counts the overallocated space that `len()` does not |
+| `bytearray.__reduce__()`, `bytearray.__reduce_ex__(protocol)` | O(n) | O(n) | Copies all n bytes into the arguments it returns |
 
 ## Growing a Bytearray
 

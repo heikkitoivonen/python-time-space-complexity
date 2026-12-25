@@ -5,8 +5,9 @@ ABCs, and what each mixin method costs in calls to the abstract methods a
 subclass supplies. Both are settled by counting. Probe subclasses of
 `numbers.Number` count how often the ABC machinery reaches their
 `__subclasshook__`, and recording subclasses of each ABC count their abstract
-method calls. Only `Rational.__float__()`, the one mixin whose cost is not a
-count of calls, is settled by traced allocation and a stopwatch.
+method calls. The two mixins whose cost is more than a count of calls,
+`Rational.__float__()` and `Integral.__float__()`, are also timed, the first
+with its allocation traced.
 
 Measurement scope:
 
@@ -31,7 +32,15 @@ Measurement scope:
   receive no mixin.
 * `Number` has no abstract methods, sets `__hash__ = None`, and a subclass of
   it is unhashable. Each lower ABC's abstract methods are asserted to be
-  exactly those the page's rows list.
+  exactly those the page's rows list. Called on the ABC itself, each abstract
+  body raises `NotImplementedError`, except `Complex.__complex__()`, which
+  returns `None`.
+* Abstract operations, on recording subclasses: each operator, builtin or
+  `math` call a row names makes one call, to the dunder beside it, reflected
+  forms with an int on the left; three-argument `pow()` hands the modulus to
+  the same `__pow__`, and raises `TypeError` for a subclass whose `__pow__`
+  takes only an exponent. With no `__gt__` or `__ge__`, `x > y` is one
+  `y.__lt__(x)` and `x >= y` one `y.__le__(x)`, logged with receivers.
 * Mixins, on recording subclasses: `bool(z)` is one `__eq__`, or one `__ne__`
   and no `__eq__` when the subclass defines `__ne__`; `z - w` is one
   `w.__neg__` and one `z.__add__`, `5 - z` one `z.__neg__` and one
@@ -42,7 +51,8 @@ Measurement scope:
   `Real.imag` is `0` with no call, `complex(x)` one `__float__`,
   `divmod(x, 5)` one `__floordiv__` and one `__mod__`, `divmod(5, x)` one
   `__rfloordiv__` and one `__rmod__`. `float(q)` on a `Rational` reads
-  `numerator` and `denominator` once each. `operator.index(i)` and
+  `numerator` and `denominator` once each, and calls `__int__` once on each
+  term when the terms are not ints. `operator.index(i)` and
   `float(i)` on an `Integral` are one `__int__` each, `Integral.numerator`
   one `__pos__`, `Integral.denominator` is `1` with no call. `float(i)` on
   an `Integral` whose `__int__` returns 2**10_000_000 costs between x20 and
@@ -65,13 +75,14 @@ Not settled here:
   class's MRO; the tests count the registry and subclass terms, not L.
 * `register()` is priced at two `issubclass()` checks, read from
   `_abc__abc_register_impl`; the tests show its effect on the token.
-* Each abstract method is counted as O(1); the pages of the concrete types
-  price the real ones. That most ints stop `float()`'s scan after a few
+* What an abstract method costs is the subclass's to decide, so its rows carry
+  no bound; the mixin rows count each such call as O(1), and the pages of the
+  concrete types price the real ones. That most ints stop `float()`'s scan after a few
   digits is measured in tests/test_float_func_complexity.py.
 * `Rational.__float__()` is measured on terms of equal size with a finite
   quotient; a quotient that overflows or underflows, and terms of very
   different sizes, are not varied.
-* Lib/numbers.py is unchanged in behaviour from 3.11 to 3.14, so the page has
+* Lib/numbers.py is unchanged in behaviour from 3.11 to 3.15, so the page has
   no version-bounded row.
 """
 
@@ -79,6 +90,8 @@ from __future__ import annotations
 
 import abc
 import gc
+import inspect
+import math
 import numbers
 import operator
 import pathlib
@@ -405,6 +418,148 @@ class TestTheTower:
         )
 
 
+class TestAbstractMethods:
+    """The rows bounded by the subclass: each operation is one call to the
+    abstract method named beside it, whose own body does no work."""
+
+    def test_the_abstract_bodies_raise_except_complex(self) -> None:
+        raised = 0
+        for cls in (numbers.Complex, numbers.Real, numbers.Rational, numbers.Integral):
+            for name, member in vars(cls).items():
+                if not getattr(member, "__isabstractmethod__", False):
+                    continue
+                func: Any = member.fget if isinstance(member, property) else member
+                required = [
+                    parameter
+                    for parameter in inspect.signature(func).parameters.values()
+                    if parameter.default is parameter.empty
+                ]
+                arguments = [None] * len(required)
+                if name == "__complex__":
+                    assert func(*arguments) is None
+                    continue
+                with pytest.raises(NotImplementedError):
+                    func(*arguments)
+                raised += 1
+
+        assert raised == 41
+
+    @pytest.mark.parametrize(
+        ("base", "operation", "method"),
+        [
+            (numbers.Complex, lambda z: z + 5, "__add__"),
+            (numbers.Complex, lambda z: z * 5, "__mul__"),
+            (numbers.Complex, lambda z: z / 5, "__truediv__"),
+            (numbers.Complex, lambda z: z**5, "__pow__"),
+            (numbers.Complex, lambda z: 5 + z, "__radd__"),
+            (numbers.Complex, lambda z: 5 * z, "__rmul__"),
+            (numbers.Complex, lambda z: 5 / z, "__rtruediv__"),
+            (numbers.Complex, lambda z: 5**z, "__rpow__"),
+            (numbers.Complex, operator.neg, "__neg__"),
+            (numbers.Complex, operator.pos, "__pos__"),
+            (numbers.Complex, abs, "__abs__"),
+            (numbers.Complex, lambda z: z == 5, "__eq__"),
+            (numbers.Real, lambda x: x // 5, "__floordiv__"),
+            (numbers.Real, lambda x: x % 5, "__mod__"),
+            (numbers.Real, lambda x: 5 // x, "__rfloordiv__"),
+            (numbers.Real, lambda x: 5 % x, "__rmod__"),
+            (numbers.Real, lambda x: x < 5, "__lt__"),
+            (numbers.Real, lambda x: x <= 5, "__le__"),
+            (numbers.Real, math.trunc, "__trunc__"),
+            (numbers.Real, math.floor, "__floor__"),
+            (numbers.Real, math.ceil, "__ceil__"),
+            (numbers.Real, round, "__round__"),
+            (numbers.Real, lambda x: round(x, 2), "__round__"),
+            (numbers.Integral, lambda i: i**5, "__pow__"),
+            (numbers.Integral, lambda i: pow(i, 5, 7), "__pow__"),
+            (numbers.Integral, lambda i: i & 5, "__and__"),
+            (numbers.Integral, lambda i: i | 5, "__or__"),
+            (numbers.Integral, lambda i: i ^ 5, "__xor__"),
+            (numbers.Integral, lambda i: i << 5, "__lshift__"),
+            (numbers.Integral, lambda i: i >> 5, "__rshift__"),
+            (numbers.Integral, operator.invert, "__invert__"),
+            (numbers.Integral, lambda i: 5 & i, "__rand__"),
+            (numbers.Integral, lambda i: 5 | i, "__ror__"),
+            (numbers.Integral, lambda i: 5 ^ i, "__rxor__"),
+            (numbers.Integral, lambda i: 5 << i, "__rlshift__"),
+            (numbers.Integral, lambda i: 5 >> i, "__rrshift__"),
+        ],
+    )
+    def test_each_operation_is_one_call(
+        self, base: Any, operation: Callable[[Any], Any], method: str
+    ) -> None:
+        calls = Calls()
+        x = concrete(base, calls)()
+        calls.reset()
+
+        assert operation(x) is x, "the subclass's method supplies the result"
+        assert calls.counts == {method: 1}
+
+    @pytest.mark.parametrize(
+        ("base", "convert", "method", "value"),
+        [
+            (numbers.Complex, complex, "__complex__", 2 + 3j),
+            (numbers.Real, float, "__float__", 1.5),
+            (numbers.Integral, int, "__int__", 7),
+        ],
+    )
+    def test_each_conversion_is_one_call(
+        self, base: Any, convert: Callable[[Any], Any], method: str, value: Any
+    ) -> None:
+        calls = Calls()
+
+        def converted(self: Any) -> Any:
+            calls.hit(method)
+            return value
+
+        x = concrete(base, calls, **{method: converted})()
+        calls.reset()
+
+        assert convert(x) == value
+        assert calls.counts == {method: 1}
+
+    def test_pow_hands_the_modulus_to_the_same_method(self) -> None:
+        received: list[tuple[Any, Any]] = []
+
+        def power(self: Any, exponent: Any, modulus: Any = None) -> Any:
+            received.append((exponent, modulus))
+            return self
+
+        i = concrete(numbers.Integral, Calls(), __pow__=power)()
+
+        _ = i**5
+        pow(i, 5, 7)
+        assert received == [(5, None), (5, 7)]
+
+    def test_a_subclass_may_leave_the_modulus_out(self) -> None:
+        i = concrete(numbers.Integral, Calls(), __pow__=lambda self, exponent: exponent)()
+
+        assert i**5 == 5
+        with pytest.raises(TypeError):
+            pow(i, 5, 7)
+
+    def test_gt_and_ge_swap_the_operands_of_lt_and_le(self) -> None:
+        events: list[tuple[str, Any, Any]] = []
+
+        def lt(self: Any, other: Any) -> bool:
+            events.append(("lt", self, other))
+            return True
+
+        def le(self: Any, other: Any) -> bool:
+            events.append(("le", self, other))
+            return True
+
+        def same(self: Any, other: Any) -> bool:
+            return self is other
+
+        recording = concrete(numbers.Real, Calls(), __lt__=lt, __le__=le, __eq__=same)
+        x, y = recording(), recording()
+
+        assert x > y
+        assert x >= y
+        assert events == [("lt", y, x), ("le", y, x)]
+
+
 class TestComplexMixins:
     """`bool(z)` is one `!=`; `z - w` and `w - z` are one negation and one
     addition."""
@@ -414,6 +569,7 @@ class TestComplexMixins:
 
         def eq(self: Any, other: Any) -> bool:
             calls.hit("__eq__")
+            assert other == 0
             return False
 
         z = concrete(numbers.Complex, calls, __eq__=eq)()
@@ -431,6 +587,7 @@ class TestComplexMixins:
 
         def ne(self: Any, other: Any) -> bool:
             calls.hit("__ne__")
+            assert other == 0
             return False
 
         z = concrete(numbers.Complex, calls, __eq__=eq, __ne__=ne)()
@@ -546,8 +703,8 @@ class TestRealMixins:
 
 
 class TestRationalFloat:
-    """`float(q)` | O(d) | O(d): one read of each term, then an int true
-    division of the whole terms; `Fraction` inherits it."""
+    """`float(q)` | O(d) | O(d): one read and one `int()` of each term,
+    then an int true division of the whole terms; `Fraction` inherits it."""
 
     def test_it_reads_each_term_once(self) -> None:
         calls = Calls()
@@ -566,6 +723,27 @@ class TestRationalFloat:
 
         assert float(q) == 0.25
         assert calls.counts == {"numerator": 1, "den": 1}
+
+    def test_it_calls_int_once_on_each_term(self) -> None:
+        converted: list[str] = []
+
+        def term(value: int, name: str) -> Any:
+            def to_int(self: Any) -> int:
+                converted.append(name)
+                return value
+
+            return concrete(numbers.Integral, Calls(), __int__=to_int)()
+
+        numerator, denominator = term(1, "numerator"), term(4, "denominator")
+        q = concrete(
+            numbers.Rational,
+            Calls(),
+            numerator=property(lambda self: numerator),
+            denominator=property(lambda self: denominator),
+        )()
+
+        assert float(q) == 0.25
+        assert converted == ["numerator", "denominator"]
 
     def test_fraction_inherits_it(self) -> None:
         assert Fraction.__float__ is numbers.Rational.__float__  # pyright: ignore[reportUnknownMemberType]

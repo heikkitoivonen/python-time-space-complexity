@@ -28,14 +28,22 @@ Measurement scope:
   the peak over 2,000. Iteration order is asserted on a two-map chain with a
   shared key. `dict(cm)`, `list(cm.items())` and `list(cm.values())` on the
   five-map chain each cost 5 + 4 + 3 + 2 + 1 `__getitem__` calls, one search
-  per key. `cm == dict` over 100,000 entries peaks above 1 MB, against a
-  zero peak for the same two dicts compared directly.
+  per key. `cm == dict` over 100,000 entries peaks above 1 MB, against
+  under 5 KB for the same two dicts compared directly; on the five-map chain
+  it searches once per key and calls the other dict's `items()` once.
 * `new_child()` shares every existing map and puts the given map, or a fresh
   dict of the keyword arguments, in front, writing the keyword arguments into
   the given map when both are supplied; `parents` shares the maps in a new
   list; `copy()` copies `maps[0]` and shares the rest; `fromkeys()` makes a
   one-map chain; `cm | other` leaves `cm` untouched; `other | cm` is a one-map
-  chain whose values follow the chain's precedence.
+  chain whose values follow the chain's precedence. `copy.copy(cm)` does what
+  `copy()` does. `|=` writes a list of pairs into `maps[0]`, while `|` and the
+  reflected `|` return `NotImplemented` for one and `cm | pairs` raises
+  `TypeError`.
+* `ChainMap.__missing__()` raises `KeyError`; a subclass whose `__missing__`
+  returns a value answers `cm[key]` with it, while `get()` returns its default
+  and `in` is `False`, and no map is written. `repr(cm)` is asserted on a
+  two-map chain and on a chain held in its own first map, shown as `...`.
 * `UserDict`: a recording `__setitem__` counts k calls for construction from
   a dict and from keyword arguments, k for `update()`, k for `fromkeys()`,
   zero for `|=`, n + k on the result of `|`, and n for a subclass's `copy()`;
@@ -52,8 +60,13 @@ Measurement scope:
   1,000,000 deleted slots above 10x the cost with 10,000 (x106 measured on
   aarch64 3.15.0), the d in O(n + d). `clear()` empties the dict on every
   version.
-  `ud == dict` over 100,000 entries peaks above 1 MB, against zero for
-  `ud.data == dict`.
+  `ud == dict` over 100,000 entries peaks above 1 MB, against under 5 KB
+  for `ud.data == dict`; `ud == other` reads each of the wrapper's keys once and
+  calls `other.items()` once. `copy.copy(ud)` on the recording subclass runs
+  no `__init__` and keeps a sentinel write count that `__setitem__` would
+  raise, with a distinct, equal `data`; `dict | ud` builds the subclass with
+  n + k writes and changes neither operand; `|` and the reflected `|` return
+  `NotImplemented` for a list of pairs; `repr(ud)` is `repr(ud.data)`.
 * `UserList`: construction copies a list and a `UserList` and consumes a
   generator; a recording `__init__` runs once for a slice, `copy()`, `+` and
   `*`; a recording `__getitem__` is called n + 1 times by `list(ul)` and n
@@ -61,19 +74,44 @@ Measurement scope:
   `append()`, `insert()`, `pop()`, `remove()`, `clear()` and `extend()` are
   observed to call the same-named method on a recording `data`; `+=` accepts
   a generator; `==` and `<` compare against a list and against another
-  `UserList`.
-* `UserString`: `data` is the `str` passed in, and a non-`str` argument is
-  converted with `str()`. Indexing, slicing, iteration and the eighteen
-  text-returning methods return `type(us)`, a subclass included; the five
-  splitting methods return plain `str` inside a `list` or `tuple`; `join()`,
+  `UserList`, and so do `<=`, `>` and `>=`. `copy.copy(ul)` runs no
+  `__init__` on the counting subclass, and on a subclass whose constructor
+  takes an extra argument it keeps that attribute and copies `data`, where
+  `copy()` puts the instance in the extra argument and leaves `data` empty.
+  `list + ul`, `tuple + ul` and `2 * ul` return the subclass, while
+  `UserList([0]) + ul` returns the left operand's `UserList` and
+  `UserString("x") + ul` a `UserString`; `ul *= 3` keeps
+  the same wrapper and the same `data` list. `repr(ul)` is
+  `repr(ul.data)`.
+* `UserString`: `data` is the `str` passed in, and an argument that is
+  neither a `str` nor a `UserString` is converted with `str()`. Indexing,
+  slicing, iteration and the eighteen text-returning methods return
+  `type(us)`, a subclass included; the five splitting methods return plain
+  `str` inside a `list` or `tuple`; `join()`,
   `format()` and `format_map()` return `str`, `encode()` returns `bytes`, the
   searches return `int` or `bool`, and the predicates return `bool`.
-  `str(us)` is `data` itself and `hash(us)` equals `hash(data)`. `+` with a
-  non-`str` operand goes through `str()`; comparisons work against a `str`
+  `str(us)` is `data` itself and `hash(us)` equals `hash(data)`. `+` with an
+  `int` operand goes through `str()`; comparisons work against a `str`
   and a `UserString`; `maketrans` is `str.maketrans`; `int()` of a
   5,000-digit `UserString` raises `ValueError` under the default digit limit
   and `float()` of the same converts. A timing test puts `isascii()` on a
-  million-character string under 3x its cost on a thousand.
+  million-character string under 3x its cost on a thousand. `reversed(us)`
+  yields the subclass, and `2 * us` and `template % us` with a template
+  object that has no `__mod__` return it, while `"<%s>" % us` is a plain `str`, so `__rmod__` is
+  not reached from a `str` template. A `UserString` whose `__str__` raises is
+  held by its `data` in `UserString(other)` and joined by its `data` on
+  either side of `+`. `__getnewargs__()` returns `(data,)` holding `data`
+  itself, `copy.copy(us)` shares
+  it, and a pickle round trip keeps the subclass. `<=`, `>` and `>=` accept
+  a `str` and a `UserString`; `repr(us)` is `repr(us.data)`. A timing test
+  puts the first `hash()` of a 10,000,000-character string above 100x the
+  best of the repeats that follow.
+* `ChainMap[int]`, `UserDict[int]`, `UserList[int]` and `UserString[int]` are
+  `types.GenericAlias` instances whose origin is the class. Each class
+  inherits `__subclasshook__` from `Collection` or `Reversible`, which
+  returns `True` for `list` when asked as that ABC and `NotImplemented` when
+  asked as the class; a `dict`, `list` or `str` subclass is not a subclass
+  of the wrapper or of `ChainMap` until it is registered.
 * Every fenced Python block on the page runs in its own subprocess, and a
   mutated assertion in one of them is asserted to fail.
 
@@ -89,21 +127,36 @@ Not settled here:
   the one it removes. The timing test shows the quadratic total of `clear()`; that the
   per-call cost is the skipped slots is read from Objects/dictobject.c's
   iterator, which scans entries from the start of the table.
+* `cm.popitem()` costs what `dict.popitem()` costs on `maps[0]`, deleted
+  slots included, and iterating a `UserDict` costs the dict's own iteration;
+  both are the dict page's. The `KeyError` message a failed `del cm[key]` or
+  `cm.pop(key)` formats holds `repr(key)`, which is not priced. The
+  `__copy__` rows treat the instance's other attributes as a constant few,
+  and the `%` rows leave the cost of converting each argument to the str
+  page.
+* The `repr()` rows are priced in the length of the result and asserted on
+  their text only; `__class_getitem__` is priced O(1) for the handful of type
+  arguments an annotation carries. What `issubclass()` costs once the
+  inherited `__subclasshook__` has returned `NotImplemented` is the
+  collections.abc page's walk, tested there.
 * The `deque`, `defaultdict`, `Counter`, `namedtuple` and `OrderedDict` pages
   have their own test files.
 """
 
 from __future__ import annotations
 
+import copy
 import pathlib
+import pickle
 import re
 import subprocess
 import sys
 import textwrap
 import time
 import tracemalloc
+import types
 from collections import ChainMap, UserDict, UserList, UserString
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator, Reversible
 from typing import Any
 
 import pytest
@@ -467,13 +520,91 @@ class TestChainMapDerivedChains:
         assert flat.maps == [{"z": 26, "c": 3, "a": 1, "b": 2}]
 
 
+class RecordingItems(dict[str, int]):
+    """A dict that counts the `items()` calls made on it."""
+
+    items_calls = 0
+
+    def items(self) -> Any:
+        self.items_calls += 1
+        return super().items()
+
+
+class CountedChain(ChainMap[str, str]):
+    """A ChainMap subclass whose `__missing__` answers instead of raising."""
+
+    def __missing__(self, key: str) -> str:
+        return f"default for {key}"
+
+
+class TestChainMapProtocolMethods:
+    """`ChainMap.__missing__` | O(1) answers `cm[key]` only; `|=` takes pairs
+    and `|` needs a mapping; `copy.copy(cm)` | O(m + n); `repr(cm)` | O(w)."""
+
+    def test_missing_raises_key_error(self) -> None:
+        with pytest.raises(KeyError):
+            ChainMap({"a": 1}).__missing__("b")
+
+    def test_an_overridden_missing_answers_getitem_but_not_get_or_in(self) -> None:
+        chain = CountedChain({"a": "1"})
+
+        assert chain["b"] == "default for b"
+        assert chain.get("b") is None
+        assert "b" not in chain
+        assert chain.maps == [{"a": "1"}]
+
+    def test_inplace_or_takes_pairs_and_or_needs_a_mapping(self) -> None:
+        first: dict[str, int] = {}
+        chain = ChainMap(first, {"b": 2})
+
+        chain |= [("a", 1)]
+        assert first == {"a": 1}
+
+        assert chain.__or__([("c", 3)]) is NotImplemented  # type: ignore[operator]
+        assert chain.__ror__([("c", 3)]) is NotImplemented  # type: ignore[operator]
+        with pytest.raises(TypeError):
+            chain | [("c", 3)]  # type: ignore[operator]
+
+    def test_copy_copy_copies_the_first_map_and_shares_the_rest(self) -> None:
+        first, second = {"a": 1}, {"b": 2}
+        chain = ChainMap(first, second)
+
+        copied = copy.copy(chain)
+
+        assert type(copied) is ChainMap
+        assert copied.maps[0] == first and copied.maps[0] is not first
+        assert copied.maps[1] is second
+
+    def test_equality_flattens_both_operands(self) -> None:
+        chain, maps = five_maps()
+        other = RecordingItems({f"k{index}": index for index in range(1, 6)})
+
+        assert chain == other
+
+        assert other.items_calls == 1
+        assert [m.getitem for m in maps] == [5, 4, 3, 2, 1], "one search per key"
+
+    def test_repr_shows_each_map_in_order(self) -> None:
+        assert repr(ChainMap({"a": 1}, {"b": 2})) == "ChainMap({'a': 1}, {'b': 2})"
+        assert repr(CountedChain()) == "CountedChain({})"
+
+    def test_repr_of_a_chain_inside_its_own_map_is_an_ellipsis(self) -> None:
+        inner: dict[str, Any] = {}
+        chain = ChainMap(inner)
+        inner["me"] = chain
+
+        assert repr(chain) == "ChainMap({'me': ...})"
+
+
 class RecordingUserDict(UserDict[str, int]):
     """A UserDict subclass whose hooks count their calls."""
 
     writes: int
     reads: int
+    constructions = 0
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
+        RecordingUserDict.constructions += 1
         self.writes = 0
         self.reads = 0
         super().__init__(*args, **kwargs)
@@ -703,6 +834,56 @@ class TestUserDictEmptying:
         assert wrapped_peak > 1_000_000, f"UserDict == dict allocated only {wrapped_peak} bytes"
 
 
+class TestUserDictProtocolMethods:
+    """`copy.copy(ud)` | O(n) without `__init__` or `__setitem__`;
+    `other | ud` | O(n + k) through `__setitem__`; `repr(ud)` | the dict's."""
+
+    def test_copy_copy_copies_data_and_attributes_without_the_hooks(self) -> None:
+        recorded = RecordingUserDict({"a": 1, "b": 2})
+        recorded.writes = 100  # __setitem__ on the copy would add to it
+        RecordingUserDict.constructions = 0
+
+        copied = copy.copy(recorded)
+
+        assert RecordingUserDict.constructions == 0
+        assert type(copied) is RecordingUserDict
+        assert copied.data == recorded.data and copied.data is not recorded.data
+        assert copied.writes == 100
+
+    def test_reflected_or_builds_a_new_wrapper_through_the_hook(self) -> None:
+        recorded = RecordingUserDict({"a": 1, "b": 2})
+        plain = {"c": 3}
+
+        merged = plain | recorded
+
+        assert type(merged) is RecordingUserDict
+        assert merged.data == {"c": 3, "a": 1, "b": 2}
+        assert merged.writes == 3
+        assert plain == {"c": 3} and recorded.data == {"a": 1, "b": 2}
+
+    def test_or_refuses_an_operand_that_is_not_a_dict(self) -> None:
+        wrapped = UserDict({"a": 1})
+
+        assert wrapped.__or__([("b", 2)]) is NotImplemented  # type: ignore[arg-type]
+        assert wrapped.__ror__([("b", 2)]) is NotImplemented  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            wrapped | [("b", 2)]  # type: ignore[operator]
+
+    def test_equality_flattens_both_operands(self) -> None:
+        recorded = RecordingUserDict({"a": 1, "b": 2, "c": 3})
+        other = RecordingItems({"a": 1, "b": 2, "c": 3})
+
+        assert recorded == other
+
+        assert other.items_calls == 1
+        assert recorded.reads == 3
+
+    def test_repr_is_the_dicts(self) -> None:
+        wrapped = UserDict({"a": 1})
+
+        assert repr(wrapped) == repr(wrapped.data) == "{'a': 1}"
+
+
 class RecordingList(list[int]):
     """A list that records which of its methods a UserList forwards to."""
 
@@ -832,6 +1013,78 @@ class TestUserListForwardsAndRebuilds:
         assert wrapped < UserList([2])
 
 
+class NeedsTag(UserList[int]):
+    """A UserList subclass whose constructor needs an extra argument."""
+
+    def __init__(self, tag: str, initlist: Any = None) -> None:
+        self.tag = tag
+        super().__init__(initlist)
+
+
+class TestUserListProtocolMethods:
+    """`copy.copy(ul)` | O(n) without `__init__`; `other + ul`, `k * ul` |
+    new wrappers; `ul *= k` | in place; all four orderings; `repr(ul)`."""
+
+    def test_copy_copy_works_where_copy_needs_the_constructor(self) -> None:
+        wrapped = NeedsTag("t", [1, 2])
+
+        copied = copy.copy(wrapped)
+
+        assert type(copied) is NeedsTag and copied.tag == "t"
+        assert copied.data == [1, 2] and copied.data is not wrapped.data
+        rebuilt = wrapped.copy()  # NeedsTag(wrapped): the wrapper lands in tag, not data
+        assert rebuilt.tag is wrapped and rebuilt.data == []
+
+    def test_copy_copy_does_not_construct(self) -> None:
+        wrapped = ConstructedList([1, 2])
+        ConstructedList.constructions = 0
+
+        copied = copy.copy(wrapped)
+
+        assert ConstructedList.constructions == 0
+        assert type(copied) is ConstructedList and copied == wrapped
+
+    def test_reflected_add_and_mul_return_the_wrapper(self) -> None:
+        ConstructedList.constructions = 0
+        wrapped = ConstructedList([1, 2])
+
+        for result, expected in (
+            ([0] + wrapped, [0, 1, 2]),
+            ((0,) + wrapped, [0, 1, 2]),
+            (2 * wrapped, [1, 2, 1, 2]),
+        ):
+            assert type(result) is ConstructedList and result.data == expected
+
+    def test_a_userlist_or_userstring_on_the_left_runs_its_own_add(self) -> None:
+        result = UserList([0]) + ConstructedList([1, 2])
+        text = UserString("x") + ConstructedList([1, 2])
+
+        assert type(result) is UserList and result.data == [0, 1, 2]
+        assert type(text) is UserString and text == "x[1, 2]"
+
+    def test_inplace_mul_keeps_the_object_and_its_list(self) -> None:
+        wrapped = UserList([1, 2])
+        original, data = wrapped, wrapped.data
+
+        wrapped *= 3
+
+        assert wrapped is original
+        assert wrapped.data is data and data == [1, 2] * 3
+
+    def test_all_orderings_accept_lists_and_userlists(self) -> None:
+        wrapped = UserList([1, 2])
+
+        for other in ([1, 2], UserList([1, 2])):
+            assert wrapped <= other and wrapped >= other
+            assert not wrapped < other and not wrapped > other
+        assert wrapped > [1] and wrapped > UserList([1])
+
+    def test_repr_is_the_lists(self) -> None:
+        wrapped = UserList([1, 2])
+
+        assert repr(wrapped) == repr(wrapped.data) == "[1, 2]"
+
+
 class Tagged(UserString):
     """A UserString subclass, to show the result type follows the instance."""
 
@@ -957,6 +1210,145 @@ class TestUserStringResultTypes:
             f"isascii() took {long_ns:.0f}ns on a million characters and {short_ns:.0f}ns on "
             "a thousand"
         )
+
+
+class NoStr(UserString):
+    """A UserString whose `str()` fails, to show which paths avoid it."""
+
+    def __str__(self) -> str:
+        raise AssertionError("str() was called")
+
+
+class Template:
+    """A non-str template: no `__mod__`, so `%` falls to the right operand."""
+
+    def __str__(self) -> str:
+        return "<%s>"
+
+
+class TestUserStringProtocolMethods:
+    """`reversed(us)`, `k * us`, `template % us` | new wrappers, `str`
+    templates excepted; `copy.copy(us)` | shares `data`; `hash(us)` | kept
+    after the first call; all four orderings; `repr(us)`."""
+
+    def test_reversed_wraps_each_character(self) -> None:
+        characters = list(reversed(Tagged("abc")))
+
+        assert characters == ["c", "b", "a"]
+        assert all(type(char) is Tagged for char in characters)
+
+    def test_a_userstring_contributes_its_data_without_str(self) -> None:
+        source = "abc"
+        other = NoStr(source)
+
+        assert UserString(other).data is source
+        joined = Tagged("x") + other
+        assert type(joined) is Tagged and joined == "xabc"
+        joined_left = other + Tagged("x")  # the left operand's __add__ handles it
+        assert type(joined_left) is NoStr and joined_left.data == "abcx"
+        with pytest.raises(AssertionError):
+            str(other)
+
+    def test_reflected_mul_wraps(self) -> None:
+        assert type(2 * Tagged("ab")) is Tagged and 2 * Tagged("ab") == "abab"
+
+    def test_a_str_template_formats_the_wrapper_itself(self) -> None:
+        text = Tagged("ab")
+
+        formatted = "<%s>" % text  # noqa: UP031 - the % operator is the subject
+
+        assert type(formatted) is str and formatted == "<ab>"
+
+    def test_rmod_wraps_the_formatted_template(self) -> None:
+        formatted = Template() % Tagged("ab")  # type: ignore[operator]
+
+        assert type(formatted) is Tagged and formatted == "<ab>"
+
+    def test_copy_copy_and_getnewargs_share_the_str(self) -> None:
+        text = Tagged("abc")
+
+        (argument,) = text.__getnewargs__()
+        copied = copy.copy(text)
+
+        assert argument is text.data
+        assert type(copied) is Tagged and copied.data is text.data
+        restored = pickle.loads(pickle.dumps(text))
+        assert type(restored) is Tagged and restored == text
+
+    def test_all_orderings_accept_strs_and_userstrings(self) -> None:
+        text = UserString("b")
+
+        for other in ("b", UserString("b")):
+            assert text <= other and text >= other
+            assert not text < other and not text > other
+        assert text > "a" and text > UserString("a")
+
+    def test_repr_is_the_strs(self) -> None:
+        text = UserString("a'b")
+
+        assert repr(text) == repr(text.data)
+
+    @pytest.mark.timing
+    def test_hash_is_kept_after_the_first_call(self) -> None:
+        text = UserString("ab" * 5_000_000)  # a new str, not yet hashed
+
+        start = time.perf_counter_ns()
+        first = hash(text)
+        first_ns = time.perf_counter_ns() - start
+        again_ns = best_ns(lambda: hash(text), inner=200)
+
+        assert hash(text) == first == hash(text.data)
+        assert first_ns > again_ns * 100, (
+            f"the first hash of 10,000,000 characters took {first_ns}ns and a repeat "
+            f"{again_ns:.0f}ns"
+        )
+
+
+class TestSubscriptionAndSubclassHooks:
+    """`Class[...]`, `Class.__class_getitem__()` | O(1) a `GenericAlias`;
+    `Class.__subclasshook__(C)` | O(1) `NotImplemented`, so only real and
+    registered subclasses count."""
+
+    CLASSES = (ChainMap, UserDict, UserList, UserString)
+
+    @pytest.mark.parametrize("cls", CLASSES)
+    def test_subscription_is_a_generic_alias_of_the_class(self, cls: type) -> None:
+        alias = cls[int]  # type: ignore[index]
+
+        assert isinstance(alias, types.GenericAlias)
+        assert alias.__origin__ is cls and alias.__args__ == (int,)
+
+    @pytest.mark.parametrize(
+        ("cls", "hook_owner"),
+        [
+            (ChainMap, Collection),
+            (UserDict, Collection),
+            (UserList, Reversible),
+            (UserString, Reversible),
+        ],
+    )
+    def test_the_inherited_hook_answers_only_for_its_own_abc(
+        self, cls: type, hook_owner: type
+    ) -> None:
+        assert "__subclasshook__" not in vars(cls)
+        inherited = vars(hook_owner)["__subclasshook__"].__func__
+        assert cls.__subclasshook__.__func__ is inherited  # type: ignore[attr-defined]
+        assert hook_owner.__subclasshook__(list) is True  # type: ignore[attr-defined]
+        assert cls.__subclasshook__(list) is NotImplemented  # type: ignore[attr-defined]
+        assert cls.__subclasshook__(cls) is NotImplemented  # type: ignore[attr-defined]
+
+    @pytest.mark.parametrize(
+        ("base", "target"),
+        [(dict, ChainMap), (dict, UserDict), (list, UserList), (str, UserString)],
+    )
+    def test_a_class_with_every_method_is_not_a_subclass_until_registered(
+        self, base: type, target: type
+    ) -> None:
+        structural = type("Structural", (base,), {})
+
+        assert not issubclass(structural, target)
+        target.register(structural)  # type: ignore[attr-defined]
+        assert issubclass(structural, target)
 
 
 def _blocks() -> list[tuple[int, str]]:

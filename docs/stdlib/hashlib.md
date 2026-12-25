@@ -32,6 +32,8 @@ per algorithm, so a bound in them alone is constant for a given hash.
 | `hash.digest()` | O(k) | O(k) | A snapshot: the state is copied and the copy finalized, so the object stays usable and the cost is independent of what was hashed |
 | `hash.hexdigest()` | O(k) | O(k) | The same snapshot rendered as 2k hex characters |
 | `hash.copy()` | O(b) | O(b) | Copies the state; the two objects then diverge freely. The cheap way to hash many inputs sharing a prefix |
+| `copy.copy(h)`, `copy.deepcopy(h)`, `pickle.dumps(h)` | O(1) | O(1) | Raises `TypeError` at the default protocol, for every hash object: only `hash.copy()` duplicates the state, and it cannot be saved to resume later |
+| `repr(h)`, `hash.__repr__()` | O(1) | O(1) | Names the algorithm, the type and the address, as in `<sha256 _hashlib.HASH object @ 0x...>`, never the digest. The objects `hashlib.blake2b()` and `hashlib.blake2s()` return, and those of the built-in fallbacks for an algorithm OpenSSL does not supply, have `object`'s repr |
 | `hash.name`, `hash.digest_size`, `hash.block_size` | O(1) | O(1) | `digest_size` is 0 for a SHAKE, whose length is chosen per call |
 
 ### shake

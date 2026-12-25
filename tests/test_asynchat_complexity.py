@@ -54,6 +54,13 @@ Measurement scope:
   terminator. The two buffer sizes are 65536; `readable()` is always true and
   `writable()` follows the queue; `use_encoding` encodes a `str` terminator
   with Latin-1, so `set_terminator()` then costs O(t) for the encoding.
+* `repr()` of a connected socket-pair channel names its class, `connected`
+  and the pair's empty `AF_UNIX` address as `''`; a `(host, port)` address
+  is shown as `host:port`, an IPv6 4-tuple and a 10,000-character path by
+  their `repr()`, and `listening` replaces `connected` while accepting with a
+  non-empty address. The path's repr is the whole of it, so the result grows
+  by the address's length; a channel without a socket shows the class alone.
+  The class's module and qualified name are fixed per class and not varied.
 * Every fenced Python block runs in its own subprocess. The four that import
   `asynchat` run on 3.11 only; the `asyncio` one runs everywhere and
   carries the runner's mutation check.
@@ -83,8 +90,10 @@ Not settled here:
   they run on here. Socket buffer sizes, non-`bytes` data other than `memoryview`, and the
   cost of the caller's callbacks are not varied.
 * The module imports `asyncore` and `collections.deque`; those names are not
-  part of its API. Inherited `asyncore.dispatcher` methods belong to
-  docs/stdlib/asyncore.md.
+  part of its API. Inherited `asyncore.dispatcher` methods other than
+  `__repr__` belong to docs/stdlib/asyncore.md. That `repr()` adds nothing
+  sized but the address text is read from Lib/asyncore.py's
+  `dispatcher.__repr__`.
 """
 
 from __future__ import annotations
@@ -506,6 +515,35 @@ class TestQueueAndAttributes:
             chat.collect_incoming_data(b"x")
         with pytest.raises(NotImplementedError):
             chat.found_terminator()
+
+
+class TestRepr:
+    """`repr(chat)` is O(a): the class, the connection state and the address,
+    whose text is the only part that grows."""
+
+    def test_a_connected_channel_shows_its_state_and_address(
+        self, channel: Callable[..., Any]
+    ) -> None:
+        chat = channel()
+        assert chat.connected and chat.addr == ""
+        assert re.fullmatch(r"<\S+\.Recorder connected '' at 0x[0-9a-f]+>", repr(chat))
+        chat.addr = ("127.0.0.1", 8000)
+        assert " connected 127.0.0.1:8000 at " in repr(chat)
+        chat.addr = ("::1", 8000, 0, 0)
+        assert " connected ('::1', 8000, 0, 0) at " in repr(chat)
+        chat.accepting = True
+        assert " listening ('::1', 8000, 0, 0) at " in repr(chat)
+
+    def test_it_grows_with_the_address(self, channel: Callable[..., Any]) -> None:
+        chat = channel()
+        short = len(repr(chat))
+        chat.addr = "/" + "p" * 9_999
+        assert repr("/" + "p" * 9_999) in repr(chat)
+        assert len(repr(chat)) - short == 10_000
+
+    def test_a_channel_without_a_socket_shows_the_class(self, asynchat: Any) -> None:
+        chat = asynchat.async_chat(map={})
+        assert re.fullmatch(r"<asynchat\.async_chat at 0x[0-9a-f]+>", repr(chat))
 
 
 def _blocks() -> list[tuple[int, str]]:

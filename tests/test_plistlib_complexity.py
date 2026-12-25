@@ -30,9 +30,10 @@ Measurement scope:
   10,000 and 100,000 distinct ints, growing between 5x and 20x; over 200
   distinct 100 KB blobs (20 MB) it peaks under 1 MB, so it is O(m + s), not
   O(v). The same 200 equal blobs produce under 110 KB of output, and read back
-  as one object. A timing test shows 200 equal-but-distinct blobs cost over 5x
-  what 200 references to one blob cost, with identical output: time follows
-  the value, not n.
+  as one object; 200 equal `UID`s are written 200 times, and one `UID`
+  referenced 200 times once. A timing test shows 200 equal-but-distinct
+  blobs cost over 5x what 200 references to one blob cost, with identical
+  output: time follows the value, not n.
 * `fmt=None` on a stream that cannot seek raises `io.UnsupportedOperation`;
   `fmt=FMT_XML` reads it and `fmt=FMT_BINARY` raises `InvalidFileException`.
   `dict_type` is called once per dictionary in both formats.
@@ -49,7 +50,12 @@ Measurement scope:
 * `UID` accepts 0 and 2**64 - 1, rejects -1 and 2**64 with `ValueError` and
   a `str` with `TypeError`,
   round-trips through the binary format, exposes `.data`, and makes the XML
-  writer raise `TypeError`. `FMT_XML` and `FMT_BINARY` are `PlistFormat`
+  writer raise `TypeError`. Its dunders are observed at 7 and at 0 and
+  2**64 - 1, the ends of the range that makes each of them O(1): `__index__`
+  returns the `.data` object itself, `__eq__` returns `NotImplemented` for an `int`,
+  `__hash__` is the `int`'s hash, `__repr__` evaluates back to an equal `UID`,
+  and pickling at every protocol, `copy.copy()` and `copy.deepcopy()` build an
+  equal, separate `UID`. `FMT_XML` and `FMT_BINARY` are `PlistFormat`
   members and `FMT_XML` is the default. `InvalidFileException` is a
   `ValueError`, raised for an unknown header, a truncated binary plist and an
   entity declaration; mismatched XML tags raise `ExpatError`.
@@ -76,6 +82,10 @@ Not settled here:
   the source.
 * Key comparison is priced as O(1); keys sharing long prefixes compare in
   time proportional to the prefix. `dict_type` is priced as a plain `dict`.
+* The UID rows price a `UID` built from a plain `int`. An `int` subclass is
+  accepted and kept, so its own `__repr__` or pickled state is the caller's
+  cost; assigning to `UID.data` checks nothing, so a larger `int` can be put
+  there. Neither is measured, nor are subclasses of `UID`.
 * Nesting depth is not varied. Both writers and the binary reader recurse
   once or twice per level, so depth is bounded by the recursion limit, and the
   XML writer's indentation is part of n.
@@ -85,9 +95,12 @@ Not settled here:
 
 from __future__ import annotations
 
+import copy
 import datetime
 import io
+import operator
 import pathlib
+import pickle
 import plistlib
 import random
 import re
@@ -401,6 +414,11 @@ class TestBinaryWriterTablesEveryObject:
     """Binary `dump()` | O(v) | O(m + s): every object is tabled before any is
     written, and every scalar is hashed so that equal ones are written once."""
 
+    @staticmethod
+    def objects_written(data: bytes) -> int:
+        """The object count a binary plist records in its 32-byte trailer."""
+        return int.from_bytes(data[-24:-16], "big")
+
     def test_the_table_grows_with_the_objects(self) -> None:
         peaks = []
         for count in (10_000, 100_000):
@@ -436,6 +454,15 @@ class TestBinaryWriterTablesEveryObject:
         data = plistlib.dumps(arrays, fmt=plistlib.FMT_BINARY)
 
         assert len(data) > 200_000, f"two equal 100 KB bytearrays wrote {len(data)} bytes"
+
+    def test_a_uid_is_tabled_by_identity(self) -> None:
+        uid = plistlib.UID(7)
+
+        equal = plistlib.dumps([plistlib.UID(7) for _ in range(200)], fmt=plistlib.FMT_BINARY)
+        shared = plistlib.dumps([uid] * 200, fmt=plistlib.FMT_BINARY)
+
+        assert self.objects_written(equal) == 201  # the list and every UID
+        assert self.objects_written(shared) == 2
 
     def test_xml_writes_every_copy(self) -> None:
         blobs = [bytes(1_000) for _ in range(200)]
@@ -526,6 +553,75 @@ class TestUID:
     def test_xml_rejects_it(self) -> None:
         with pytest.raises(TypeError, match="UID"):
             plistlib.dumps([plistlib.UID(7)])
+
+
+@pytest.mark.parametrize("data", [0, 7, 2**64 - 1])
+class TestUIDProtocols:
+    """`UID.__index__()`, `__eq__`, `__hash__`, `__repr__` and `__reduce__` |
+    O(1) | O(1): each reads the one wrapped `int`, observed at both ends of the
+    range the constructor accepts."""
+
+    def test_index_returns_the_wrapped_int(self, data: int) -> None:
+        uid = plistlib.UID(data)
+
+        assert operator.index(uid) is uid.data
+        assert int(uid) == data
+        assert hex(uid) == hex(data)
+
+    def test_a_uid_indexes_a_list(self, data: int) -> None:
+        objects = list("abcdefgh")
+        uid = plistlib.UID(data)
+
+        if data < len(objects):
+            assert objects[uid] == objects[data]
+        else:
+            with pytest.raises(IndexError):
+                objects[uid]
+
+    def test_arithmetic_and_ordering_are_refused(self, data: int) -> None:
+        uid: Any = plistlib.UID(data)
+        others: list[Any] = [1, plistlib.UID(1)]
+
+        for operation in (operator.add, operator.sub, operator.mul, operator.lt, operator.ge):
+            for other in others:
+                with pytest.raises(TypeError, match="not supported|unsupported"):
+                    operation(uid, other)
+                with pytest.raises(TypeError, match="not supported|unsupported"):
+                    operation(other, uid)
+
+    def test_a_uid_equals_a_uid_and_not_an_int(self, data: int) -> None:
+        uid = plistlib.UID(data)
+
+        assert uid == plistlib.UID(data)
+        assert uid != plistlib.UID(data ^ 1)
+        assert uid != data
+        assert data != uid
+        assert uid.__eq__(data) is NotImplemented
+
+    def test_equal_uids_are_one_key_and_the_int_another(self, data: int) -> None:
+        uid = plistlib.UID(data)
+        table: dict[Any, str] = {uid: "uid", data: "int"}
+
+        assert hash(uid) == hash(data)
+        assert len(table) == 2
+        assert table[plistlib.UID(data)] == "uid"
+        assert table[data] == "int"
+
+    def test_repr_and_str_name_the_class(self, data: int) -> None:
+        uid = plistlib.UID(data)
+
+        assert repr(uid) == str(uid) == f"UID({data})"
+        assert eval(repr(uid), {"UID": plistlib.UID}) == uid
+
+    def test_pickling_and_copying_build_an_equal_uid(self, data: int) -> None:
+        uid = plistlib.UID(data)
+        rebuilt = [copy.copy(uid), copy.deepcopy(uid)]
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            rebuilt.append(pickle.loads(pickle.dumps(uid, protocol)))
+
+        assert uid.__reduce__() == (plistlib.UID, (data,))
+        assert all(type(other) is plistlib.UID for other in rebuilt)
+        assert all(other == uid and other is not uid for other in rebuilt)
 
 
 class TestFormatsAndExceptions:

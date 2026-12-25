@@ -61,6 +61,11 @@ Measurement scope:
   `Signals`. `strsignal()` raises `ValueError` for 0 and `NSIG`.
 * `pidfd_send_signal()` is asserted to run the handler on Linux where
   `os.pidfd_open()` exists.
+* One member of each of `Signals`, `Handlers` and, on Unix, `Sigmasks` is
+  asserted to have the `str()`, `format()`, hash, equality and ordering of its
+  number. `copy.copy()`, `copy.deepcopy()` and a pickle round trip at every
+  protocol return the member itself, and `repr()` shows its class, name and
+  number. What these cost is settled in tests/test_enum_complexity.py.
 * Every fenced Python block runs in its own subprocess, and a mutated
   assertion in one of them is asserted to fail.
 
@@ -78,7 +83,7 @@ Not settled here:
   could vary.
 * Windows: `valid_signals()` being those seven signals and the
   `CTRL_C_EVENT` and `CTRL_BREAK_EVENT` constants existing are tested under a
-  `sys.platform == "win32"` guard that every run this project performs skips.
+  `sys.platform == "win32"` guard, so only the Windows CI job runs them.
   That `signal()` accepts only `SIGABRT`, `SIGBREAK`, `SIGFPE`, `SIGILL`,
   `SIGINT`, `SIGSEGV` and `SIGTERM` there is taken from the official
   documentation and is not tested.
@@ -97,11 +102,17 @@ Not settled here:
   `struct_siginfo.n_fields`, `n_sequence_fields` and `n_unnamed_fields` are
   struct-sequence metadata, and `ItimerError.winerror` is inherited from
   `OSError`.
+* The page does not price the `__repr__()`, `__reduce__()` and, from 3.13,
+  `__replace__()` that `struct_siginfo` has as a struct sequence: the ones
+  `sigwaitinfo()` and `sigtimedwait()` return hold seven integers, so each is
+  O(1).
 """
 
 from __future__ import annotations
 
+import copy
 import pathlib
+import pickle
 import re
 import signal
 import subprocess
@@ -652,6 +663,42 @@ class TestEnumsAndConstants:
         assert signal.SIGINT.name == "SIGINT"
         assert set(signal.Handlers) == {signal.SIG_DFL, signal.SIG_IGN}
 
+    @pytest.mark.parametrize(
+        ("name", "shown"),
+        [
+            ("SIGINT", "Signals.SIGINT"),
+            ("SIG_IGN", "Handlers.SIG_IGN"),
+            pytest.param("SIG_SETMASK", "Sigmasks.SIG_SETMASK", marks=unix_only),
+        ],
+    )
+    def test_members_behave_as_their_numbers(self, name: str, shown: str) -> None:
+        member = getattr(signal, name)
+        number = member.value
+
+        assert type(number) is int
+        assert str(member) == format(member) == f"{member}" == str(number)
+        assert format(member, "04d") == format(number, "04d")
+        assert member == number and hash(member) == hash(number)
+        assert number - 1 < member < number + 1
+        assert {number: "found"}[member] == "found"
+        assert repr(member) == f"<{shown}: {number}>"
+
+    def test_the_text_of_sigint(self) -> None:
+        """The Notes example: the number from `str()`, the name from `.name`."""
+        assert str(signal.SIGINT) == "2"
+        assert signal.SIGINT.name == "SIGINT"
+
+    @pytest.mark.parametrize(
+        "name", ["SIGINT", "SIG_IGN", pytest.param("SIG_SETMASK", marks=unix_only)]
+    )
+    def test_copies_and_pickles_are_the_member_itself(self, name: str) -> None:
+        member = getattr(signal, name)
+
+        assert copy.copy(member) is member
+        assert copy.deepcopy(member) is member
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            assert pickle.loads(pickle.dumps(member, protocol)) is member
+
     @unix_only
     def test_sigmasks_are_the_how_of_pthread_sigmask(self) -> None:
         assert set(signal.Sigmasks) == {signal.SIG_BLOCK, signal.SIG_UNBLOCK, signal.SIG_SETMASK}
@@ -693,7 +740,7 @@ class TestPidfdSendSignal:
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows-only API")
 class TestWindows:
     """Windows `signal()` accepts seven signals, and the console events exist.
-    No run this project performs reaches these."""
+    Only the Windows CI job reaches these."""
 
     def test_valid_signals_are_the_seven(self) -> None:
         names = {"SIGABRT", "SIGBREAK", "SIGFPE", "SIGILL", "SIGINT", "SIGSEGV", "SIGTERM"}

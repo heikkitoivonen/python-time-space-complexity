@@ -35,7 +35,8 @@ Measurement scope:
   `readframes()` of that reads to the end.
 * `setpos()` and `rewind()` read nothing and make one seek each; the next
   `readframes(1000)` makes none and reads 4,000 bytes, 999,000 frames into
-  the file.
+  the file. `setpos()` accepts 10 and rejects 11 on a 10-frame file; with an
+  unknown length in the header it accepts 1,000 on 10 stored frames.
 * `writeframes()` hands a `bytes` argument to the file as the same object, and
   its traced peak stays under 100 KB for 10,000,000 bytes, as does that of a
   10,000,000-byte `array.array`; a u-law writer peaks above 4,000,000 bytes
@@ -60,6 +61,18 @@ Measurement scope:
 * `open()` is asserted to pick its mode from `file.mode`, to default to
   `'rb'`, and to reject any other mode. `close()` leaves a file object it was
   handed open, for reader and writer, and closes one it opened by name.
+* Entering a `with` block returns the object itself, with no read, write or
+  seek. Leaving it, and dropping the last reference, close a file opened by
+  name and leave a file object open. A reader of 10 and 100,000 frames is
+  ended without a read or a seek; a writer of 11 and 100,001 frames patches
+  its header with the same two seeks. An exception from the block reaches the
+  caller as the same object. `close()` with any one of channels, sample width
+  and frame rate unset raises `sunau.Error`, and a second `close()` does not
+  raise. With none set, a `with` block that raised ends in that error instead,
+  and the finalizer hands it to `sys.unraisablehook`. The named file is
+  closed, and empty, after all three. A sink that refuses to seek gives
+  `OSError` from the `with` block and the finalizer, the latter leaving the
+  declared count of 1 in the header of 101 frames.
 * Uncompressed samples are asserted to read back as the bytes stored, which
   the writer is asserted to store as given. u-law samples written in native
   order read back within 1,000 of the original in native order. The writer's
@@ -76,29 +89,40 @@ Not settled here:
   on 3.13 or 3.14; the removal itself is the availability test.
 * What a `seek()` costs is the file object's business and is not measured;
   the page counts one patch as a constant cost.
+* `__del__()` is priced as the `close()` it calls. When an unreferenced object
+  is collected is the interpreter's to decide; the tests drop the last
+  reference and call `gc.collect()`. Freeing the object is not priced. A
+  reference cycle holding both a writer and its file is not varied.
+* What the file object's own `flush()` and `close()` cost is its business; the
+  sinks here count seeks, not the bytes those calls push out.
 * `Au_read.getfp()`, `Au_read.initfp()` and `Au_write.initfp()` exist at
   runtime but are not in the official documentation, so the page leaves them
   out. The official documentation names the classes `AU_read` and `AU_write`,
-  which the module does not define; the 3.12 audit lists their methods as
-  documented but unresolved, and the module's own `Au_read` and `Au_write`
-  members as needing classification.
+  which the module does not define; the audit resolves them to `Au_read` and
+  `Au_write`, and lists as needing classification the two classes, those three
+  methods and the writer's seven parameter getters, which the official
+  documentation does not describe.
 * The O(k·w) cost of `array.array` construction and `byteswap()` in the
   Common Patterns example is priced on docs/stdlib/array.md, and `wave`'s
   costs on docs/stdlib/wave.md. The removal of `aifc` and `audioop` in 3.13,
   named under Related Modules, comes from PEP 594 and the official 3.13
   What's New.
-* Channel counts above 2, sample widths 3 and 4 when reading, u-law space at
-  other widths, a description field written by the module (it writes none),
-  and negative `readframes()` counts are not varied.
-* API coverage: the audit on 3.14, where `sunau` is gone, checks no names for
-  the page. Run on 3.12.15 it checks `sunau`, `sunau.open` and `sunau.Error`,
-  and reports none missing.
+* A file object that is false in a boolean context, which `close()` and
+  `__del__()` take for one already closed, a `writeframes()` argument that is
+  empty or not a whole number of frames, channel counts above 2, sample
+  widths 3 and 4 when reading, u-law space at other widths, a description
+  field written by the module (it writes none), and negative `readframes()`
+  counts are not varied.
+* API coverage: from 3.13, where `sunau` is gone, the audit checks no names for
+  the page. On 3.11 and 3.12 it checks `sunau.open`, `sunau.Error` and the two
+  classes' documented methods and dunders.
 """
 
 from __future__ import annotations
 
 import array
 import functools
+import gc
 import importlib
 import importlib.util
 import io
@@ -250,6 +274,16 @@ class WriteOnly:
         pass
 
 
+class UnseekableSink(RecordingSink):
+    """Refuses to report its position or seek, as a pipe opened as a file does."""
+
+    def tell(self) -> int:
+        raise OSError("not seekable")
+
+    def seek(self, position: int, whence: int = 0) -> int:
+        raise OSError("not seekable")
+
+
 class NoFlush:
     """Accepts writes only."""
 
@@ -267,6 +301,28 @@ def stereo_writer(sink: Any, nframes: int | None = None) -> Any:
     if nframes is not None:
         out.setnframes(nframes)
     return out
+
+
+def patching_writer(target: Any, frames: int = 100) -> Any:
+    """A writer holding `1 + frames` frames whose header still says one."""
+    out = stereo_writer(target, nframes=1)
+    out.writeframesraw(bytes(4))
+    out.writeframesraw(bytes(4 * frames))
+    return out
+
+
+def header_frames(data: bytes) -> int:
+    """The 2-channel 16-bit frame count an AU header holds."""
+    return int.from_bytes(data[8:12], "big") // 4
+
+
+@pytest.fixture
+def reported(monkeypatch: pytest.MonkeyPatch) -> list[BaseException | None]:
+    """The exceptions finalizers hand to `sys.unraisablehook`."""
+    gc.collect()
+    errors: list[BaseException | None] = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda u: errors.append(u.exc_value))
+    return errors
 
 
 class TestAvailability:
@@ -494,6 +550,16 @@ class TestSeekingIsImmediate:
         assert audio.readframes(1) == b""
         with pytest.raises(sunau.Error, match="not in range"):
             audio.setpos(11)
+
+    def test_setpos_checks_the_header_count_not_the_file(self) -> None:
+        unknown = sunau.AUDIO_UNKNOWN_SIZE
+        audio = sunau.open(io.BytesIO(header(data_size=unknown) + bytes(4 * 10)), "rb")
+
+        audio.setpos(1_000)
+        assert audio.tell() == 1_000
+        assert audio.readframes(1) == b""
+        with pytest.raises(sunau.Error, match="not in range"):
+            audio.setpos(unknown + 1)
 
 
 @REQUIRES_SUNAU
@@ -763,8 +829,7 @@ class TestUnseekableOutput:
             out.close()
 
     def test_an_undeclared_length_cannot_be_patched(self) -> None:
-        out = sunau.open(WriteOnly(), "wb")
-        out.setparams((2, 2, 8000, 0, "NONE", ""))
+        out = stereo_writer(WriteOnly())
         out.writeframesraw(bytes(4))
 
         with pytest.raises(OSError, match="cannot seek"):
@@ -820,6 +885,170 @@ class TestOpenAndClose:
 
         assert written.closed
         assert read.closed
+
+
+@REQUIRES_SUNAU
+class TestContextManagerAndFinalizer:
+    """`__enter__()` returns the object; `__exit__()` and `__del__()` are
+    `close()` | O(1) | O(1): a writer's header is patched, only a file opened
+    by name is closed, and only the finalizer keeps an error from the caller."""
+
+    def test_entering_returns_the_object_and_does_no_io(self) -> None:
+        stream = CountingStream(au_bytes(10))
+        audio = sunau.open(stream, "rb")
+        counts = (stream.bytes_read, stream.seeks)
+        assert audio.__enter__() is audio
+        assert (stream.bytes_read, stream.seeks) == counts
+
+        sink = RecordingSink()
+        out = stereo_writer(sink)
+        assert out.__enter__() is out
+        assert (sink.written, sink.seeks) == ([], 0)
+        out.close()
+
+    @pytest.mark.parametrize("ending", ["with", "del"])
+    @pytest.mark.parametrize("frames", [10, 100_000])
+    def test_a_reader_reads_nothing_and_closes_only_a_file_it_opened(
+        self, frames: int, ending: str, tmp_path: pathlib.Path
+    ) -> None:
+        path = tmp_path / "a.au"
+        path.write_bytes(au_bytes(frames))
+        stream = CountingStream(au_bytes(frames))
+
+        opened_by_name = sunau.open(str(path), "rb")
+        opened = opened_by_name.getfp()
+        passed = sunau.open(stream, "rb")
+        counts = (stream.bytes_read, stream.seeks)
+        if ending == "with":
+            with opened_by_name, passed:
+                pass
+        else:
+            assert not opened.closed
+            del opened_by_name, passed
+            gc.collect()
+
+        assert opened.closed
+        assert not stream.closed
+        assert (stream.bytes_read, stream.seeks) == counts
+
+    def test_a_reader_does_not_suppress_an_exception(self) -> None:
+        error = KeyError("raised in the block")
+
+        with (
+            pytest.raises(KeyError) as caught,
+            sunau.open(io.BytesIO(au_bytes(1)), "rb"),
+        ):
+            raise error
+
+        assert caught.value is error
+
+    @pytest.mark.parametrize("ending", ["with", "del"])
+    @pytest.mark.parametrize("frames", [10, 100_000])
+    def test_a_writer_patches_once_and_leaves_a_file_object_open(
+        self, ending: str, frames: int
+    ) -> None:
+        sink = RecordingSink()
+        buffer = io.BytesIO()
+        counting = patching_writer(sink, frames)
+        out = patching_writer(buffer, frames)
+        assert sink.seeks == 0
+        assert header_frames(buffer.getvalue()) == 1
+        if ending == "with":
+            with counting, out:
+                pass
+        else:
+            del counting, out
+            gc.collect()
+
+        assert sink.seeks == 2
+        assert not sink.closed
+        assert not buffer.closed
+        assert header_frames(buffer.getvalue()) == 1 + frames
+
+    @pytest.mark.parametrize("ending", ["with", "del"])
+    def test_a_writer_closes_a_file_it_opened(self, ending: str, tmp_path: pathlib.Path) -> None:
+        path = tmp_path / "a.au"
+        out = patching_writer(str(path))
+        opened = out._file  # noqa: SLF001
+        if ending == "with":
+            with out:
+                pass
+        else:
+            del out
+            gc.collect()
+
+        assert opened.closed
+        assert header_frames(path.read_bytes()) == 101
+
+    def test_a_writer_does_not_suppress_an_exception(self) -> None:
+        sink = RecordingSink()
+        error = KeyError("raised in the block")
+
+        out = patching_writer(sink)  # held, so its finalizer cannot do the patching
+
+        with pytest.raises(KeyError) as caught, out:
+            raise error
+
+        assert caught.value is error
+        assert sink.seeks == 2, "the header is patched on the way out"
+
+    @pytest.mark.parametrize("missing", ["setnchannels", "setsampwidth", "setframerate"])
+    def test_close_needs_three_parameters_and_closes_the_file_anyway(
+        self, missing: str, tmp_path: pathlib.Path
+    ) -> None:
+        path = tmp_path / "a.au"
+        out = sunau.open(str(path), "wb")
+        opened = out._file  # noqa: SLF001
+        for setter in {"setnchannels", "setsampwidth", "setframerate"} - {missing}:
+            getattr(out, setter)(1)
+
+        with pytest.raises(sunau.Error, match="not specified"):
+            out.close()
+
+        assert opened.closed
+        assert path.read_bytes() == b""
+        out.close()  # already closed, so nothing is left to raise
+
+    def test_an_error_from_close_replaces_the_one_from_the_block(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        error = KeyError("raised in the block")
+        path = tmp_path / "a.au"
+        out = sunau.open(str(path), "wb")
+        opened = out._file  # noqa: SLF001
+
+        with pytest.raises(sunau.Error, match="not specified") as unset, out:
+            raise error
+        assert unset.value.__context__ is error
+        assert opened.closed
+        assert path.read_bytes() == b""
+
+        out = patching_writer(UnseekableSink())
+        with pytest.raises(OSError, match="cannot seek") as unseekable, out:
+            raise error
+        assert unseekable.value.__context__ is error
+
+    def test_the_finalizer_does_not_raise_and_still_closes(
+        self, tmp_path: pathlib.Path, reported: list[BaseException | None]
+    ) -> None:
+        path = tmp_path / "a.au"
+        out = sunau.open(str(path), "wb")
+        opened = out._file  # noqa: SLF001
+        del out
+        gc.collect()
+
+        assert [type(error) for error in reported] == [sunau.Error]
+        assert opened.closed
+        assert path.read_bytes() == b"", "the header is missing"
+
+        reported.clear()
+        sink = UnseekableSink()
+        out = patching_writer(sink)
+        del out
+        gc.collect()
+
+        assert [type(error) for error in reported] == [OSError]
+        assert header_frames(b"".join(sink.written)) == 1, "one frame, not 101"
 
 
 @REQUIRES_SUNAU

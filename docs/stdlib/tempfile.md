@@ -11,8 +11,8 @@ directories the first `gettempdir()` probes, `n` is the bytes (characters, in te
 holds, `k` is the bytes one read or write moves, and `s` is a `SpooledTemporaryFile`'s
 `max_size`. `m` is the entries in a temporary directory's tree at cleanup, `d` its depth and `w`
 the entries in its largest directory. One filesystem call - a create, a stat, an unlink - is
-priced at O(1). A creation with `dir=None` also pays `gettempdir()`'s one-time probe on the
-first use in the process.
+priced at O(1), and paths are treated as O(1) strings. A creation with
+`dir=None` also pays `gettempdir()`'s one-time probe on the first use in the process.
 
 ## Complexity Reference
 
@@ -28,11 +28,16 @@ first use in the process.
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `tempfile.NamedTemporaryFile(mode='w+b', buffering=-1, encoding=None, newline=None, suffix=None, prefix=None, dir=None, delete=True, *, errors=None, delete_on_close=True)` | O(r) | O(1) | Created as `mkstemp()` does; the data lives on disk, so memory is the file buffer |
+| `tempfile.NamedTemporaryFile(mode='w+b', buffering=-1, encoding=None, newline=None, suffix=None, prefix=None, dir=None, delete=True, *, errors=None, delete_on_close=True)` | O(r) | O(1) | Created as `mkstemp()` does and returned in a wrapper, which the rows below call `NamedTemporaryFile`; the data lives on disk, so memory is the file buffer |
 | `NamedTemporaryFile.name`, `NamedTemporaryFile.file` | O(1) | O(1) | The path, visible in the directory while the file is open, and the underlying file object |
 | Writing k bytes | O(k) | O(1) binary, O(k) text | Buffered file I/O; in text mode the string is encoded to bytes first |
 | Reading k bytes | O(k) | O(k) | The result is the only thing held |
-| `close()`, leaving the `with` block | O(1) | O(1) | One unlink when `delete=True`; with `delete_on_close=False` (Python 3.12+) closing keeps the file and leaving the `with` block removes it |
+| `f.attribute`, `NamedTemporaryFile.__getattr__(name)` | O(1) | O(1) | Every other file method and attribute, looked up on the underlying file |
+| `iter(f)`, `NamedTemporaryFile.__iter__()` | O(1) | O(1) | A new generator over the file's lines, read from its current position; each line is O(k). The wrapper is not an iterator: `next(f)` raises `TypeError` |
+| `with f:`, `NamedTemporaryFile.__enter__()` | O(1) | O(1) | Returns the wrapper itself; raises `ValueError` once the file is closed |
+| `NamedTemporaryFile.close()`, leaving the `with` block, `NamedTemporaryFile.__exit__(exc, value, tb)` | O(1) | O(1) | Closes the file, and removes it when `delete=True`, also when the block raises; with `delete_on_close=False` (Python 3.12+) closing keeps the file and leaving the `with` block removes it |
+| Dropping an unclosed `NamedTemporaryFile` | O(1) | O(1) | Closes the file, and removes it when `delete=True`; Python 3.14+ issues a `ResourceWarning`. A closed file that `delete_on_close=False` kept is removed here too, without a warning. A saved method, such as `write = f.write`, counts as a reference |
+| `repr(f)`, `NamedTemporaryFile.__repr__()` | O(1) | O(1) | From Python 3.14, includes the underlying file's `repr()` |
 
 ### TemporaryFile
 
@@ -48,20 +53,30 @@ first use in the process.
 | `tempfile.SpooledTemporaryFile(max_size=0, mode='w+b', buffering=-1, encoding=None, newline=None, suffix=None, prefix=None, dir=None, *, errors=None)` | O(1) | O(1) | Starts as an in-memory buffer and creates no file |
 | `SpooledTemporaryFile.write(s)` | O(k) | O(k) in memory, O(1) once rolled over | The write that takes the position past `max_size` also pays `rollover()`, once; `max_size=0` never rolls over on its own |
 | `SpooledTemporaryFile.writelines(lines)` | O(n) | O(s + k) for a positive `max_size`, O(n) for `max_size=0` | k = the longest line. Rolls over as soon as a line crosses `max_size`; 3.11, 3.12.0-3.12.9 and 3.13.0-3.13.2 hold the whole iterable in memory first, O(n) |
-| `SpooledTemporaryFile.rollover()` | O(r + n) | O(1) | Creates a `TemporaryFile`, copies the n held bytes to it and frees the in-memory buffer; does nothing once rolled over |
+| `SpooledTemporaryFile.rollover()` | O(r + n) | O(1) | Creates a `TemporaryFile`, copies the n held bytes to it and lets go of the in-memory buffer; does nothing once rolled over |
 | `SpooledTemporaryFile.fileno()` | O(r + n) first call, then O(1) | O(1) | Needs a real descriptor, so it forces `rollover()` |
 | `SpooledTemporaryFile.truncate(size=None)` | O(r + n) if `size > max_size`, else O(1) | O(1) | A size past `max_size` forces `rollover()` first |
-| `SpooledTemporaryFile.read(size)`, `read1()`, `readinto(b)`, `readinto1(b)`, `readline()`, `readlines()`, iterating | O(k) | O(k) | Passed to the in-memory buffer or the file, whichever holds the data; k = what is returned. `read1()` and the `readinto` pair are Python 3.11+ |
-| `SpooledTemporaryFile.seek()`, `tell()`, `flush()`, `close()`, `detach()`, `isatty()`, `readable()`, `seekable()`, `writable()` | O(1) | O(1) | Passed through as well; `detach()`, `readable()`, `seekable()` and `writable()` are Python 3.11+ |
+| `SpooledTemporaryFile.read(size)`, `read1()`, `readinto(b)`, `readinto1(b)`, `readline()`, `readlines()` | O(k) | O(k) | Passed to the in-memory buffer or the file, whichever holds the data; k = what is returned. `read1()` and the `readinto` pair are Python 3.11+ |
+| `iter(spool)`, `SpooledTemporaryFile.__iter__()` | O(1) | O(1) | Does not roll over. Returns an iterator over the in-memory buffer or the file, whichever holds the data, and not the `SpooledTemporaryFile` |
+| `next(spool)`, `SpooledTemporaryFile.__next__()` | O(k) | O(k) | One `readline()`; `StopIteration` at the end |
+| `with spool:`, `SpooledTemporaryFile.__enter__()` | O(1) | O(1) | Returns the `SpooledTemporaryFile` itself; raises `ValueError` once it is closed |
+| `SpooledTemporaryFile.close()`, leaving the `with` block, `SpooledTemporaryFile.__exit__(exc, value, tb)` | O(1) | O(1) | Discards the data, in memory or on disk, also when the block raises |
+| Dropping an unclosed `SpooledTemporaryFile`, `SpooledTemporaryFile.__del__()` | O(1) | O(1) | Closes it with a `ResourceWarning`, even when no file was ever created |
+| `SpooledTemporaryFile.seek()`, `tell()`, `flush()`, `detach()`, `isatty()`, `readable()`, `seekable()`, `writable()` | O(1) | O(1) | Passed through as well; `detach()`, `readable()`, `seekable()` and `writable()` are Python 3.11+ |
 | `SpooledTemporaryFile.closed`, `mode`, `name`, `encoding`, `errors`, `newlines` | O(1) | O(1) | `name` is `None` until the file rolls over |
+| `tempfile.SpooledTemporaryFile[bytes]`, `SpooledTemporaryFile.__class_getitem__()` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
 
 ### TemporaryDirectory
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `tempfile.TemporaryDirectory(suffix=None, prefix=None, dir=None, ignore_cleanup_errors=False, *, delete=True)` | O(r) | O(1) | `mkdtemp()` plus a finalizer that cleans up if the object is collected |
-| `TemporaryDirectory.name` | O(1) | O(1) | The path; `with` binds this string, not the object |
-| `TemporaryDirectory.cleanup()`, leaving the `with` block | O(m) | O(d·w) | `shutil.rmtree` over the tree; a `PermissionError` makes it reset permissions and retry, and `ignore_cleanup_errors=True` leaves what still cannot be removed instead of raising. A second call does nothing; `delete=False` (Python 3.12+) skips it on exit |
+| `TemporaryDirectory.name` | O(1) | O(1) | The path |
+| `with directory as name:`, `TemporaryDirectory.__enter__()` | O(1) | O(1) | Returns the path, not the `TemporaryDirectory`. The constructor made the directory, so entering again after a cleanup does not bring it back |
+| `TemporaryDirectory.cleanup()`, leaving the `with` block, `TemporaryDirectory.__exit__(exc, value, tb)` | O(m) | O(d·w) | `shutil.rmtree` over the tree, also when the block raises; a `PermissionError` makes it reset permissions and retry, and `ignore_cleanup_errors=True` leaves what still cannot be removed instead of raising. A second call does nothing unless something has recreated the path. With `delete=False` (Python 3.12+) leaving the block is O(1) and keeps the tree, while `cleanup()` still removes it |
+| Dropping an uncleaned `TemporaryDirectory`, or ending the process with one | O(m) | O(d·w) | The finalizer removes the tree with a `ResourceWarning`; with `delete=False` it does neither |
+| `repr(directory)`, `TemporaryDirectory.__repr__()` | O(1) | O(1) | The class name and the path; nothing is read from the directory |
+| `tempfile.TemporaryDirectory[str]`, `TemporaryDirectory.__class_getitem__()` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
 
 ### Locations and constants
 
@@ -207,6 +222,10 @@ with tempfile.TemporaryDirectory() as workdir:
         unbounded.fileno()  # O(n) - a descriptor forces rollover()
         assert unbounded.name is not None
 ```
+
+Iterating leaves the data where it is, but do not force a rollover part-way through a loop. The
+loop keeps reading the old buffer, and in text mode the rollover raises `OSError` and leaves the
+`SpooledTemporaryFile` empty. Call `seek(0)` first if you left the loop early.
 
 ## Temporary Directories
 

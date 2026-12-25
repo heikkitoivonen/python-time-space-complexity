@@ -13,10 +13,14 @@ work `map()` adds to them.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `map(function, iterable, *iterables)` | O(m) | O(m) | Calls `iter()` on each input; reads no item and does not call `function` |
-| `next()` on a `map` | O(m) | O(m) | Takes one item from each input, then makes one call of `function` |
+| `iter()` on a `map`, `map.__iter__()` | O(1) | O(1) | Returns the `map` itself |
+| `next()` on a `map`, `map.__next__()` | O(m) | O(m) | Takes one item from each input, then makes one call of `function` |
 | Iterating a `map` to the end | O(n·m) | O(m) | Plus n calls of `function`; stops at the first input that runs out |
 | `list(map(...))` | O(n·m) | O(n + m) | Plus n calls of `function`; the list holds every result |
 | Iterating a `map(..., strict=True)` to the end | O(n·m) | O(m) | Python 3.14+; raises `ValueError` if the inputs' lengths differ, taking at most one more item from each input to find out |
+| Attribute lookup on a `map`, `map.__getattribute__(name)` | O(1) | O(1) | |
+| `map.__reduce__()` | O(m) | O(m) | Returns `(map, (function, *iterators))` holding the function and the inputs' iterators themselves, not copies, plus a third item `True` for a strict map on Python 3.14+; see [Copying and Pickling](#copying-and-pickling) |
+| `map.__setstate__(state)` | O(1) | O(1) | Python 3.14+; sets the `strict` flag, which is how a copied or unpickled strict map stays strict |
 
 ## Lazy Evaluation
 
@@ -50,6 +54,7 @@ need them more than once.
 ```python
 doubled = map(lambda x: 2 * x, [1, 2, 3])
 
+assert iter(doubled) is doubled  # O(1) - a map is its own iterator
 assert list(doubled) == [2, 4, 6]  # O(n)
 assert list(doubled) == []  # Already exhausted
 ```
@@ -132,6 +137,53 @@ from itertools import starmap
 pairs = [(2, 5), (3, 2), (10, 3)]
 assert list(starmap(pow, pairs)) == [32, 9, 1000]  # O(n)
 assert list(map(pow, *zip(*pairs))) == [32, 9, 1000]  # Same result from m = 2 inputs
+```
+
+## Copying and Pickling
+
+`map.__reduce__()` takes no item, calls nothing and copies neither the function nor the iterators,
+so pickling a `map` or deep-copying it costs what pickling or copying its function and each input's
+iterator costs. `copy.copy()` copies neither: the copy is a second `map` over the same iterators,
+and each step goes to whichever of the two asks first. A `map` pickles only when its function and
+every iterator do, so one with a lambda function or over a generator does not. From Python 3.14 a
+strict `map` stays strict when copied or pickled.
+
+```python
+import copy
+import operator
+import pickle
+import sys
+
+left = iter([1, 2, 3, 4])
+right = iter([10, 20, 30, 40])
+sums = map(operator.add, left, right)
+
+assert sums.__reduce__() == (map, (operator.add, left, right))  # O(m) - not copies
+
+shallow = copy.copy(sums)  # O(m) - shares both iterators
+assert next(sums) == 11
+assert next(shallow) == 22  # the copy resumes where sums stopped
+assert next(sums) == 33
+
+restored = pickle.loads(pickle.dumps(sums))  # pickles both list iterators, and their lists
+assert list(restored) == [44]
+assert list(sums) == [44]  # the original is not advanced
+
+try:
+    pickle.dumps(map(operator.neg, (x for x in [1, 2])))
+except TypeError as exc:
+    assert "generator" in str(exc)
+else:
+    raise AssertionError("a map over a generator pickled")
+
+if sys.version_info >= (3, 14):
+    checked = map(pow, [2, 3, 4], [5, 2], strict=True)
+    try:
+        list(pickle.loads(pickle.dumps(checked)))
+    except ValueError as exc:
+        assert "shorter" in str(exc)  # the unpickled map is strict too
+    else:
+        raise AssertionError("the unpickled map was not strict")
 ```
 
 ## Common Patterns

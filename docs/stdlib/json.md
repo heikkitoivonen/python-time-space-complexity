@@ -47,18 +47,19 @@ limit has been disabled, an `int` longer than `sys.get_int_max_str_digits()` dig
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `json.loads(s, *, cls=None, object_hook=None, parse_float=None, parse_int=None, parse_constant=None, object_pairs_hook=None)` | O(n) | O(n) | Space is the object tree; `bytes` are decoded to a `str` first, an O(n) copy. Keys repeated within one document share one `str` object |
+| `json.loads(s, *, cls=None, object_hook=None, parse_float=None, parse_int=None, parse_constant=None, object_pairs_hook=None, array_hook=None)` | O(n) | O(n) | Space is the object tree; `bytes` are decoded to a `str` first, an O(n) copy. Keys repeated within one document share one `str` object |
 | `json.load(fp, ...)` | O(n) | O(n) | One unsized `fp.read()`, then `loads()`: the text and the tree are in memory together |
 | `json.detect_encoding(b)` | O(1) | O(1) | Looks at the first four bytes; what `loads()` uses on `bytes` |
 | `object_hook=fn` | O(h) per object | O(h) | Called with each decoded `dict` once its k pairs are in it, innermost object first |
 | `object_pairs_hook=fn` | O(k + h) per object | O(k + h) per object | Called with a list of `(key, value)` pairs instead of a `dict`; takes priority over `object_hook` |
+| `array_hook=fn` | O(h) per array | O(h) | Python 3.15+; called with each decoded `list` once its elements are in it, innermost array first |
 | `parse_int=fn`, `parse_float=fn`, `parse_constant=fn` | O(h) per number | O(h) | Called with the literal's text; `parse_int` is how an integer past the digit limit can still be read |
 
 ### JSONDecoder
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `json.JSONDecoder(*, object_hook=None, parse_float=None, parse_int=None, parse_constant=None, strict=True, object_pairs_hook=None)` | O(1) | O(1) | Stores the hooks; `strict=False` lets control characters through inside strings |
+| `json.JSONDecoder(*, object_hook=None, parse_float=None, parse_int=None, parse_constant=None, strict=True, object_pairs_hook=None, array_hook=None)` | O(1) | O(1) | Stores the hooks; `strict=False` lets control characters through inside strings |
 | `JSONDecoder.decode(s)` | O(n) | O(n) | What `loads()` calls; anything but whitespace after the value raises |
 | `JSONDecoder.raw_decode(s, idx=0)` | O(v) | O(v) | Parses the one value starting at `idx` and returns it with the index after it, ignoring what follows, so concatenated documents cost their own length each; a malformed value pays the error's O(p) |
 
@@ -68,6 +69,7 @@ limit has been disabled, an `int` longer than `sys.get_int_max_str_digits()` dig
 |-----------|------|-------|-------|
 | `json.JSONDecodeError(msg, doc, pos)` | O(p + len(msg)) | O(len(msg)) | Counts the newlines before `pos` to fill `lineno` and `colno`, which any parse that raises it pays, and formats `msg` into the message; keeps a reference to `doc`, not a copy. A `ValueError` subclass |
 | `JSONDecodeError.msg`, `JSONDecodeError.doc`, `JSONDecodeError.pos`, `JSONDecodeError.lineno`, `JSONDecodeError.colno` | O(1) | O(1) | Set when the error is built |
+| `JSONDecodeError.__reduce__()` | O(1) | O(1) | Returns `(type(error), (msg, doc, pos))`, the error's own objects. Pickling then writes the whole document, O(n + len(msg)); unpickling reads it back and calls the constructor, which counts the newlines again. `copy.copy()` calls the constructor too, O(p + len(msg)), and shares `doc`. Other attributes, `__notes__` included, are not carried |
 
 ### Command Line
 
@@ -218,7 +220,8 @@ assert json.dumps({'tags': {'b', 'a'}}, cls=Encoder) == '{"tags": ["a", "b"]}'
 
 `object_hook` receives each decoded object as a finished `dict`, innermost first, so a hook that
 inspects every key costs O(k) on top of the parse. `object_pairs_hook` receives the pairs as a
-list before any `dict` is built and wins when both are given.
+list before any `dict` is built and wins when both are given. From Python 3.15, `array_hook` receives
+each decoded array as a finished `list`; passing `tuple` copies every array once, O(n) in all.
 
 ```python
 import json
@@ -363,6 +366,7 @@ assert json.load(buffer) == data  # O(n): reads it all, then parses it all
   before parsing its first line; earlier releases read one line at a time
 - **Python 3.14+**: `python -m json` runs `json.tool`, whose output is coloured on a terminal;
   coloured output is built whole with `dumps()`, so each document's output is held beside its tree
+- **Python 3.15+**: `load()`, `loads()` and `JSONDecoder` accept `array_hook`
 - **Python 3.10.7+**: unless the limit is disabled, an integer longer than
   `sys.get_int_max_str_digits()` digits raises `ValueError` when parsed or written; `parse_int`
   can read one as something other than `int`

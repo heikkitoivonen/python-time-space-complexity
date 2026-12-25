@@ -21,22 +21,28 @@ already there.
 |-----------|------|-------|-------|
 | `array.array(typecode[, initializer])` | O(k) | O(k) | Any iterable of values; `bytes` is taken as machine values |
 | `array.ArrayType` | O(1) | O(1) | Another name for `array.array` |
-| `array.typecodes` | O(1) | O(1) | A string of the type codes this build supports |
+| `array.typecodes` | O(1) | O(1) | The type codes this build supports: a string, or from Python 3.15 a tuple of strings, since `'Zf'` and `'Zd'` have two characters |
 | `array.typecode`, `array.itemsize` | O(1) | O(1) | Fixed for the array's lifetime |
 | `array.buffer_info()` | O(1) | O(1) | `(address, length)` of the buffer |
-| `len(a)` | O(1) | O(1) | |
+| `len(a)`, `array.__len__()` | O(1) | O(1) | |
+| `a.name`, `array.__getattribute__(name)` | O(1) | O(1) | |
+| `repr(a)`, `array.__repr__()` | O(n) | O(n) | Spells out every item |
+| `sys.getsizeof(a)`, `array.__sizeof__()` | O(1) | O(1) | Counts the allocated buffer, so it includes the spare slots `len()` does not |
+| `array.array[int]`, `array.__class_getitem__(item)` | O(1) | O(1) | Python 3.12+; a `types.GenericAlias` for type annotations |
 
 ### Access and search
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `a[i]` | O(1) | O(1) | Converts the stored value to a Python object |
-| `a[i] = x` | O(1) | O(1) | For an integer type code, a value outside its range raises `OverflowError` |
-| `a[start:stop:step]` | O(k) | O(k) | k = items in the slice; a new array, not a view |
+| `a[i]`, `array.__getitem__(i)` | O(1) | O(1) | Converts the stored value to a Python object |
+| `a[i] = x`, `array.__setitem__(i, x)` | O(1) | O(1) | For an integer type code, a value outside its range raises `OverflowError` |
+| `a[start:stop:step]`, `array.__getitem__(slice)` | O(k) | O(k) | k = items in the slice; a new array, not a view |
+| `iter(a)`, `array.__iter__()` | O(1) | O(1) | |
 | Iterating an `array` | O(1) per item | O(1) | Each step converts one stored value to a Python object |
-| `x in a`, `array.index(x[, start[, stop]])` | O(n) | O(1) | Stops at the first match |
+| `x in a`, `array.__contains__(x)`, `array.index(x[, start[, stop]])` | O(n) | O(1) | Stops at the first match |
 | `array.count(x)` | O(n) | O(1) | Always compares every item |
-| `a == b`, `a < b` | O(n) | O(1) | `==` between arrays of different lengths is O(1) |
+| `a == b`, `a != b`, `array.__eq__(b)`, `array.__ne__(b)` | O(n) | O(1) | O(1) when the lengths differ; otherwise stops at the first item that differs. Another array compares by value, whatever its type code; a list never compares equal: `a == [1, 2]` is `False` |
+| `a < b`, `a <= b`, `a > b`, `a >= b`, `array.__lt__(b)`, `array.__le__(b)`, `array.__gt__(b)`, `array.__ge__(b)` | O(min(n, k)) | O(1) | Stops at the first item that differs, and compares the lengths only when there is none |
 
 ### Adding and removing
 
@@ -44,32 +50,34 @@ already there.
 |-----------|------|-------|-------|
 | `array.append(x)` | O(1) amortized | O(1) | O(n) on the append that reallocates |
 | `array.extend(iterable)` | O(k) | O(k) | An array argument must have the same type code; a bad item stops it with earlier items kept |
-| `a += b` | O(k) | O(k) | `b` must be an array of the same type code |
+| `a += b`, `array.__iadd__(b)` | O(k) | O(k) | `b` must be an array of the same type code |
 | `array.insert(i, x)` | O(n) | O(1) | Shifts the items after `i` |
 | `array.pop([i])` | O(n) | O(1) | O(1) for the last item |
 | `array.remove(x)` | O(n) | O(1) | Scans for the first match, then shifts the items after it |
-| `del a[i]`, `del a[start:stop]` | O(n) | O(1) | Shifts the items after the deleted range |
-| `a[start:stop] = b` | O(n + k) | O(k) | `b` must be an array of the same type code |
+| `del a[i]`, `del a[start:stop:step]`, `array.__delitem__(key)` | O(n) | O(1) | Shifts the items after the deleted range |
+| `a[start:stop:step] = b`, `array.__setitem__(slice, b)` | O(n + k) | O(k) | `b` must be an array of the same type code; O(k) when the slice keeps its length |
 | `array.clear()` | O(1) | O(1) | Python 3.13+ |
 | `array.reverse()` | O(n) | O(1) | In place |
 | `array.byteswap()` | O(n) | O(1) | In place |
-| `a + b` | O(n + k) | O(n + k) | A new array |
-| `a * m`, `a *= m` | O(n·m) | O(n·m) | m = repeat count |
-| `copy.copy(a)`, `copy.deepcopy(a)` | O(n) | O(n) | The items are plain values, so a deep copy is the same buffer copy |
+| `a + b`, `array.__add__(b)` | O(n + k) | O(n + k) | A new array; `b` must be an array of the same type code |
+| `a * m`, `m * a`, `a *= m`, `array.__mul__(m)`, `array.__rmul__(m)`, `array.__imul__(m)` | O(n·m) | O(n·m) | m = repeat count |
+| `copy.copy(a)`, `copy.deepcopy(a)`, `array.__copy__()`, `array.__deepcopy__(memo)` | O(n) | O(n) | The items are plain values, so a deep copy is the same buffer copy |
 
 ### Conversions and files
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `array.tolist()` | O(n) | O(n) | One Python object per item |
-| `array.fromlist(list)` | O(k) | O(k) | Accepts only a list; a bad item leaves the array unchanged |
+| `array.fromlist(list)` | O(k) | O(k) | Accepts only a list; a bad item leaves the items unchanged |
 | `array.tobytes()` | O(n) | O(n) | A copy of the buffer |
 | `array.frombytes(buffer)` | O(k) | O(k) | The length must be a multiple of `itemsize` |
 | `array.tofile(f)` | O(n) | O(1) | Writes in fixed-size blocks, so the extra memory is one block, not the array |
 | `array.fromfile(f, k)` | O(k) | O(k) | One `read()` of `k·itemsize` bytes |
 | `array.tounicode()` | O(n) | O(n) | `'u'` and `'w'` arrays only |
 | `array.fromunicode(s)` | O(k) | O(k) | `'u'` and `'w'` arrays only |
-| `memoryview(a)` | O(1) | O(1) | Shares the buffer; while a view exists, anything that resizes the array raises `BufferError` |
+| `pickle.dumps(a)`, `array.__reduce_ex__(protocol)` | O(n) | O(n) | Protocol 3 and later carry the buffer as one `bytes` object; protocols 0 to 2 carry a list of n Python objects |
+| `memoryview(a)`, `array.__buffer__(flags)` | O(1) | O(1) | Shares the buffer; while a view exists, anything that resizes the array raises `BufferError`. `array.__buffer__()` is Python 3.12+ |
+| `view.release()`, `array.__release_buffer__(view)` | O(1) | O(1) | The array can resize again once no view remains. `array.__release_buffer__()` is Python 3.12+ |
 
 ## Type Codes
 
@@ -199,7 +207,7 @@ assert values.tolist() == [1, 2, 4]
 ### Extending
 
 `extend()` takes any iterable and converts one item at a time, so a bad item stops it with the
-earlier ones already appended. `fromlist()` accepts only a list and leaves the array unchanged on
+earlier ones already appended. `fromlist()` accepts only a list and leaves the items unchanged on
 a bad item. `+=` and slice assignment accept only an array of the same type code.
 
 ```python
@@ -338,8 +346,8 @@ assert len(sink.getvalue()) == len(samples) * samples.itemsize
 - Move binary data with `frombytes()`, `tobytes()`, `fromfile()` and `tofile()`, which copy
   machine values without building an object per item
 - Use `tofile()` for a large array: it writes without a copy of the whole buffer
-- Delete a slice, or call `clear()` on 3.13+, to give memory back; popping item by item keeps
-  the buffer
+- Delete a long slice in one call, or call `clear()` on 3.13+, to give memory back; popping item
+  by item keeps the buffer
 
 ❌ **Avoid**:
 
@@ -349,8 +357,11 @@ assert len(sink.getvalue()) == len(samples) * samples.itemsize
 
 ## Version Notes
 
+- **Python 3.12+**: `array.array[int]` is valid in type annotations
 - **Python 3.13+**: Added `clear()` and the `'w'` type code (a 4-byte Unicode character); the
   `'u'` type code emits `DeprecationWarning`
+- **Python 3.15+**: Added the `'e'` (half-precision float), `'Zf'` and `'Zd'` (complex) type codes;
+  `array.typecodes` is a tuple instead of a string
 - **All Python 3**: `tofile()` and `tobytes()` write native byte order; call `byteswap()` for the
   other order
 

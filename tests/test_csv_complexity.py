@@ -51,6 +51,20 @@ Measurement scope:
   rows and `False` without one. `preferred` is asserted
   to decide between two delimiters that fit a sample equally, in its order,
   on a reordered instance.
+* `iter()` on a reader and on a `DictReader` returns the same object, and on
+  a `DictReader` leaves the stream at offset 0; a second loop over a reader
+  picks up at the row after the one the first loop broke on.
+  `DictReader[str]` and `DictWriter[str]` are `types.GenericAlias` instances
+  whose origin is the class on 3.12+, and raise `TypeError` on 3.11.
+* `pickle.dumps()`, `copy.copy()` and `copy.deepcopy()` raise `TypeError` for
+  the dialect of a reader, of a writer and from `get_dialect()`, and so do
+  `__reduce__()` and `__reduce_ex__()` at every protocol from 0 to
+  `pickle.HIGHEST_PROTOCOL` on each of the three; `csv.excel()`,
+  `csv.excel_tab()` and `csv.unix_dialect()` instances survive a pickle round
+  trip. Instances of other `Dialect` subclasses are not claimed.
+* `DictReader.__next__()` skips blank records: over fixed field names and the
+  lines `1`, ``, `` and `2`, the first call takes one string and the second
+  takes three.
 * `reader.line_num` is 3 after two rows from a file whose first row spans
   two lines, and 1 after the same row supplied as one string, so it counts
   strings taken from the input. `reader.dialect` and `writer.dialect` are
@@ -95,15 +109,18 @@ Not settled here:
 
 from __future__ import annotations
 
+import copy
 import csv
 import io
 import pathlib
+import pickle
 import re
 import subprocess
 import sys
 import textwrap
 import time
 import tracemalloc
+import types
 from collections.abc import Callable, Iterator
 from functools import partial
 from itertools import repeat
@@ -112,7 +129,7 @@ from typing import Any
 import pytest
 
 PAGE = pathlib.Path(__file__).parent.parent / "docs" / "stdlib" / "csv.md"
-EXPECTED_BLOCKS = 13
+EXPECTED_BLOCKS = 14
 
 
 def best_ns(func: Callable[[], Any], repeats: int = 7, inner: int = 1) -> float:
@@ -209,6 +226,90 @@ class TestReadingIsLazy:
     def test_quoting_and_embedded_delimiters_survive(self) -> None:
         assert list(csv.reader(['"a,b",c'])) == [["a,b", "c"]]
         assert list(csv.reader(['"line1\nline2",c'])) == [["line1\nline2", "c"]]
+
+
+class TestReadersAreTheirOwnIterators:
+    """`iter(reader)`, `iter(dict_reader)` | O(1) | O(1): the reader itself."""
+
+    def test_iter_returns_the_reader(self) -> None:
+        reader = csv.reader(["a,b"])
+
+        assert iter(reader) is reader
+
+    def test_a_second_loop_resumes_where_the_first_stopped(self) -> None:
+        reader = csv.reader(["1", "2", "3", "4"])
+        for row in reader:
+            if row == ["2"]:
+                break
+
+        rest = []
+        for row in reader:
+            rest.append(row)
+
+        assert rest == [["3"], ["4"]]
+
+    def test_iter_on_a_dictreader_reads_nothing(self) -> None:
+        stream = io.StringIO("name,age\nAlice,30\n")
+        reader = csv.DictReader(stream)
+
+        assert iter(reader) is reader
+        assert stream.tell() == 0, "iter() read from the stream"
+        assert reader._fieldnames is None  # type: ignore[attr-defined]  # noqa: SLF001
+
+
+class TestSubscriptingTheDictionaryClasses:
+    """`DictReader[str]`, `DictWriter[str]` | O(1) | O(1) | Python 3.12+."""
+
+    @pytest.mark.skipif(sys.version_info < (3, 12), reason="added in 3.12")
+    @pytest.mark.parametrize("cls", [csv.DictReader, csv.DictWriter])
+    def test_it_is_a_generic_alias_of_the_class(self, cls: type) -> None:
+        alias = cls[str]  # type: ignore[index]
+
+        assert isinstance(alias, types.GenericAlias)
+        assert alias.__origin__ is cls
+        assert alias.__args__ == (str,)
+
+    @pytest.mark.skipif(sys.version_info >= (3, 12), reason="subscriptable from 3.12")
+    @pytest.mark.parametrize("cls", [csv.DictReader, csv.DictWriter])
+    def test_it_raises_before_312(self, cls: type) -> None:
+        with pytest.raises(TypeError):
+            cls[str]  # type: ignore[index]
+
+
+class TestBuiltDialectsDoNotPickle:
+    """`pickle.dumps(reader.dialect)` | O(1) | O(1): `TypeError` for every
+    validated dialect, while `Dialect` subclass instances pickle."""
+
+    @staticmethod
+    def dialects() -> list[Any]:
+        return [
+            csv.reader([], delimiter=";").dialect,
+            csv.writer(io.StringIO()).dialect,
+            csv.get_dialect("excel"),
+        ]
+
+    @pytest.mark.parametrize("attempt", [pickle.dumps, copy.copy, copy.deepcopy])
+    def test_pickling_and_copying_raise(self, attempt: Callable[[Any], Any]) -> None:
+        for dialect in self.dialects():
+            assert type(dialect).__module__ == "_csv"
+            with pytest.raises(TypeError, match="cannot pickle"):
+                attempt(dialect)
+
+    def test_reduce_ex_raises_at_every_protocol(self) -> None:
+        for dialect in self.dialects():
+            with pytest.raises(TypeError, match="cannot pickle"):
+                dialect.__reduce__()
+            for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+                with pytest.raises(TypeError, match="cannot pickle"):
+                    dialect.__reduce_ex__(protocol)
+
+    @pytest.mark.parametrize("cls", [csv.excel, csv.excel_tab, csv.unix_dialect])
+    def test_a_dialect_subclass_instance_pickles(self, cls: type[csv.Dialect]) -> None:
+        restored = pickle.loads(pickle.dumps(cls()))
+
+        assert type(restored) is cls
+        assert restored.delimiter == cls.delimiter
+        assert restored.quoting == cls.quoting
 
 
 class TestReaderAndWriterAttributes:
@@ -352,6 +453,15 @@ class TestDictReaderIsLazyToo:
         first = reader.fieldnames
 
         assert reader.fieldnames is first
+
+    def test_one_step_skips_blank_records(self) -> None:
+        source = CountingIterator(["1", "", "", "2"])
+        reader = csv.DictReader(source, fieldnames=["a"])
+
+        assert next(reader) == {"a": "1"}
+        assert source.taken == 1
+        assert next(reader) == {"a": "2"}
+        assert source.taken == 4, "the second step took the two blank records and the row"
 
     def test_a_surplus_field_goes_to_restkey(self) -> None:
         reader = csv.DictReader(io.StringIO("a,b\n1,2,3\n4\n"), restkey="extra", restval="?")

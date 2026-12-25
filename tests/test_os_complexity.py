@@ -11,7 +11,12 @@ does.
 
 The bounds that carry more than one term:
 
-* os.walk is O(n) in time from 3.12 and O(P) in space. Timed with os.scandir
+* os.scandir is O(n·L) for n entries under a path of length L, because every
+  entry carries that path joined to its name: 1,000 entries kept from a
+  directory whose name is 99 characters longer hold over 90,000 more bytes, and
+  the same two directories scanned by descriptor differ by under 10,000.
+* os.walk is O(n·L) in time from 3.12 and O(P) in space. The L is scandir's,
+  whose entries it reads; the factor n is what is timed here. Timed with os.scandir
   replaced by synthetic entries and followlinks=True, so that neither scandir
   nor the os.path.islink() check makes a syscall, 4x the entries of a chain
   costs x4.37 from 3.12 - one visit per entry. Through 3.11 the same
@@ -99,6 +104,37 @@ from quadratic; the O(t) upper bound is read from Linux v6.12
 kernel/sched/cputime.c's thread_group_cputime(), which adds each thread's
 times once. macOS and Windows are not timed.
 
+The struct sequence methods are observed on instances built from distinct
+values, so each type is tested on every platform that has it. repr() is the
+type name and the tuple's items, whole-second times included, and grows by
+exactly the characters added to a uname_result string. __reduce__() returns
+the field objects themselves, those outside the tuple in a dict, and a copy,
+a deep copy and a pickle at every protocol are equal in every named
+field; os.stat_result(tuple(st)) leaves st_mtime_ns None. __replace__(), from
+3.13, returns a new object sharing every other field, and a stat_result
+refuses it even with no arguments. A sched_param copies and unpickles from
+3.12.8 and 3.13.1 and raises TypeError before them. It is copied with a small
+priority only: 3.12.8 to 3.12.16, 3.13.1 to 3.13.9 and 3.14.0 release the
+priority once too often (gh-140634), which can crash the interpreter for an
+int over 256. No scheduling policy has a priority that high, and smaller ones are
+immortal from 3.12, so the page does not mention it.
+
+A DirEntry's __fspath__() is its path attribute, a member stored on the entry,
+and it and repr() answer after the file and its directory are gone; that
+neither makes a syscall is read from DirEntry_repr and
+os_DirEntry___fspath___impl in Modules/posixmodule.c. PathLike's hook reads
+the dictionary of each class in the MRO, 10 and 200 deep, up to the one that
+defines __fspath__, and isinstance() asks it once per class.
+
+One next() of a scan is measured by its traced peak, the dearer of the first
+call and a later one, each the least of five; the two are not compared: a
+directory name 99 characters longer adds at least 90 bytes and under 1,000,
+nothing like that by descriptor, and 1,000 entries cost no more than ten. That
+exhaustion, leaving a with block and dropping the iterator each close the
+directory is counted in /proc/self/fd where there is one. On every platform an
+iterator dropped part way issues a ResourceWarning, and one that was
+exhausted, closed or left by its with block does not.
+
 Code blocks: seven on the page, all of them run and all of them must exit
 zero. Every path they touch is relative, so the runner's temporary working
 directory is enough to make them real.
@@ -130,6 +166,13 @@ Not settled by execution:
   interpreter. Their rows are sourced from the argument vectors and
   environments they marshal, which is visible in Modules/posixmodule.c and in
   the PATH search in Lib/os.py, not from a run.
+* The dunders of os.environ's mapping class, which os hands out without
+  documenting; its rows are written as the operations.
+* What the filesystem does for one next() of a scan. ScandirIterator_iternext
+  in Modules/posixmodule.c takes one directory entry, plus "." and ".." where
+  it meets them, and the page counts that as O(1) like any other syscall.
+* waitid_result, which os.waitid() returns, shares the struct sequence
+  methods; the page has no section for it, so no row names it.
 * os.sync, os.fsync and os.fdatasync block on however much dirty data exists,
   which is a property of the machine at that moment and not of the call.
 * Whether os.putenv and os.unsetenv scale with the number of variables already
@@ -164,9 +207,11 @@ Not settled by execution:
   syscalls.
 """
 
+import copy
 import functools
 import os
 import pathlib
+import pickle
 import re
 import shutil
 import stat as stat_module
@@ -178,6 +223,8 @@ import threading
 import time
 import timeit
 import tracemalloc
+import types
+import warnings
 from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -352,6 +399,93 @@ class TestCountingHarness:
         assert counter.total == 0, (
             f"the wrapper is not on this path, so a zero here is not evidence: {counter.total}"
         )
+
+
+class TestScandirBuildsAPathPerEntry:
+    """`os.scandir(path)` | O(n·L) | O(L): each entry holds `path` joined to its
+    name, or the name alone when scanned by descriptor."""
+
+    ENTRIES = 1_000
+
+    def _kept_bytes(self, target: Any) -> int:
+        def keep() -> list[os.DirEntry[str]]:
+            with os.scandir(target) as entries:
+                return list(entries)
+
+        return peak_bytes(keep)
+
+    @pytest.fixture
+    def directories(self, tmp_path: pathlib.Path) -> list[pathlib.Path]:
+        made = [tmp_path / "d", tmp_path / ("d" * 100)]
+        for directory in made:
+            directory.mkdir()
+            for index in range(self.ENTRIES):
+                (directory / f"{index:04d}").touch()
+        return made
+
+    def test_the_directory_path_is_copied_into_every_entry(
+        self, directories: list[pathlib.Path]
+    ) -> None:
+        short, long = (self._kept_bytes(str(directory)) for directory in directories)
+
+        assert long - short > 90 * self.ENTRIES, f"{short} and {long} bytes"
+
+    @pytest.mark.skipif(
+        os.scandir not in os.supports_fd,
+        reason="platform: Windows has no directory descriptors to scan",
+    )
+    def test_a_descriptor_scan_holds_names_alone(self, directories: list[pathlib.Path]) -> None:
+        kept = []
+        for directory in directories:
+            descriptor = os.open(directory, os.O_RDONLY)
+            try:
+                kept.append(self._kept_bytes(descriptor))
+            finally:
+                os.close(descriptor)
+
+        assert abs(kept[1] - kept[0]) < 10 * self.ENTRIES, f"{kept} bytes"
+
+    @staticmethod
+    def _next_bytes(target: Any) -> int:
+        """The traced peak of a scan's first next() or of a later one, whichever is dearer.
+
+        Each is the least of five, so that a stray allocation is dropped.
+        """
+        firsts, laters = [], []
+        for _ in range(5):
+            with os.scandir(target) as entries:
+                advance = functools.partial(next, entries)
+                firsts.append(peak_bytes(advance))
+                laters.append(peak_bytes(advance))
+        return max(min(firsts), min(laters))
+
+    def test_one_next_builds_one_path(self, directories: list[pathlib.Path]) -> None:
+        """`next(entries)` | O(L) | O(L): the joined path, whatever the entry count."""
+        few = directories[0].parent / "f"
+        few.mkdir()
+        for index in range(10):
+            (few / f"{index:04d}").touch()
+
+        short, long = (self._next_bytes(str(directory)) for directory in directories)
+        smaller = self._next_bytes(str(few))
+
+        assert 90 <= long - short < 1_000, f"{short} and {long} bytes"
+        assert abs(short - smaller) < 90, f"{smaller} bytes of 10 entries, {short} of 1,000"
+
+    @pytest.mark.skipif(
+        os.scandir not in os.supports_fd,
+        reason="platform: Windows has no directory descriptors to scan",
+    )
+    def test_one_next_by_descriptor_builds_no_path(self, directories: list[pathlib.Path]) -> None:
+        peaks = []
+        for directory in directories:
+            descriptor = os.open(directory, os.O_RDONLY)
+            try:
+                peaks.append(self._next_bytes(descriptor))
+            finally:
+                os.close(descriptor)
+
+        assert abs(peaks[1] - peaks[0]) < 90, f"{peaks} bytes"
 
 
 # gh-89727 rewrote _walk() around an explicit stack; the commit first ships in
@@ -1311,6 +1445,92 @@ class TestFilenamesAndPathObjects:
         assert os.fsdecode(raw) == text
 
 
+class TestPathLikeDunders:
+    """The PathLike rows: an abstract method, a structural hook and an alias."""
+
+    # Any, because pyright rejects issubclass() against a protocol with data members.
+    PATH_LIKE: Any = os.PathLike
+
+    def test_the_method_is_abstract(self) -> None:
+        class Incomplete(os.PathLike):  # type: ignore[type-arg]
+            pass
+
+        class Delegating(os.PathLike):  # type: ignore[type-arg]
+            def __fspath__(self) -> Any:
+                return super().__fspath__()  # type: ignore[safe-super]
+
+        with pytest.raises(TypeError, match="abstract"):
+            Incomplete()  # type: ignore[abstract]
+        with pytest.raises(NotImplementedError):
+            os.fspath(Delegating())
+
+    def test_the_hook_searches_the_mro(self) -> None:
+        """`PathLike.__subclasshook__(C)` | O(d): the class that supplies
+        `__fspath__` is at the far end of the MRO, so every class is read."""
+        visits: list[type] = []
+
+        class Meta(type):
+            @property
+            def __dict__(cls) -> Any:  # type: ignore[override]
+                visits.append(cls)
+                return type.__dict__["__dict__"].__get__(cls)
+
+        for depth in (10, 200):
+            cls: type = Meta("Root", (), {"__fspath__": lambda self: "root"})
+            for _ in range(depth):
+                cls = Meta("Sub", (cls,), {})
+            visits.clear()
+            assert os.PathLike.__subclasshook__(cls) is True
+            searched = list(cls.__mro__[:-1])
+            assert len(searched) == depth + 1
+            # The class that has the method is read again for its value.
+            assert visits == [*searched, searched[-1]]
+
+    def test_the_hook_runs_once_per_class(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        asked: list[type] = []
+
+        def counting(cls: type, candidate: type) -> object:
+            # A failed check goes on to ask the subclasses of PathLike too, which
+            # inherit this hook; how many exist depends on what else has run.
+            if cls is not os.PathLike:
+                return NotImplemented
+            asked.append(candidate)
+            return hook(candidate)
+
+        hook = os.PathLike.__subclasshook__
+        monkeypatch.setattr(os.PathLike, "__subclasshook__", classmethod(counting))
+        path_class = type("Path", (), {"__fspath__": lambda self: "p"})
+        plain_class = type("Plain", (), {})
+
+        for _ in range(3):
+            assert isinstance(path_class(), os.PathLike)
+            assert issubclass(path_class, self.PATH_LIKE)
+            assert not isinstance(plain_class(), os.PathLike)
+            assert not issubclass(plain_class, self.PATH_LIKE)
+
+        assert asked == [path_class, plain_class]
+
+    def test_the_hook_answers_only_for_pathlike(self) -> None:
+        class Base(os.PathLike):  # type: ignore[type-arg]
+            pass
+
+        path_class = type("Path", (), {"__fspath__": lambda self: "p"})
+
+        assert os.PathLike.__subclasshook__(path_class) is True
+        assert Base.__subclasshook__(path_class) is NotImplemented
+        assert not issubclass(path_class, Base)
+        for plain in (str, bytes):
+            assert os.PathLike.__subclasshook__(plain) is NotImplemented
+            assert not issubclass(plain, self.PATH_LIKE)
+
+    def test_subscripting_builds_an_alias(self) -> None:
+        generics: tuple[Any, ...] = (os.PathLike, os.DirEntry)
+        for generic in generics:
+            alias = generic[str]
+            assert type(alias) is types.GenericAlias
+            assert (alias.__origin__, alias.__args__) == (generic, (str,))
+
+
 class TestScandirCarriesTheType:
     """The listing sections: scandir answers from the directory entry.
 
@@ -1441,8 +1661,55 @@ class TestScandirCarriesTheType:
 
         assert entry.name == "h.txt"
         assert entry.path == str(target)
-        assert entry.path is entry.path, "built once, then cached"
+        assert type(os.DirEntry.path) is types.MemberDescriptorType, "stored on the entry"
         assert entry.inode() == entry.inode() == os.stat(target).st_ino
+
+    @pytest.mark.skipif(
+        os.scandir not in os.supports_fd, reason="platform: scandir() needs fdopendir(3) for this"
+    )
+    def test_a_descriptor_scan_has_no_path_to_join(self, tmp_path: pathlib.Path) -> None:
+        (tmp_path / "f.txt").write_text("x", encoding="utf-8")
+        descriptor = os.open(tmp_path, os.O_RDONLY)
+        try:
+            with os.scandir(descriptor) as entries:
+                assert [entry.path for entry in entries] == ["f.txt"]
+        finally:
+            os.close(descriptor)
+
+    def test_fspath_and_repr_answer_from_the_entry(self, tmp_path: pathlib.Path) -> None:
+        """`os.fspath(entry)` | O(1), the path itself; `repr(entry)` | O(n), the name."""
+        for name in ("a", "a" * 100):
+            directory = tmp_path / "scanned"
+            directory.mkdir()
+            (directory / name).write_text("x", encoding="utf-8")
+            with os.scandir(directory) as entries:
+                entry = next(iter(entries))
+            with os.scandir(os.fsencode(directory)) as raw_entries:
+                raw = next(iter(raw_entries))
+            shutil.rmtree(directory)
+
+            assert os.fspath(entry) is entry.path
+            assert entry.__fspath__() is entry.path
+            assert os.fspath(raw) is raw.path
+            assert raw.path == os.fsencode(entry.path)
+            assert repr(entry) == f"<DirEntry {name!r}>"
+            assert repr(raw) == f"<DirEntry {name.encode()!r}>"
+
+    def test_an_entry_is_neither_pickled_nor_copied(self, tmp_path: pathlib.Path) -> None:
+        (tmp_path / "f.txt").write_text("x", encoding="utf-8")
+        with os.scandir(tmp_path) as entries:
+            entry = next(iter(entries))
+
+        for refused in (copy.copy, copy.deepcopy, pickle.dumps):
+            with pytest.raises(TypeError, match="cannot pickle"):
+                refused(entry)
+        for protocol in range(2, pickle.HIGHEST_PROTOCOL + 1):
+            with pytest.raises(TypeError, match="cannot pickle"):
+                pickle.dumps(entry, protocol)
+        for protocol in (0, 1):
+            data = pickle.dumps(entry, protocol)
+            with pytest.raises(TypeError, match="DirEntry"):
+                pickle.loads(data)
 
     @pytest.mark.skipif(sys.version_info < (3, 12), reason="DirEntry.is_junction is 3.12+")
     @POSIX_ONLY
@@ -1453,30 +1720,6 @@ class TestScandirCarriesTheType:
 
         is_junction = getattr(entry, "is_junction")  # noqa: B009 - typeshed 3.12+
         assert is_junction() is False
-
-    @HAS_PROC_FD
-    def test_close_releases_the_directory_handle(self, tmp_path: pathlib.Path) -> None:
-        """`os.scandir.close()` - what the `with` statement calls.
-
-        The iterator is held alive across the close, so nothing is released by
-        the garbage collector on its behalf. Counting the process's open
-        descriptors is what separates releasing the handle from merely marking
-        the iterator exhausted.
-        """
-
-        def open_descriptors() -> int:
-            return len(os.listdir("/proc/self/fd"))
-
-        self._populate(tmp_path, files=3, dirs=0)
-        before = open_descriptors()
-        entries = os.scandir(tmp_path)
-        next(iter(entries))
-        assert open_descriptors() == before + 1, "scandir holds a directory open"
-
-        entries.close()
-
-        assert open_descriptors() == before, "and close() gives it back"
-        assert list(entries) == [], "the iterator yields nothing further either"
 
     def test_both_listings_agree(self, tmp_path: pathlib.Path) -> None:
         self._populate(tmp_path, files=50, dirs=5)
@@ -1503,6 +1746,112 @@ class TestScandirCarriesTheType:
         assert listdir_peak > 3 * scandir_peak, (
             f"listdir holds every name at once: {listdir_peak} B against {scandir_peak} B"
         )
+
+
+class TestScandirIterator:
+    """The rows for the iterator itself: what it returns and when it closes."""
+
+    @pytest.fixture
+    def directory(self, tmp_path: pathlib.Path) -> pathlib.Path:
+        for index in range(3):
+            (tmp_path / f"f{index}.txt").touch()
+        return tmp_path
+
+    @staticmethod
+    def _open_descriptors() -> int:
+        return len(os.listdir("/proc/self/fd"))
+
+    @staticmethod
+    def _warnings_when_dropped(held: list[Any]) -> list[str]:
+        """The ResourceWarnings naming held's one iterator once that reference goes."""
+        name = repr(held[0])
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            held.clear()
+        return [
+            str(warning.message)
+            for warning in caught
+            if warning.category is ResourceWarning and name in str(warning.message)
+        ]
+
+    def test_iter_and_enter_return_the_iterator(self, directory: pathlib.Path) -> None:
+        scan = os.scandir(directory)
+        with scan as entries:
+            assert entries is scan
+            assert iter(entries) is entries
+
+            names = []
+            for entry in entries:
+                names.append(entry.name)
+                break
+            for entry in entries:
+                names.append(entry.name)
+
+        assert sorted(names) == ["f0.txt", "f1.txt", "f2.txt"], "the second loop continues"
+
+    @HAS_PROC_FD
+    def test_close_releases_the_directory_handle(self, directory: pathlib.Path) -> None:
+        """`os.scandir.close()` | O(1): the descriptor goes back at once.
+
+        The iterator is held alive across the close, so nothing is released by
+        the garbage collector on its behalf. Counting the process's open
+        descriptors is what separates releasing the handle from merely marking
+        the iterator exhausted.
+        """
+        before = self._open_descriptors()
+        entries = os.scandir(directory)
+        next(iter(entries))
+        assert self._open_descriptors() == before + 1, "scandir holds a directory open"
+
+        entries.close()
+
+        assert self._open_descriptors() == before, "and close() gives it back"
+        assert list(entries) == [], "the iterator yields nothing further either"
+
+    @HAS_PROC_FD
+    def test_exhaustion_exit_and_deletion_release_it_too(self, directory: pathlib.Path) -> None:
+        before = self._open_descriptors()
+
+        exhausted = os.scandir(directory)
+        for _ in range(3):
+            next(exhausted)
+        assert self._open_descriptors() == before + 1, "the last entry does not close it"
+        with pytest.raises(StopIteration):
+            next(exhausted)
+        assert self._open_descriptors() == before, "finding no more does"
+
+        with os.scandir(directory) as left:
+            next(left)
+            assert self._open_descriptors() == before + 1
+        assert self._open_descriptors() == before
+
+        held = [os.scandir(directory)]
+        next(held[0])
+        assert self._open_descriptors() == before + 1
+        assert self._warnings_when_dropped(held)
+        assert self._open_descriptors() == before
+
+    def test_only_an_open_iterator_warns_when_dropped(self, directory: pathlib.Path) -> None:
+        """`os.scandir.__del__()`: a ResourceWarning, unless something closed it first."""
+        unfinished = [os.scandir(directory)]
+        for _ in unfinished[0]:
+            break
+        warned = self._warnings_when_dropped(unfinished)
+        assert len(warned) == 1 and warned[0].startswith("unclosed scandir iterator"), warned
+
+        exhausted = [os.scandir(directory)]
+        drain(exhausted[0])
+        assert self._warnings_when_dropped(exhausted) == []
+
+        closed = [os.scandir(directory)]
+        closed[0].close()
+        assert self._warnings_when_dropped(closed) == []
+
+        left = [os.scandir(directory)]
+        with pytest.raises(KeyError), left[0]:
+            raise KeyError
+        assert list(left[0]) == [], "a block left by an exception closes it as well"
+        assert self._warnings_when_dropped(left) == []
 
 
 class TestAvoidingASecondStat:
@@ -1958,6 +2307,22 @@ class TestStatx:
         assert stat_module.S_ISREG(followed.stx_mode) and followed.stx_size == 5000
         assert stat_module.S_ISLNK(own.stx_mode)
         assert own.stx_size == len(os.fsencode(str(target))), "a link's size is its target path"
+
+    def test_repr_shows_every_field_that_is_not_none(self, tmp_path: pathlib.Path) -> None:
+        target = tmp_path / "f.txt"
+        target.write_bytes(b"x" * 5000)
+        result = self.statx(target, statx_bit("STATX_SIZE"))
+        fields = {name for name in dir(result) if name.startswith("stx_")}
+        present = {
+            name: repr(getattr(result, name))
+            for name in fields
+            if getattr(result, name) is not None
+        }
+
+        text = repr(result)
+
+        assert text.startswith("os.statx_result(") and "stx_size=5000" in text
+        assert dict(re.findall(r"(stx_\w+)=([^,)]+)", text)) == present
 
 
 class TestDescriptorOperations:
@@ -2828,6 +3193,9 @@ class TestSystemConfiguration:
 
         assert isinstance(message, str) and message
 
+    def test_error_is_oserror(self) -> None:
+        assert os.error is OSError
+
     @POSIX_ONLY
     def test_device_numbers_round_trip(self) -> None:
         """major, minor and makedev are arithmetic on one integer."""
@@ -2865,6 +3233,159 @@ class TestSystemConfiguration:
     @POSIX_ONLY
     def test_ctermid_names_the_controlling_terminal(self) -> None:
         assert isinstance(os.ctermid(), str)
+
+
+def struct_sequences() -> list[Any]:
+    """One instance per struct sequence type, from distinct objects.
+
+    The types exist on every platform even where the call returning one does
+    not, except sched_param, which needs one of the POSIX scheduling calls. Its
+    priority is a small int because some releases drop a reference to it in
+    __reduce__(); the module docstring names them.
+    """
+
+    def items(count: int) -> list[int]:
+        return [int(f"70{index:03d}") for index in range(count)]
+
+    built: list[Any] = [
+        os.stat_result(items(10), {"st_mtime": 2.5, "st_mtime_ns": int("2500000000")}),
+        os.statvfs_result(items(10), {"f_fsid": int("80000")}),  # type: ignore[attr-defined]
+        os.terminal_size((int("70000"), int("70001"))),
+        os.uname_result([f"field {index}" for index in range(5)]),
+        os.times_result([index + 0.5 for index in range(5)]),
+    ]
+    if hasattr(os, "sched_param"):
+        built.append(os.sched_param(1))
+    return built
+
+
+def field_names(result: Any) -> list[str]:
+    """Every named field, those outside the tuple included."""
+    return [
+        name
+        for name, value in vars(type(result)).items()
+        if type(value) is types.MemberDescriptorType
+    ]
+
+
+def item_names(result: Any) -> list[str]:
+    """What repr() calls the tuple's items; three in a stat_result have no name of their own."""
+    names = list(type(result).__match_args__)
+    if type(result) is os.stat_result:
+        names += ["st_atime", "st_mtime", "st_ctime"]
+    return names
+
+
+SCHED_PARAM_COPIES = sys.version_info >= (3, 13, 1) or (3, 12, 8) <= sys.version_info < (3, 13)
+
+
+class TestStructSequenceMethods:
+    """The Struct sequence methods table: `__repr__`, `__reduce__` and `__replace__`."""
+
+    def test_the_types_are_the_ones_the_calls_return(self, tmp_path: pathlib.Path) -> None:
+        assert type(os.stat(tmp_path)) is os.stat_result
+        assert type(os.times()) is os.times_result
+        if hasattr(os, "statvfs"):
+            assert type(os.statvfs(tmp_path)) is os.statvfs_result  # type: ignore[attr-defined]
+        if hasattr(os, "uname"):
+            assert type(os.uname()) is os.uname_result
+        assert all(isinstance(result, tuple) for result in struct_sequences())
+
+    def test_repr_shows_the_items_and_nothing_else(self) -> None:
+        for result in struct_sequences():
+            cls = type(result)
+            names = item_names(result)
+            assert len(names) == len(result)
+            fields = ", ".join(
+                f"{name}={value!r}" for name, value in zip(names, result, strict=True)
+            )
+            assert repr(result) == f"{cls.__module__}.{cls.__name__}({fields})"
+
+    def test_repr_follows_the_length_of_the_fields(self) -> None:
+        short, long = (
+            len(repr(os.uname_result(["x" * size, "", "", "", ""]))) for size in (100, 100_000)
+        )
+        assert long - short == 99_900
+
+    def test_a_stat_result_repr_drops_the_fraction_of_a_second(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        built = os.stat_result([1_600_000_001] * 10, {"st_mtime": 1_600_000_001.5})
+        assert built.st_mtime == 1_600_000_001.5
+        assert "st_mtime=1600000001," in repr(built)
+
+        info = os.stat(tmp_path)
+        assert f"st_mtime={info.st_mtime_ns // 10**9}," in repr(info)
+        assert "_ns" not in repr(info) and "st_blocks" not in repr(info)
+
+    def test_reduce_hands_back_the_fields_themselves(self) -> None:
+        for result in struct_sequences():
+            cls, arguments = result.__reduce__()
+            assert cls is type(result)
+            if arguments == (result[0],):
+                assert cls.__name__ == "sched_param" and arguments[0] is result[0]
+                continue
+            items, others = arguments
+            assert all(new is old for new, old in zip(items, result, strict=True))
+            assert set(others) == set(field_names(result)) - set(cls.__match_args__)
+            assert all(value is getattr(result, name) for name, value in others.items())
+
+    def test_a_copy_and_a_pickle_keep_every_field(self, tmp_path: pathlib.Path) -> None:
+        results = [os.stat(tmp_path), *struct_sequences()]
+        for result in results:
+            if type(result).__name__ == "sched_param" and not SCHED_PARAM_COPIES:
+                continue
+            rebuilt = [copy.copy(result), copy.deepcopy(result)]
+            for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+                rebuilt.append(pickle.loads(pickle.dumps(result, protocol)))
+            for twin in rebuilt:
+                assert twin is not result and type(twin) is type(result)
+                assert tuple(twin) == tuple(result)
+                for name in field_names(result):
+                    assert getattr(twin, name) == getattr(result, name), name
+
+    def test_a_tuple_of_a_stat_result_keeps_the_items_alone(self, tmp_path: pathlib.Path) -> None:
+        info = os.stat(tmp_path)
+        assert info.st_mtime_ns is not None
+
+        rebuilt = os.stat_result(tuple(info))
+
+        assert tuple(rebuilt) == tuple(info)
+        assert rebuilt.st_mtime_ns is None
+
+    @pytest.mark.skipif(
+        not hasattr(os, "sched_param"), reason="platform: sched_param needs a POSIX scheduling call"
+    )
+    @pytest.mark.skipif(SCHED_PARAM_COPIES, reason="copies from 3.12.8 and 3.13.1")
+    def test_a_sched_param_does_not_copy_before_the_fix(self) -> None:
+        param = os.sched_param(1)
+        data = pickle.dumps(param)
+        with pytest.raises(TypeError, match="at most 1 argument"):
+            pickle.loads(data)
+        with pytest.raises(TypeError, match="at most 1 argument"):
+            copy.copy(param)
+
+    @pytest.mark.skipif(sys.version_info < (3, 13), reason="__replace__ is 3.13+")
+    def test_replace_shares_the_fields_it_is_not_given(self) -> None:
+        for result in struct_sequences():
+            if type(result) is os.stat_result:
+                continue
+            for changed in field_names(result):
+                value = object()
+                twin = copy.replace(result, **{changed: value})  # type: ignore[attr-defined]
+                assert twin is not result and type(twin) is type(result)
+                for name in field_names(result):
+                    expected = value if name == changed else getattr(result, name)
+                    assert getattr(twin, name) is expected, name
+            with pytest.raises(TypeError, match="unexpected field name"):
+                result.__replace__(no_such_field=1)
+
+    @pytest.mark.skipif(sys.version_info < (3, 13), reason="__replace__ is 3.13+")
+    def test_a_stat_result_refuses_replace(self, tmp_path: pathlib.Path) -> None:
+        info: Any = os.stat(tmp_path)
+        for changes in ({}, {"st_size": 1}):
+            with pytest.raises(TypeError, match="unnamed field"):
+                info.__replace__(**changes)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="os.getxattr and friends are Linux-only")

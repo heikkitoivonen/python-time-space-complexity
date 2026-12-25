@@ -18,10 +18,14 @@ its own code does.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `slice(stop)`, `slice(start, stop, step=None)` | O(1) | O(1) | Stores the objects as given, without checking or converting them; missing parts are `None` |
-| `slice.start`, `slice.stop`, `slice.step` | O(1) | O(1) | The objects passed in, not copies |
+| `slice.start`, `slice.stop`, `slice.step`, `slice.__getattribute__(name)` | O(1) | O(1) | The objects passed in, not copies |
 | `slice.indices(length)` | O(1) | O(1) | Fills in defaults and clamps to `length`, returning `(start, stop, step)`; `ValueError` for a zero step |
-| `s == t`, `s < t` | O(1) | O(1) | Compared as the tuple `(start, stop, step)` |
-| `hash(s)` | O(1) | O(1) | Python 3.12+; raises `TypeError` if a part is unhashable |
+| `s == t`, `s != t`, `slice.__eq__(t)`, `slice.__ne__(t)` | O(1) | O(1) | Compared as the tuple `(start, stop, step)`; for anything but a slice the dunders return `NotImplemented`, so `slice(1) != (None, 1, None)` |
+| `s < t`, `<=`, `>`, `>=`, `slice.__lt__(t)`, `slice.__le__(t)`, `slice.__gt__(t)`, `slice.__ge__(t)` | O(1) | O(1) | Compared as the tuple `(start, stop, step)`: the first pair of parts that differ decides, and raises `TypeError` if they are `None` and an int; for anything but a slice the dunders return `NotImplemented` |
+| `hash(s)`, `slice.__hash__()` | O(1) | O(1) | Python 3.12+: hashes the three parts, and raises `TypeError` if one is unhashable. Before 3.12 `slice.__hash__` is `None`, so every slice raises `TypeError` |
+| `repr(s)`, `str(s)`, `slice.__repr__()` | O(1) | O(1) | `slice(start, stop, step)`, with each part as its `repr()` shows it, `None` included |
+| `slice.__reduce__()` | O(1) | O(1) | `(slice, (start, stop, step))`, holding the parts themselves; `copy.copy()` returns the slice itself, and `copy.deepcopy()` builds a new one from deep copies of the parts |
+| `slice[T]`, `slice.__class_getitem__(item)` | O(1) | O(1) | Python 3.15+; returns a `types.GenericAlias` for annotations, which nothing checks at runtime |
 
 ### Applying a slice
 
@@ -88,6 +92,27 @@ if sys.version_info >= (3, 12):
     assert cache[slice(0, 10)] == "first ten"
 
 assert slice(1, 2) < slice(1, 3)  # Compared like (start, stop, step)
+assert slice(1) != (None, 1, None)  # Not equal to the tuple of its parts
+```
+
+### Printing and Copying
+
+A slice prints, pickles and copies as its three parts. It is immutable, so `copy.copy()` returns
+it unchanged, while `copy.deepcopy()` copies the parts into a new slice.
+
+```python
+import copy
+import pickle
+
+s = slice(1, 10, 2)
+assert repr(s) == "slice(1, 10, 2)"  # O(1) for int parts
+assert s.__reduce__() == (slice, (1, 10, 2))  # The three parts, nothing more
+assert pickle.loads(pickle.dumps(s)) == s
+assert copy.copy(s) is s  # O(1) - returned as is
+
+labels = slice(["a"], None)
+deep = copy.deepcopy(labels)  # A new slice of copied parts
+assert deep == labels and deep.start is not labels.start
 ```
 
 ## Applying Slices

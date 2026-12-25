@@ -1,47 +1,102 @@
 """Tests for docs/stdlib/itertools.md.
 
-A review of docs/stdlib/itertools.md, which had no test coverage at all. The
-page was wrong in four places, and every one of them is pinned below:
+Most rows are claims about how many items a step takes from its input and what
+an iterator keeps, so most tests count pulls on an instrumented source or read
+the traced bytes an iterator holds. Neither needs a tolerance beyond a size
+ratio.
 
-* `tee()` was priced at O(n x k) space for n iterators and k items consumed.
-  The buffer is shared, so the copies never multiply it, and what it holds is
-  the gap between the leading and trailing iterator rather than everything
-  consumed. Iterators advanced in lockstep hold almost nothing. Corrected to
-  O(g + n) -- see TestTeeSharesOneBuffer.
-* `combinations()`, `combinations_with_replacement()` and `permutations()`
-  were priced at O(r) per item, omitting the O(n) copy each one makes of its
-  input before yielding anything.
-* the Performance Tips section called `product()` "lazy generation O(1)
-  memory", contradicting the page's own table two screens earlier. It copies
-  every input up front.
-* three of the eight code blocks raised NameError on names the page never
-  defined.
+Measurement scope:
 
-Category C, claims execution cannot settle here:
+* One `next()` that is not O(1) is counted, not timed: 901 pulls to reach the
+  item at position 900 for `filterfalse()`, `compress()`, `dropwhile()`,
+  `islice()` and `groupby()`, and 1,000 empty inputs opened by one step of
+  `chain()`.
+* A single `permutations()` step is timed at its last call, where every
+  position rolls over: 10,000 and 1,000,000 items at r = 1, and on 3.11 to 3.13,
+  where `__setstate__` can place the iterator there, r = 4 and 1,024 at 50,000
+  items. The first shows the n factor and the second the r factor.
+* Space in k is the traced bytes held at 1,000 and 100,000 empty inputs;
+  `batched()` is the traced peak of a batch of 1,000,000 slots over two items.
+* Copies are priced by the traced bytes a copy adds: with 100,000 stored items
+  for the O(1), O(k) and O(r) rows, and at two sizes for `zip_longest()`,
+  `product()`, the combinatoric r and the `permutations()` n.
+* Pickles are priced by their length at 5,000 and 50,000 items, or 500 and 5,000
+  buffered ones for `tee()`.
+* The copying and pickling rows hold on 3.11 to 3.13 only. A run on 3.14 or
+  later skips their tests and checks the `TypeError` instead, at every protocol.
+
+Not settled here:
 
 * "Infinite counter" for `count()` and the unbounded `repeat(obj)`. A test can
   only ever show that a prefix is produced without the iterator ending, which
   TestCreatingIterators does; it cannot show the absence of an end.
 * The Version Notes for Python 2.6 and "Python 3.x: All modern functions
-  available". The oldest interpreter this project supports is 3.11, so the
-  earlier entries are history rather than something the suite can exercise.
-  The 3.10 and 3.12 entries are covered by TestVersionedAdditions.
+  available" are about versions older than 3.11, the oldest supported.
+  The 3.10 and 3.12 entries are covered by TestVersionedAdditions, and the 3.14
+  entry by TestCopyingAndPickling.
+* `__setstate__()` is measured through `copy.copy()`, which calls it with the
+  state from `__reduce__()`. `tee.__setstate__()`, which `copy.copy()` does not
+  reach, stores one reference and one index
+  (v3.13.18:Modules/itertoolsmodule.c, tee_setstate).
+* Pickling an iterator from `tee()` recurses once per 57 buffered items, so on
+  3.11 to 3.13 a long buffer can raise `RecursionError`. The page prices the
+  pickles that succeed.
+* `copy.deepcopy()` has no bound on the page: `product()` stores a repeated input
+  once, but a deep copy walks a stored tuple of integers once per repeat.
+* Subclasses of the iterator types, and the free-threaded build, whose steps
+  take a lock, are not covered.
 """
 
+import copy
 import io
 import itertools
 import math
+import operator
+import pickle
 import sys
 import time
 import tracemalloc
+import types
+import warnings
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 PROJECT_ROOT = Path(__file__).parent.parent
 ITERTOOLS_PAGE = PROJECT_ROOT / "docs" / "stdlib" / "itertools.md"
+
+ITERATORS: dict[str, Callable[[], Any]] = {
+    "accumulate": lambda: itertools.accumulate([1, 2, 3]),
+    "chain": lambda: itertools.chain([1, 2], [3]),
+    "combinations": lambda: itertools.combinations("abc", 2),
+    "combinations_with_replacement": lambda: itertools.combinations_with_replacement("abc", 2),
+    "compress": lambda: itertools.compress("abc", [1, 1, 1]),
+    "count": lambda: itertools.count(5),
+    "cycle": lambda: itertools.cycle("abc"),
+    "dropwhile": lambda: itertools.dropwhile(bool, [0, 1, 2]),
+    "filterfalse": lambda: itertools.filterfalse(None, [0, "", ()]),
+    "group": lambda: next(itertools.groupby("aaa"))[1],
+    "groupby": lambda: itertools.groupby("abc"),
+    "islice": lambda: itertools.islice("abc", 3),
+    "pairwise": lambda: itertools.pairwise("abcd"),
+    "permutations": lambda: itertools.permutations("abc", 2),
+    "product": lambda: itertools.product("ab", "cd"),
+    "repeat": lambda: itertools.repeat("a", 3),
+    "starmap": lambda: itertools.starmap(max, [(1, 2), (3, 4), (5, 6)]),
+    "takewhile": lambda: itertools.takewhile(bool, [1, 2, 3]),
+    "tee": lambda: itertools.tee("abc")[0],
+    "zip_longest": lambda: itertools.zip_longest("abc", "d"),
+}
+if sys.version_info >= (3, 12):
+    ITERATORS["batched"] = lambda: itertools.batched("abcdef", 2)  # type: ignore[reportAttributeAccessIssue]
+NEVER_COPYABLE = {"batched", "pairwise"}
+
+copies_until_314 = pytest.mark.skipif(
+    sys.version_info >= (3, 14), reason="version: 3.14 removed copying and pickling"
+)
 
 
 class CountingSource:
@@ -99,6 +154,10 @@ class TestCreatingIterators:
 
         assert len(repeated) == 1_000
         assert all(item is sentinel for item in repeated)
+
+        endless = list(itertools.islice(itertools.repeat(sentinel), 1_000))
+        assert len(endless) == 1_000
+        assert all(item is sentinel for item in endless)
 
     def test_cycle_caches_the_input_as_it_goes(self) -> None:
         """O(n) space, "stores copy of iterable" -- and it is lazy about it."""
@@ -817,11 +876,9 @@ class TestCombinatoricsCostIsNotJustTheResultCount:
         only on the copy path. The retained identities below distinguish that
         path directly, without a timing threshold.
         """
-        recycled = [id(item) for item in itertools.combinations(range(5), 2)]
         retained = [id(item) for item in list(itertools.combinations(range(5), 2))]
 
-        assert len(recycled) == len(retained) == math.comb(5, 2)
-        assert len(set(recycled)) < len(recycled), "ids repeat when nothing holds them"
+        assert len(retained) == math.comb(5, 2)
         assert len(set(retained)) == len(retained), "list() holds each, forcing a new tuple"
 
         results = itertools.combinations(range(5), 2)
@@ -885,3 +942,534 @@ class TestCombinatoricsCostIsNotJustTheResultCount:
             assert len(results) == 2**k
             assert all(len(item) == k for item in results)
             assert sum(len(item) for item in results) == k * 2**k
+
+
+class TestEveryIterator:
+    """docs/stdlib/itertools.md: the Every Iterator table."""
+
+    @pytest.mark.parametrize("name", ITERATORS)
+    def test_iter_returns_the_iterator_itself(self, name: str) -> None:
+        iterator = ITERATORS[name]()
+
+        assert type(iterator).__iter__(iterator) is iterator
+        next(iterator)
+        assert iter(iterator) is iterator, "and still does once it has started"
+
+    @pytest.mark.parametrize("name", ITERATORS)
+    def test_a_second_loop_resumes_where_the_first_stopped(self, name: str) -> None:
+        def shown(iterator: Any, start: int) -> list[Any]:
+            # A group is a new object from each groupby, so compare its key.
+            found = itertools.islice(iterator, start, start + 5)
+            return [item[0] if name == "groupby" else item for item in found]
+
+        iterator = ITERATORS[name]()
+        for _ in iterator:
+            break
+
+        assert shown(iterator, 0) == shown(ITERATORS[name](), 1)
+
+    @pytest.mark.parametrize("name", ITERATORS)
+    def test_getattribute_reads_an_attribute(self, name: str) -> None:
+        iterator = ITERATORS[name]()
+        cls: Any = type(iterator)
+        step = cls.__getattribute__(iterator, "__next__")
+
+        assert step.__self__ is iterator
+
+
+class TestWhatOneStepReads:
+    """docs/stdlib/itertools.md: the notes on what a single `next()` costs."""
+
+    def test_filterfalse_reads_until_an_item_is_kept(self) -> None:
+        source = CountingSource(1_000)
+
+        assert next(itertools.filterfalse(lambda x: x < 900, source)) == 900
+        assert source.pulled == 901
+
+    def test_compress_reads_until_a_selector_is_true(self) -> None:
+        source, selectors = CountingSource(1_000), CountingSource(1_000)
+
+        assert next(itertools.compress(source, (x == 900 for x in selectors))) == 900
+        assert (source.pulled, selectors.pulled) == (901, 901)
+
+    def test_dropwhile_reads_the_prefix_once_and_then_stops_testing(self) -> None:
+        source = CountingSource(1_000)
+        tested = 0
+
+        def small(value: int) -> bool:
+            nonlocal tested
+            tested += 1
+            return value < 900
+
+        kept = itertools.dropwhile(small, source)
+
+        assert next(kept) == 900
+        assert (source.pulled, tested) == (901, 901), "900 dropped and the first one kept"
+        assert next(kept) == 901
+        assert (source.pulled, tested) == (902, 901), "one item, and no predicate call"
+
+    def test_takewhile_loses_the_item_that_ends_it(self) -> None:
+        source = iter(range(10))
+
+        assert list(itertools.takewhile(lambda x: x < 3, source)) == [0, 1, 2]
+        assert next(source) == 4, "3 was taken from the input and not handed on"
+
+    def test_islice_reads_step_items_after_the_first(self) -> None:
+        source = CountingSource(1_000)
+        sliced = itertools.islice(source, 900, 925, 10)
+
+        assert next(sliced) == 900
+        assert source.pulled == 901, "everything before start, then the item"
+        assert next(sliced) == 910
+        assert source.pulled == 911
+        assert next(sliced) == 920
+        assert next(sliced, None) is None
+        assert source.pulled == 925, "the last call stops at stop, short of a whole step"
+
+    def test_chain_passes_over_every_empty_input(self) -> None:
+        opened = 0
+
+        class Empty:
+            def __iter__(self) -> Iterator[int]:
+                nonlocal opened
+                opened += 1
+                return iter(())
+
+        chained = itertools.chain(*[Empty() for _ in range(1_000)], [7])
+
+        assert opened == 0
+        assert next(chained) == 7
+        assert opened == 1_000, "the k in O(k + n): no item came from any of them"
+
+    def test_zip_longest_fills_every_slot_after_inputs_run_out(self) -> None:
+        """k slots per result, so k x n and not the number of items supplied."""
+        results = list(itertools.zip_longest(range(50), *[()] * 99))
+
+        assert len(results) == 50
+        assert sum(len(result) for result in results) == 50 * 100
+
+    def test_groupby_discards_the_rest_of_the_group(self) -> None:
+        source = CountingSource(1_000)
+        keyed = 0
+
+        def key(value: int) -> bool:
+            nonlocal keyed
+            keyed += 1
+            return value < 900
+
+        groups = itertools.groupby(source, key)
+        _key, first = next(groups)
+        assert source.pulled == 1
+
+        next(groups)
+        assert source.pulled == 901, "899 items of the first group read and discarded"
+        assert keyed == 901, "one key call per item"
+        assert list(first) == [], "the group left behind is empty"
+
+    def test_a_group_takes_one_shared_item_per_step(self) -> None:
+        source = CountingSource(1_000)
+        _key, group = next(itertools.groupby(source, lambda _: 0))
+
+        assert next(group) == 0
+        assert source.pulled == 1, "the item that settled the key is the group's first"
+        assert next(group) == 1
+        assert source.pulled == 2
+
+    @pytest.mark.skipif(sys.version_info < (3, 12), reason="batched() is new in 3.12")
+    def test_a_batch_starts_as_all_its_slots(self) -> None:
+        """O(b), and the b in O(n + b), when only two items are left."""
+        batches = itertools.batched("ab", 1_000_000)  # type: ignore[reportAttributeAccessIssue]
+        tracemalloc.start()
+        try:
+            batch = next(batches)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+        assert batch == ("a", "b")
+        assert peak > 1_000_000 * 4, f"a slot per requested item, not per item found: {peak:,}B"
+
+    @pytest.mark.parametrize(
+        "build",
+        [
+            lambda: itertools.combinations(range(6), 3),
+            lambda: itertools.combinations_with_replacement(range(6), 3),
+            lambda: itertools.permutations(range(6), 3),
+            lambda: itertools.product(range(6), repeat=3),
+            lambda: itertools.zip_longest(range(6), range(6), range(6)),
+        ],
+    )
+    def test_a_dropped_result_tuple_is_refilled(self, build) -> None:
+        """The iterator keeps the last tuple, so a new one has another address."""
+        results = build()
+        first = id(next(results))
+        assert id(next(results)) == first, "nothing else held it"
+
+        held = next(results)
+        before = list(held)
+        assert next(results) is not held
+        assert list(held) == before, "a tuple the caller holds is never rewritten"
+
+    @staticmethod
+    def _last_step(build: Callable[[], Any]) -> float:
+        best = float("inf")
+        for _ in range(3):
+            results = build()
+            start = time.perf_counter()
+            ended = next(results, None)
+            best = min(best, time.perf_counter() - start)
+            assert ended is None
+        return best
+
+    @pytest.mark.timing
+    def test_one_permutations_step_can_rotate_every_index(self) -> None:
+        """The n in O(n x r), at the call where the only position rolls over."""
+
+        def at_the_end(n: int) -> Callable[[], Any]:
+            def build() -> Any:
+                results = itertools.permutations(range(n), 1)
+                deque(itertools.islice(results, n), maxlen=0)
+                return results
+
+            return build
+
+        small = self._last_step(at_the_end(10_000))
+        large = self._last_step(at_the_end(1_000_000))
+
+        assert large > small * 10, (
+            f"a hundred times the items in one call: n=10,000 {small:.2e}s vs "
+            f"n=1,000,000 {large:.2e}s ({large / small:.0f}x)"
+        )
+
+    @copies_until_314
+    @pytest.mark.timing
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
+    def test_every_position_that_rolls_over_rotates_again(self) -> None:
+        """The r in O(n x r)."""
+        n = 50_000
+
+        def at_the_end(r: int) -> Callable[[], Any]:
+            def build() -> Any:
+                results: Any = itertools.permutations(range(n), r)
+                results.__setstate__((tuple(range(n)), (1,) * r))
+                return results
+
+            return build
+
+        few, many = self._last_step(at_the_end(4)), self._last_step(at_the_end(1_024))
+
+        assert many > few * 30, (
+            f"256 times the positions at the same n: r=4 {few:.2e}s vs "
+            f"r=1,024 {many:.2e}s ({many / few:.0f}x)"
+        )
+
+
+class TestStateHeldPerInput:
+    """docs/stdlib/itertools.md: the Space cells that carry k."""
+
+    @pytest.mark.parametrize("build", [itertools.chain, itertools.zip_longest])
+    def test_state_grows_with_the_number_of_inputs(self, build) -> None:
+        few, many = [()] * 1_000, [()] * 100_000
+        small = held_bytes(lambda: build(*few), lambda obj: None)
+        large = held_bytes(lambda: build(*many), lambda obj: None)
+
+        assert large > small * 50, f"k=1,000 {small:,}B vs k=100,000 {large:,}B"
+
+    def test_from_iterable_holds_none_of_its_inputs(self) -> None:
+        many = [()] * 100_000
+        held = held_bytes(lambda: itertools.chain.from_iterable(many), lambda obj: None)
+
+        assert held < 4_000, f"one iterator over the caller's list: {held:,}B"
+
+    def test_product_repeat_stores_an_input_once(self) -> None:
+        items = list(range(2_000, 102_000))
+        once = held_bytes(lambda: itertools.product(items), lambda obj: None)
+        often = held_bytes(lambda: itertools.product(items, repeat=100), lambda obj: None)
+
+        assert often < once * 1.5, f"repeat=1 {once:,}B vs repeat=100 {often:,}B"
+
+
+class TestCountAndRepeatReports:
+    """docs/stdlib/itertools.md: the length_hint, repr, getsizeof and chain[int] rows."""
+
+    def test_length_hint_is_the_repetitions_left(self) -> None:
+        repeated = itertools.repeat("x", 5)
+        assert operator.length_hint(repeated) == 5
+
+        next(repeated)
+        assert operator.length_hint(repeated) == 4
+        assert len(list(repeated)) == 4, "asking took nothing"
+        assert operator.length_hint(repeated) == 0
+
+    def test_an_endless_repeat_has_no_length_hint(self) -> None:
+        endless: Any = itertools.repeat("x")
+
+        with pytest.raises(TypeError, match="unsized object"):
+            endless.__length_hint__()
+        assert operator.length_hint(endless) == 0
+        assert operator.length_hint(endless, 7) == 7
+
+    def test_repr_shows_the_position_and_takes_nothing(self) -> None:
+        counter, repeated = itertools.count(5, 2), itertools.repeat("x", 3)
+        next(counter)
+        next(repeated)
+
+        assert repr(counter) == "count(7, 2)"
+        assert repr(repeated) == "repeat('x', 2)"
+        assert (next(counter), len(list(repeated))) == (7, 2)
+
+    def test_repr_grows_with_the_object_it_shows(self) -> None:
+        assert len(repr(itertools.repeat("x" * 10_000))) == 10_000 + len("repeat('')")
+        assert len(repr(itertools.count(10**1_000))) == 1_001 + len("count()")
+
+    def test_only_chain_can_be_subscripted(self) -> None:
+        subscriptable = {
+            name for name in ITERATORS if hasattr(type(ITERATORS[name]()), "__class_getitem__")
+        }
+        assert subscriptable == {"chain"}
+
+        alias: Any = itertools.chain[int]
+        assert isinstance(alias, types.GenericAlias)
+        assert alias.__origin__ is itertools.chain
+
+    def test_getsizeof_counts_indices_and_not_the_stored_input(self) -> None:
+        for build in (itertools.combinations, itertools.combinations_with_replacement):
+            size = sys.getsizeof(build(range(10), 2))
+            assert sys.getsizeof(build(range(10_000), 2)) == size, "the input is not counted"
+            assert sys.getsizeof(build(range(10), 1_002)) >= size + 1_000 * 4, "r indices are"
+
+        size = sys.getsizeof(itertools.product(range(10), range(10)))
+        assert sys.getsizeof(itertools.product(range(10_000), range(10))) == size
+        assert sys.getsizeof(itertools.product(range(10), repeat=1_002)) >= size + 1_000 * 4
+
+        # permutations() keeps an index per input item as well as one per position.
+        size = sys.getsizeof(itertools.permutations(range(10), 2))
+        assert sys.getsizeof(itertools.permutations(range(1_010), 2)) >= size + 1_000 * 4
+        assert sys.getsizeof(itertools.permutations(range(10), 1_002)) >= size + 1_000 * 4
+
+
+class TestTeeIterators:
+    """docs/stdlib/itertools.md: the rows for the iterators tee() returns."""
+
+    def test_only_the_leader_reads_the_input(self) -> None:
+        source = CountingSource(1_000)
+        leader, trailer = itertools.tee(source)
+
+        assert [next(leader) for _ in range(100)] == list(range(100))
+        assert source.pulled == 100
+        assert [next(trailer) for _ in range(100)] == list(range(100))
+        assert source.pulled == 100, "the trailing iterator read the buffer"
+
+    def test_copy_works_on_every_version_and_shares_the_buffer(self) -> None:
+        leader, trailer = itertools.tee(iter(range(2_000, 52_000)))
+        deque(leader, maxlen=0)
+        next(trailer)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            added = held_bytes(lambda: copy.copy(trailer), lambda obj: None)
+            duplicate = copy.copy(trailer)
+
+        assert added < 1_000, f"49,999 items are buffered and the copy added {added:,}B"
+        assert list(duplicate) == list(range(2_001, 52_000)), "from the same position"
+        assert next(trailer) == 2_001, "which the copy left where it was"
+
+
+class TestCopyingAndPickling:
+    """docs/stdlib/itertools.md: the Copying and Pickling table and its preamble."""
+
+    @pytest.mark.parametrize("name", ITERATORS)
+    def test_refusals(self, name: str) -> None:
+        """Every type from 3.14, and batched() and pairwise() on every version."""
+        if sys.version_info < (3, 14) and name not in NEVER_COPYABLE:
+            pytest.skip("version: 3.14 removed copying and pickling")
+        iterator = ITERATORS[name]()
+
+        with pytest.raises(TypeError, match="cannot pickle"):
+            copy.deepcopy(iterator)
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            with pytest.raises(TypeError, match="cannot pickle"):
+                pickle.dumps(iterator, protocol)
+        if name != "tee":
+            with pytest.raises(TypeError, match="cannot pickle"):
+                copy.copy(iterator)
+
+    @copies_until_314
+    @pytest.mark.parametrize("name", sorted(set(ITERATORS) - NEVER_COPYABLE))
+    def test_copying_warns_from_312(self, name: str) -> None:
+        for duplicate in (pickle.dumps, copy.deepcopy, copy.copy):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                duplicate(ITERATORS[name]())
+            warned = {warning.category for warning in caught}
+            silent = sys.version_info < (3, 12) or (name == "tee" and duplicate is copy.copy)
+            assert warned == (set() if silent else {DeprecationWarning}), duplicate
+
+    @copies_until_314
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
+    @pytest.mark.parametrize(
+        "build",
+        [
+            itertools.accumulate,
+            itertools.chain,
+            lambda source: itertools.compress(source, itertools.repeat(1)),
+            itertools.cycle,
+            lambda source: itertools.dropwhile(lambda _: False, source),
+            lambda source: itertools.filterfalse(lambda _: False, source),
+            itertools.groupby,
+            lambda source: itertools.islice(source, None),
+            lambda source: itertools.starmap(int, ((item,) for item in source)),
+            lambda source: itertools.takewhile(lambda _: True, source),
+            lambda source: itertools.zip_longest(source),
+        ],
+    )
+    def test_a_copy_reads_the_same_source(self, build) -> None:
+        source = CountingSource(10)
+        original = build(source)
+        next(original)
+        duplicate = copy.copy(original)
+
+        next(duplicate)
+        next(original)
+        assert source.pulled == 3, "one source between them, one item per step"
+
+        deque(itertools.islice(duplicate, 7), maxlen=0)
+        assert source.pulled == 10
+        if not isinstance(original, itertools.cycle):
+            assert next(original, None) is None, "the copy took everything that was left"
+
+    @copies_until_314
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
+    @pytest.mark.parametrize(
+        ("build", "taken"),
+        [
+            (lambda: itertools.count(5, 2), 1),
+            (lambda: itertools.repeat("x", 6), 1),
+            (lambda: itertools.product(range(3), range(3)), 2),
+            (lambda: itertools.combinations(range(5), 2), 2),
+            (lambda: itertools.combinations_with_replacement(range(4), 2), 2),
+            (lambda: itertools.permutations(range(4), 2), 4),
+        ],
+    )
+    def test_a_copy_with_no_shared_source_is_independent(self, build, taken: int) -> None:
+        original, expected = build(), build()
+        deque(itertools.islice(original, taken), maxlen=0)
+        rest = list(itertools.islice(expected, taken, taken + 5))
+        duplicate = copy.copy(original)
+
+        assert list(itertools.islice(duplicate, 5)) == rest, "from the original's position"
+        assert list(itertools.islice(original, 5)) == rest, "which did not move"
+
+    @staticmethod
+    def _copy_bytes(build: Callable[[], Any]) -> int:
+        """Bytes a copy adds after one step, which gives a non-empty result a position to copy."""
+        original = build()
+        next(original, None)
+        return held_bytes(lambda: copy.copy(original), lambda obj: None)
+
+    @copies_until_314
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
+    def test_zip_longest_setstate_sets_the_fill_value(self) -> None:
+        original: Any = itertools.zip_longest("ab", "c", fillvalue="-")
+        assert list(copy.copy(original)) == [("a", "c"), ("b", "-")]
+
+        wide: Any = itertools.zip_longest(*[()] * 100_000)
+        assert held_bytes(lambda: wide.__setstate__("+"), lambda obj: None) < 1_000
+        narrow: Any = itertools.zip_longest("ab", "c")
+        narrow.__setstate__("+")
+        assert list(narrow) == [("a", "c"), ("b", "+")]
+
+    @pytest.mark.skipif(sys.version_info < (3, 14), reason="version: the methods exist until 3.14")
+    def test_the_state_methods_are_gone(self) -> None:
+        for name, build in ITERATORS.items():
+            cls = type(build())
+            assert not hasattr(cls, "__setstate__"), name
+            assert cls.__reduce__ is object.__reduce__, name
+
+    @copies_until_314
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
+    def test_a_copy_duplicates_no_stored_items(self) -> None:
+        items = list(range(2_000, 102_000))
+
+        def repeating() -> Any:
+            cycled = itertools.cycle(items)
+            deque(itertools.islice(cycled, len(items)), maxlen=0)
+            return cycled
+
+        builds: dict[str, Callable[[], Any]] = {
+            "chain": lambda: itertools.chain(*[[item] for item in items]),
+            "cycle": repeating,
+            "product": lambda: itertools.product(items, items),
+            "combinations": lambda: itertools.combinations(items, 2),
+            "combinations_with_replacement": lambda: itertools.combinations_with_replacement(
+                items, 2
+            ),
+        }
+        for name, build in builds.items():
+            added = self._copy_bytes(build)
+            assert added < 4_000, f"{name} holds 100,000 items and its copy added {added:,}B"
+
+    @copies_until_314
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
+    @pytest.mark.parametrize(
+        "build",
+        [
+            lambda size: itertools.zip_longest(*[(1, 2)] * size),
+            lambda size: itertools.product(*[(1, 2)] * size),
+            lambda size: itertools.combinations(range(size + 1), size),
+            lambda size: itertools.combinations_with_replacement("ab", size),
+            lambda size: itertools.permutations(range(size), 1),
+            lambda size: itertools.permutations((), size),
+        ],
+        ids=[
+            "zip_longest k",
+            "product k",
+            "combinations r",
+            "cwr r",
+            "permutations n",
+            "permutations r",
+        ],
+    )
+    def test_a_copy_duplicates_the_position(self, build) -> None:
+        small = self._copy_bytes(lambda: build(1_000))
+        large = self._copy_bytes(lambda: build(50_000))
+
+        assert large > small * 20, f"fifty times the size: {small:,}B vs {large:,}B"
+
+    @copies_until_314
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
+    def test_a_pickle_carries_the_sources_and_the_stored_items(self) -> None:
+        def pickled(build: Callable[[int], Any]) -> tuple[int, int]:
+            return len(pickle.dumps(build(5_000))), len(pickle.dumps(build(50_000)))
+
+        def read_through(size: int) -> Any:
+            sliced = itertools.islice(list(range(2_000, 2_000 + size)), size)
+            deque(itertools.islice(sliced, size - 1), maxlen=0)
+            return sliced
+
+        def saved(size: int) -> Any:
+            cycled = itertools.cycle(itertools.islice(itertools.count(2_000), size))
+            deque(itertools.islice(cycled, size), maxlen=0)
+            return cycled
+
+        def buffered(size: int) -> Any:
+            leader, trailer = itertools.tee(itertools.count(2_000))
+            deque(itertools.islice(leader, size // 10), maxlen=0)
+            return trailer
+
+        for build in (read_through, saved, buffered, lambda size: itertools.product(range(size))):
+            small, large = pickled(build)
+            assert large > small * 5, f"ten times the items: {small:,}B vs {large:,}B"
+
+        # The same count() and islice() before cycle() has saved anything.
+        unread = itertools.cycle(itertools.islice(itertools.count(2_000), 50_000))
+        assert len(pickle.dumps(unread)) < 1_000
+
+    @copies_until_314
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
+    def test_a_generator_still_being_read_cannot_be_pickled(self) -> None:
+        with pytest.raises(TypeError, match="generator"):
+            pickle.dumps(itertools.chain(item for item in "ab"))
+
+        pairs = itertools.product((item for item in "ab"), repeat=1)
+        assert list(pickle.loads(pickle.dumps(pairs))) == [("a",), ("b",)], "read already"

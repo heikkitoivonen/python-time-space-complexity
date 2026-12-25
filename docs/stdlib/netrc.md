@@ -20,14 +20,15 @@ as the object lives.
 | `netrc.authenticators(host)` | O(1) | O(1) | Dict lookup that falls back to the `default` entry, then to `None`; returns the stored `(login, account, password)` tuple |
 | `netrc.hosts` | O(1) | O(1) | The parsed dict of host name to `(login, account, password)`; a host listed twice keeps its last entry |
 | `netrc.macros` | O(1) | O(1) | The parsed dict of macro name to its list of lines |
-| `repr(netrc)` | O(r) | O(r) | Rebuilds `.netrc` text from `hosts` and `macros`; tokens are written unquoted, so one containing whitespace does not survive a round trip |
+| `repr(rc)`, `netrc.__repr__()` | O(r) | O(r) | Rebuilds `.netrc` text from `hosts` and `macros`, passwords included; fields are written unquoted, so [not every value parses back](#rebuilding-the-file-text) |
 
 ### Exceptions
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `netrc.NetrcParseError` | O(1) | O(1) | Raised for a syntax error and for a rejected `~/.netrc`; parsing stops at the first one |
-| `NetrcParseError.msg`, `NetrcParseError.filename`, `NetrcParseError.lineno` | O(1) | O(1) | The message, and the file and line of a syntax error |
+| `str(error)`, `NetrcParseError.__str__()` | O(len(msg) + len(filename)) | O(len(msg) + len(filename)) | `msg (filename, line lineno)`, with `None` for a filename or line that was not given, as in the errors of the `~/.netrc` check. For a bad token `msg` quotes the token, which can be part of an unquoted password. Pickling and copying keep `msg`, `filename` and `lineno` |
+| `NetrcParseError.msg`, `NetrcParseError.filename`, `NetrcParseError.lineno` | O(1) | O(1) | The message, the file, and an approximate line number, which can differ from the line the bad token is on |
 
 ## Parsing a File
 
@@ -58,7 +59,7 @@ assert sorted(rc.hosts) == ['default', 'example.com', 'ftp.example.org']  # O(1)
 ```
 
 Without a `default` entry, an unknown host returns `None`. A syntax error raises
-`NetrcParseError`, which carries the file and line.
+`NetrcParseError`, which carries the file and an approximate line number.
 
 ```python
 import netrc
@@ -140,8 +141,10 @@ with tempfile.TemporaryDirectory() as home:
 
 A token may be double-quoted or backslash-escaped, so a password can contain
 spaces, and an entry without a `password` is accepted with the missing fields as `''`. A `#`
-comment is skipped to the end of its line when it follows a non-blank line; after a blank line,
-only its first word is skipped, and the rest of the line is read as tokens.
+comment is skipped to the end of its line when it follows an entry on the same line, or on the next
+line when the entry's line ends in an unquoted token. When a blank line comes between them, or the
+entry's line ends in a closing quote or an unescaped space, only the first word is skipped, and the
+rest of the line is read as tokens.
 
 ```python
 import netrc
@@ -177,7 +180,19 @@ else:
 ## Rebuilding the File Text
 
 `repr()` builds `.netrc` text from what was parsed, so it costs the length of that text. Comments
-are gone, and tokens are written without quotes.
+are gone, and fields are written without quotes or escapes, so these do not parse back to the same
+data:
+
+- a field that contains a space, tab, newline or backslash, or starts with `"`
+- an empty login
+- an empty password that another entry or a macro follows
+
+Some of them raise `NetrcParseError`; others parse without an error into different credentials. A
+`#` in a field and an empty account do survive.
+
+!!! warning "The text contains every password"
+    `print(rc)`, an f-string and a log call all show the `repr()` text, with each login and
+    password in the clear. Show `list(rc.hosts)` instead, which holds only the host names.
 
 ```python
 import netrc
@@ -232,8 +247,9 @@ assert found['cdn.example.com'] is None
 ❌ **Avoid**:
 
 - Constructing `netrc()` per request - every construction re-reads the file
-- Writing `repr()` back to disk when a token contains whitespace - it is written unquoted and will
-  not parse back the same
+- Writing `repr()` back to disk as a way to save a `.netrc` - fields are written unquoted, and
+  some values [do not parse back the same](#rebuilding-the-file-text)
+- Printing or logging a `netrc` object - its text includes the passwords
 
 ## Version Notes
 

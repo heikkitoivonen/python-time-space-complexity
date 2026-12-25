@@ -38,11 +38,12 @@ compiled first, which adds the cost of compiling it.
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `dis.Bytecode(x, *, first_line=None, current_offset=None, ...)` | O(n) | O(n) | Reads the line table at construction; decodes nothing yet |
-| Iterating a `Bytecode` | O(n + j·t) | O(n) | Every `iter()` is a fresh `get_instructions()` pass |
+| `iter(bytecode)`, `Bytecode.__iter__()`, iterating a `Bytecode` | O(n + j·t) | O(n) | For a whole pass; every `iter()` starts a fresh `get_instructions()` pass |
 | `Bytecode.dis()` | O(n + j·t) | O(n) | Returns the listing as one string; this code object only, unlike `dis.dis()` |
 | `Bytecode.info()` | O(k) | O(k) | Same as `code_info()` |
 | `Bytecode.from_traceback(tb)` | O(f + n) | O(n) | Walks to the innermost frame, where the exception was raised |
 | `Bytecode.codeobj`, `Bytecode.first_line` | O(1) | O(1) | Stored at construction |
+| `repr(bytecode)`, `Bytecode.__repr__()` | O(r) | O(r) | r = cost and length of the `repr()` of the object given, linear in the length of a source string; not the listing |
 
 ### Instruction and Positions
 
@@ -52,6 +53,10 @@ compiled first, which adds the cost of compiling it.
 | `Instruction.positions` | O(1) | O(1) | Python 3.11+ |
 | `Instruction.oparg`, `Instruction.baseopcode`, `Instruction.baseopname`, `Instruction.start_offset`, `Instruction.cache_offset`, `Instruction.end_offset`, `Instruction.line_number`, `Instruction.jump_target`, `Instruction.cache_info` | O(1) | O(1) | Python 3.13+ |
 | `dis.Positions`, `Positions.lineno`, `Positions.end_lineno`, `Positions.col_offset`, `Positions.end_col_offset` | O(1) | O(1) | Python 3.11+; a field is `None` where the location is unknown |
+| `repr(instr)`, `Instruction.__repr__()`, `Positions.__repr__()` | O(1) | O(1) | Every field as `name=value` |
+| `str(instr)`, `Instruction.__str__()` | O(1) | O(1) | Python 3.13+; its listing line, without the line number or offset |
+| `copy.copy(instr)`, `Instruction.__getnewargs__()`, `Positions.__getnewargs__()` | O(1) | O(1) | The fields as a plain tuple; the copy shares each of them |
+| `copy.replace(instr, ...)`, `Instruction.__replace__(...)`, `Positions.__replace__(...)` | O(1) | O(1) | Python 3.13+; a new object sharing every field not replaced |
 
 ### Opcode Collections
 
@@ -288,6 +293,7 @@ assert reads == {'pi', 'abs'}
 - **Python 3.13+**: Added `hasjump` and the `Instruction` fields in the table above.
   `Instruction.starts_line` is a bool, with the line number in `line_number`; before 3.13 it held
   the line number or `None`
+- **Python 3.13+**: `str()` of an `Instruction` is its listing line; before 3.13 it is the `repr()`
 - **Python 3.13+**: `findlinestarts()` can yield `None` as a line number, for bytecode with no
   source line
 - **Python 3.15+**: `opmap` is a `frozendict`; before 3.15 it is a `dict`

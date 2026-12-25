@@ -31,6 +31,22 @@ reverse iterators add to them.
 | `list(reversed(seq))` | O(n) | O(n) | Builds a new list |
 | `lst[::-1]` on a list | O(n) | O(n) | For comparison: copies the whole list before the first item is used |
 
+### reversed Objects
+
+`reversed(seq)` on a sequence without `__reversed__` returns a `reversed` object, which holds the
+sequence and the next index. The reverse iterators of `list`, `range`, `dict` and `deque` are
+other types. The object is exhausted once `next()` has raised `StopIteration` on it, and on Python
+3.14+ as soon as its next index is -1, which it is right after the last item.
+
+| Operation | Time | Space | Notes |
+|-----------|------|-------|-------|
+| `iter()` on a `reversed` object, `reversed.__iter__()` | O(1) | O(1) | Returns the object itself |
+| `next()` on a `reversed` object, `reversed.__next__()` | O(1) | O(1) | Plus one `seq[i]` call. Past index 0, or when `seq[i]` raises `IndexError` or `StopIteration`, it raises `StopIteration`; any other exception from `seq[i]` propagates and exhausts it too. Once exhausted it raises `StopIteration` without calling `seq[i]` |
+| `operator.length_hint(r)`, `reversed.__length_hint__()` | O(1) | O(1) | Plus one `len(seq)` call; the next index plus one, or 0 if `len(seq)` is no longer above the next index. 0 without calling `len()` once exhausted. `list(r)` calls it for a size hint |
+| `reversed.__reduce__()` | O(1) | O(1) | Returns `(reversed, (seq,), index)`, holding the sequence itself rather than a copy; `(reversed, ((),))` once exhausted. See [Copying and Pickling](#copying-and-pickling) |
+| `reversed.__setstate__(index)` | O(1) | O(1) | Plus one `len(seq)` call; sets the next index, clamped to -1 through `len(seq) - 1`. Once exhausted it changes nothing and calls no `len()`. A non-integer raises `TypeError`, and an integer that does not fit in a C `Py_ssize_t` raises `OverflowError` |
+| Attribute lookup on a `reversed` object, `reversed.__getattribute__(name)` | O(1) | O(1) | |
+
 ## Reversing Without a Copy
 
 ### Iterating Backwards
@@ -102,6 +118,8 @@ class Squares:
 squares = Squares(1_000)
 backwards = reversed(squares)  # O(1) - fetches nothing
 assert squares.fetched == []
+assert type(backwards) is reversed
+assert iter(backwards) is backwards  # O(1) - it is its own iterator
 
 assert next(backwards) == 998_001  # One __getitem__ call, for index 999
 assert squares.fetched == [999]
@@ -166,6 +184,39 @@ class CountDown:
             yield i
 
 assert list(reversed(CountDown(5))) == [1, 2, 3, 4, 5]
+```
+
+## Copying and Pickling
+
+Until a `reversed` object is exhausted, `reversed.__reduce__()` returns the sequence itself and the
+next index, so pickling or deep-copying the object costs what pickling or deep-copying the whole
+sequence costs, however few items are left. `copy.copy()` calls `reversed(seq)` and then
+`reversed.__setstate__(index)`, O(1) plus at most two `len()` calls: the copy shares the sequence and starts
+at the same index, clamped if the sequence has shrunk since, and from then on the two advance
+separately.
+
+```python
+import copy
+import pickle
+
+letters = ("a", "b", "c", "d")
+backwards = reversed(letters)
+assert next(backwards) == "d"
+assert backwards.__length_hint__() == 3  # O(1) - one len() call
+
+cls, (seq,), index = backwards.__reduce__()  # O(1) - the tuple itself, not a copy
+assert cls is reversed and seq is letters and index == 2
+
+twin = copy.copy(backwards)  # O(1) - the same tuple, its own index
+assert next(twin) == "c"
+assert next(backwards) == "c"  # each keeps its own position
+
+restored = pickle.loads(pickle.dumps(backwards))  # pickles the whole tuple, not the 2 left
+assert list(restored) == ["b", "a"]
+assert list(backwards) == ["b", "a"]  # the original is not advanced by pickling
+
+assert backwards.__reduce__() == (reversed, ((),))  # exhausted: no sequence to pickle
+assert backwards.__length_hint__() == 0
 ```
 
 ## Common Patterns

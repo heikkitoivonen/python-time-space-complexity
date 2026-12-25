@@ -19,7 +19,9 @@ Measurement scope:
   16,384 bytes by its first event. After 20,000 records, clearing each at its
   end event leaves 20,000 children on the root; removing each leaves none,
   and under 1,000 records - about one 16 KiB read - are attached at once.
-  `root` is set on exhaustion, and `close()` is asserted on 3.13+.
+  `root` is set on exhaustion, and `close()` is asserted on 3.13+. Dropping
+  an iterator that opened a path emits `ResourceWarning` on 3.15+ whether or
+  not it was exhausted, unless it was closed.
 * `XMLPullParser` queues 1,000 events until `read_events()` takes them, and
   empties the queue as it does; a parse error surfaces from `read_events()`,
   not `feed()`. `flush()` and `close()` are exercised on a split document.
@@ -35,9 +37,43 @@ Measurement scope:
   the tree stays small: `insert(0)` (paired with an O(1) `del elem[-1]`) and
   `remove()` cost more than 20x at 200,000 children than at 1,000, `append()` with `del elem[-1]` less than
   3x. `remove()` removes the identical element among equal-looking ones.
+* Element as a sequence, on a root whose children are one repeated object.
+  From 2,000 to 200,000 children, timed: `len()`, `repr()`, `__sizeof__()`,
+  reading `tag`, one index read or write, a ten-child slice read, assigning
+  ten children over ten and deleting the last child cost less than 5x;
+  deleting the first child, a ten-child slice at the front (plain or with a
+  step) and assigning nine over ten cost more than 20x. Deleting every second
+  child costs less than 100x at 20x the children, against 400x for a shift
+  per child. Traced peaks from 2,500 to 100,000 children grow more than 20x for
+  a full slice read, an equal-sized full slice assignment, a full slice
+  deletion, `copy.copy()`, `__getstate__()` and `__setstate__()`, while
+  deleting one child of 100,000 peaks under 1 KB.
+* Protocols `Element` lacks: `__iter__`, `__contains__` and an `__eq__` of its
+  own. A subclass recording `__getitem__` sees a loop ask for 0, 1, 2 and
+  stop at the `IndexError`, and `reversed()` ask for 1, 0; `in` calls a
+  counting `__eq__` once for each of 1,000 children.
+* `__sizeof__()` is the same with one attribute or 1,000, no text or 100,000
+  characters, and a childless child or one with 1,000 children; it grows with
+  the children and keeps its value when the last child is deleted.
+* `__getstate__()` returns a non-empty attribute dict itself and a new list of
+  the same children; `pickle` round-trips at protocols 2 and up and raises
+  `TypeError` at 0 and 1. `__setstate__()` replaces the children, keeps the
+  dict it is given, and refuses a non-dict, a non-list `_children`, a child
+  that is not an element and a state without a tag.
+* `QName`: one argument is stored as the same object, `str()` returns the
+  stored object, and a counting `str` subclass sees one `__eq__` per `==`
+  with the string on either side and one `__hash__` per `hash()`.
+  The first `hash()` of a 10,000,000-character name costs more than 100x the
+  second, timed.
 * `Element()` copies `attrib`, `attrib` is the element's own dict, and
   `keys()`/`items()` build a new list per call. `copy.copy()` shares the
-  children and the attribute dict; `copy.deepcopy()` shares only the strings.
+  children and a non-empty attribute dict, and an empty one is not shared;
+  `copy.deepcopy()` shares only the strings, and its traced peak grows more
+  than 20x with 40x the elements and with 40x the attributes on one element.
+  A chain 100 deeper than the recursion limit deep-copies when only parents
+  refer to its elements, and raises `RecursionError` when a list holds each
+  one. A subprocess copies a 200,000-deep chain on a thread with an 8 MiB
+  stack and gets `RecursionError` on 3.15+, 3.14.5+ and 3.13.14+.
   `clear()` leaves the element in its parent.
 * `iter()` allocates under 1 KB to create over a 100,000-element tree; walking
   an 800-deep chain peaks more than 10x as high as walking 800 siblings.
@@ -103,7 +139,20 @@ Not settled here:
   on every piece.
 * Freeing what `clear()`, `remove()` or `del` drop is the reverse of building
   it and is not priced.
-* `copy.copy()`'s O(k), `clear()`, `makeelement()`, `extend()`, `keys()`/`items()`,
+* Before 3.14.5 and 3.13.14, and on 3.11 and 3.12, `__deepcopy__()` has no
+  recursion check in Modules/_elementtree.c: a chain of 1,000,000 elements
+  crashed 3.11.18 and 3.12.16 on Linux. No test crashes an interpreter.
+* `Element.__getattribute__` is `PyObject_GenericGetAttr`; only `tag` is
+  timed. That comparing and hashing a `QName` is O(c) is `str`'s cost, read
+  from Lib/xml/etree/ElementTree.py as one string operation each. A `QName`
+  over something other than a string is not exercised.
+* `copy.copy()` and `copy.deepcopy()` of a subclass instance return a plain
+  `Element`, which the page does not state. Pickling a whole tree recurses in
+  `pickle`, whose page prices it.
+* A slice index with its own `__index__` that mutates the element is not
+  exercised, and neither is assigning to a slice whose start is past its stop.
+  Slice bounds are plain integers in order, and timed values are lists.
+* `clear()`, `makeelement()`, `extend()`, `keys()`/`items()`,
   `C14NWriterTarget`'s per-event bounds and the `[tag]`, `[@attrib]` and
   text predicates are read from the released sources; the tests assert their
   results, not their growth. The a log a sort term and the s term, namespace
@@ -132,8 +181,10 @@ Not settled here:
 from __future__ import annotations
 
 import copy
+import gc
 import io
 import pathlib
+import pickle
 import re
 import subprocess
 import sys
@@ -149,11 +200,15 @@ from xml.etree import ElementInclude
 import pytest
 
 PAGE = pathlib.Path(__file__).parent.parent / "docs" / "stdlib" / "xml.etree.elementtree.md"
-EXPECTED_BLOCKS = 15
+EXPECTED_BLOCKS = 17
 
 # The first patch of each minor release that scans a parent's children once per
 # tag for a positional predicate, instead of once per candidate.
 POSITIONAL_SCAN_FIXED = {(3, 11): 16, (3, 12): 14, (3, 13): 15, (3, 14): 7}
+
+
+# The first patch of each minor release whose deepcopy() checks the C stack.
+DEEPCOPY_GUARDED = {(3, 13): 14, (3, 14): 5}
 
 
 def best_ns(func: Callable[[], Any], repeats: int = 7, inner: int = 1) -> float:
@@ -177,6 +232,24 @@ def peak_bytes(func: Callable[[], Any]) -> int:
         return tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
+
+
+def settled_peak(func: Callable[[], Any]) -> int:
+    """Peak traced allocation of a warmed func, with the collector out of the way."""
+    func()
+    gc.collect()
+    gc.disable()
+    try:
+        return peak_bytes(func)
+    finally:
+        gc.enable()
+
+
+def crowded(children: int) -> ET.Element:
+    """A root whose children are one element repeated."""
+    root = ET.Element("root")
+    root.extend([ET.Element("filler")] * children)
+    return root
 
 
 class CountingTag(str):
@@ -342,6 +415,41 @@ class TestIterparseIsLazyButKeepsTheTree:
         assert opened[0].closed
         with pytest.raises(StopIteration):
             next(events)
+
+    @pytest.mark.parametrize("exhausted", [True, False])
+    def test_dropping_an_unclosed_iterator_warns(
+        self, tmp_path: pathlib.Path, exhausted: bool
+    ) -> None:
+        path = tmp_path / "data.xml"
+        path.write_text("<r><a/><a/></r>")
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            events = ET.iterparse(path)
+            if exhausted:
+                assert len(list(events)) == 3
+            else:
+                next(events)
+            del events
+            gc.collect()
+
+        ours = [w.category for w in caught if "unclosed iterparse" in str(w.message)]
+        assert ours == ([ResourceWarning] if sys.version_info >= (3, 15) else [])
+
+    @pytest.mark.skipif(sys.version_info < (3, 13), reason="close() added in 3.13")
+    def test_dropping_a_closed_iterator_does_not_warn(self, tmp_path: pathlib.Path) -> None:
+        path = tmp_path / "data.xml"
+        path.write_text("<r><a/><a/></r>")
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            events = ET.iterparse(path)
+            next(events)
+            events.close()  # type: ignore[attr-defined]
+            del events
+            gc.collect()
+
+        assert not [w for w in caught if "unclosed iterparse" in str(w.message)]
 
 
 class TestPullParserQueuesEvents:
@@ -597,6 +705,330 @@ class TestChildrenAreAnArray:
         assert (len(child), child.attrib, child.text, child.tail) == (0, {}, None, None)
 
 
+def _delete_first(root: ET.Element, ten: list[ET.Element]) -> None:
+    del root[0]
+    root.append(ten[0])
+
+
+def _delete_front_slice(root: ET.Element, ten: list[ET.Element]) -> None:
+    del root[0:10]
+    root.extend(ten)
+
+
+def _delete_front_step(root: ET.Element, ten: list[ET.Element]) -> None:
+    del root[0:20:2]
+    root.extend(ten)
+
+
+def _assign_nine_over_ten(root: ET.Element, ten: list[ET.Element]) -> None:
+    root[0:10] = ten[:9]
+    root.append(ten[0])
+
+
+def _delete_last(root: ET.Element, ten: list[ET.Element]) -> None:
+    root.append(ten[0])
+    del root[-1]
+
+
+def _assign_index(root: ET.Element, ten: list[ET.Element]) -> None:
+    root[5] = ten[0]
+
+
+def _assign_ten_over_ten(root: ET.Element, ten: list[ET.Element]) -> None:
+    root[0:10] = ten
+
+
+SequenceStep = Callable[[ET.Element, list[ET.Element]], Any]
+
+# Each step leaves the root with as many children as it found.
+SHIFTING: dict[str, SequenceStep] = {
+    "del elem[0]": _delete_first,
+    "del elem[0:10]": _delete_front_slice,
+    "del elem[0:20:2]": _delete_front_step,
+    "elem[0:10] = nine": _assign_nine_over_ten,
+}
+FLAT: dict[str, SequenceStep] = {
+    "len(elem)": lambda root, ten: len(root),
+    "elem[index]": lambda root, ten: root[len(root) // 2],
+    "elem[5:15]": lambda root, ten: root[5:15],
+    "elem[index] = child": _assign_index,
+    "elem[0:10] = ten": _assign_ten_over_ten,
+    "del elem[-1]": _delete_last,
+    "elem.tag": lambda root, ten: root.tag,
+    "repr(elem)": lambda root, ten: repr(root),
+    "sys.getsizeof(elem)": lambda root, ten: sys.getsizeof(root),
+}
+
+
+class RecordingElement(ET.Element):
+    """An element that records every index it is asked for."""
+
+    def __init__(self, tag: str) -> None:
+        super().__init__(tag)
+        self.asked: list[Any] = []
+
+    def __getitem__(self, index: Any) -> Any:
+        self.asked.append(index)
+        return super().__getitem__(index)
+
+
+class TestElementIsASequence:
+    """`elem[index]` | O(1); `elem[i:j]` | O(w); slice assignment | O(k + m), or
+    O(m) when m = w; `del` | O(k); `in` | O(k); iteration goes by index."""
+
+    @staticmethod
+    def ratio(step: SequenceStep) -> float:
+        def cost(children: int) -> float:
+            root = crowded(children)
+            ten = [ET.Element("ten")] * 10
+            nanoseconds = best_ns(lambda: step(root, ten), inner=50)
+            assert len(root) == children
+            return nanoseconds
+
+        return cost(200_000) / cost(2_000)
+
+    @pytest.mark.timing
+    @pytest.mark.parametrize("name", FLAT)
+    def test_the_number_of_children_does_not_matter(self, name: str) -> None:
+        ratio = self.ratio(FLAT[name])
+
+        assert ratio < 5, f"100x the children made {name} x{ratio:.1f}"
+
+    @pytest.mark.timing
+    @pytest.mark.parametrize("name", SHIFTING)
+    def test_changing_the_front_shifts_the_rest(self, name: str) -> None:
+        ratio = self.ratio(SHIFTING[name])
+
+        assert ratio > 20, f"100x the children made {name} x{ratio:.1f}"
+
+    @pytest.mark.timing
+    def test_deleting_with_a_step_is_one_pass(self) -> None:
+        def cost(children: int) -> float:
+            root = crowded(children)
+            half = [root[0]] * (children // 2)
+
+            def step() -> None:
+                del root[::2]
+                root.extend(half)
+
+            return best_ns(step)
+
+        ratio = cost(200_000) / cost(10_000)
+        assert ratio < 100, f"20x the children cost x{ratio:.1f}; a shift per child gives x400"
+
+    @pytest.mark.parametrize("name", ["read", "assign", "delete"])
+    def test_a_slice_holds_what_it_selects(self, name: str) -> None:
+        def peak(children: int) -> int:
+            root = crowded(children)
+            same = [root[0]] * children
+            spare = [crowded(children) for _ in range(2)]
+
+            def assign() -> None:
+                root[:] = same
+
+            def delete() -> None:
+                del spare.pop()[:]
+
+            return settled_peak({"read": lambda: root[:], "assign": assign, "delete": delete}[name])
+
+        small, large = peak(2_500), peak(100_000)
+
+        assert large > small * 20, f"40x the selected children peaked at {small} and {large}"
+
+    def test_deleting_one_child_holds_nothing(self) -> None:
+        root = crowded(100_000)
+
+        peak = settled_peak(lambda: root.__delitem__(0))
+
+        assert len(root) == 99_998
+        assert peak < 1_000, f"deleting one child of 100,000 peaked at {peak}"
+
+    def test_slices_are_lists_of_the_same_children(self) -> None:
+        root = ET.fromstring("<r><a/><b/><c/></r>")
+
+        assert type(root[1:]) is list
+        assert root[1:] == [root[1], root[2]]
+        assert root[::-2] == [root[2], root[0]]
+        assert root[-1] is root[2]
+        with pytest.raises(IndexError):
+            root[3]
+
+    def test_slice_assignment_and_deletion_replace_children(self) -> None:
+        root = ET.fromstring("<r><a/><b/><c/><d/></r>")
+
+        root[1:3] = [ET.Element("x")]
+        assert [child.tag for child in root] == ["a", "x", "d"]
+        root[1:1] = iter([ET.Element("y"), ET.Element("z")])
+        assert [child.tag for child in root] == ["a", "y", "z", "x", "d"]
+        root[::4] = [ET.Element("p"), ET.Element("q")]
+        assert [child.tag for child in root] == ["p", "y", "z", "x", "q"]
+        del root[::2]
+        assert [child.tag for child in root] == ["y", "x"]
+
+    def test_assignment_refuses_the_wrong_shape(self) -> None:
+        root: Any = ET.fromstring("<r><a/><b/><c/></r>")
+        before = list(root)
+
+        with pytest.raises(TypeError):
+            root[0] = "a"
+        with pytest.raises(TypeError):
+            root[0:1] = ["a"]
+        with pytest.raises(ValueError, match="extended slice"):
+            root[::2] = [ET.Element("x")]
+
+        assert list(root) == before
+
+    def test_iteration_goes_by_index(self) -> None:
+        root = RecordingElement("r")
+        root.extend([ET.Element("a"), ET.Element("b")])
+
+        assert [child.tag for child in root] == ["a", "b"]
+        assert root.asked == [0, 1, 2], "the loop ends at an IndexError"
+        root.asked.clear()
+        assert [child.tag for child in reversed(root)] == ["b", "a"]
+        assert root.asked == [1, 0]
+
+    def test_removing_the_current_child_skips_the_next(self) -> None:
+        root = ET.fromstring("<r><a/><b/><c/></r>")
+        seen = []
+
+        for child in root:
+            seen.append(child.tag)
+            root.remove(child)
+
+        assert seen == ["a", "c"]
+        assert [child.tag for child in root] == ["b"]
+
+    def test_the_protocols_an_element_does_not_define(self) -> None:
+        assert not hasattr(ET.Element, "__iter__")
+        assert not hasattr(ET.Element, "__contains__")
+        assert ET.Element.__eq__ is object.__eq__
+
+    def test_membership_compares_each_child(self) -> None:
+        class Probe:
+            comparisons = 0
+
+            def __eq__(self, other: object) -> bool:
+                Probe.comparisons += 1
+                return False
+
+            __hash__ = object.__hash__
+
+        root = flat_tree(1_000)
+        probe: Any = Probe()
+
+        assert probe not in root
+        assert Probe.comparisons == 1_000
+        assert root[-1] in root
+        assert ET.Element("item") not in root
+
+    def test_length_and_truth_count_children_only(self) -> None:
+        root = ET.fromstring("<r><a><b/><b/></a></r>")
+        full = ET.Element("full", a="1")
+        full.text = "text"
+
+        assert len(root) == 1
+        assert len(full) == 0
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            assert bool(root) and not bool(full)
+
+    def test_repr_shows_the_tag_and_not_the_children(self) -> None:
+        root = crowded(1_000)
+
+        assert re.fullmatch(r"<Element 'root' at 0x[0-9a-fA-F]+>", repr(root))
+        assert len(repr(ET.Element("t" * 100_000))) > 100_000
+
+    def test_sizeof_counts_the_child_slots_alone(self) -> None:
+        few = ET.Element("e", {"a": "1"})
+        many = ET.Element("e", {f"a{index}": "1" for index in range(1_000)})
+        texts = ET.Element("e", {"a": "1"})
+        texts.text = "x" * 100_000
+        shallow, deep = ET.Element("e"), ET.Element("e")
+        shallow.append(ET.Element("child"))
+        deep.append(crowded(1_000))
+
+        assert few.__sizeof__() == many.__sizeof__() == texts.__sizeof__()
+        assert shallow.__sizeof__() == deep.__sizeof__()
+        root = crowded(1_000)
+        before = root.__sizeof__()
+        assert before > shallow.__sizeof__() + 900 * 4
+        del root[-1]
+        assert root.__sizeof__() == before
+
+
+class TestPickleState:
+    """`__getstate__` | O(k) | O(k); `__setstate__` | O(k + m) | O(m)."""
+
+    def test_the_state_is_the_attribute_dict_and_a_new_list(self) -> None:
+        root = ET.fromstring("<r a='1'>text<b/></r>")
+
+        state: Any = root.__getstate__()
+
+        assert set(state) == {"tag", "_children", "attrib", "text", "tail"}
+        assert state["attrib"] is root.attrib
+        assert state["_children"] == [root[0]]
+        assert state["_children"] is not root.__getstate__()["_children"]  # type: ignore[index]
+
+    def test_the_state_grows_with_the_children(self) -> None:
+        def peaks(children: int) -> tuple[int, int]:
+            root = crowded(children)
+            state: Any = root.__getstate__()
+            blank: Any = ET.Element("blank")
+            return settled_peak(root.__getstate__), settled_peak(lambda: blank.__setstate__(state))
+
+        small, large = peaks(2_500), peaks(100_000)
+
+        assert large[0] > small[0] * 20, f"__getstate__() peaked at {small[0]} and {large[0]}"
+        assert large[1] > small[1] * 20, f"__setstate__() peaked at {small[1]} and {large[1]}"
+
+    def test_setstate_replaces_children_and_keeps_the_dict(self) -> None:
+        source = ET.fromstring("<r a='1'>text<b/></r>")
+        target: Any = ET.fromstring("<old><x/><y/></old>")
+        state: Any = source.__getstate__()
+
+        target.__setstate__(state)
+
+        assert target.tag == "r" and target.text == "text"
+        assert list(target) == [source[0]]
+        assert target.attrib is source.attrib
+
+    @pytest.mark.parametrize(
+        "state",
+        [
+            [("tag", "r")],
+            {"_children": []},
+            {"tag": "r", "_children": ()},
+            {"tag": "r", "_children": ["child"]},
+        ],
+    )
+    def test_setstate_refuses_other_states(self, state: Any) -> None:
+        target: Any = ET.Element("e")
+
+        with pytest.raises(TypeError):
+            target.__setstate__(state)
+
+    def test_pickling_needs_protocol_two(self) -> None:
+        root = ET.fromstring("<r a='1'>text<b><c/></b>tail</r>")
+
+        for protocol in range(2, pickle.HIGHEST_PROTOCOL + 1):
+            loaded = pickle.loads(pickle.dumps(root, protocol))
+            assert ET.tostring(loaded) == ET.tostring(root)
+        for protocol in (0, 1):
+            with pytest.raises(TypeError, match="cannot pickle"):
+                pickle.dumps(root, protocol)
+
+
+def chain(depth: int, held: list[ET.Element] | None = None) -> ET.Element:
+    """`depth` elements nested in a root, each also put in `held` when given."""
+    root = parent = ET.Element("a")
+    for _ in range(depth):
+        parent = ET.SubElement(parent, "a")
+        if held is not None:
+            held.append(parent)
+    return root
+
+
 class TestAttributesAndCopies:
     """`Element()` copies `attrib`; `attrib` is the element's own dict;
     `keys()` and `items()` are new lists; `copy.copy` shares the children and
@@ -623,6 +1055,7 @@ class TestAttributesAndCopies:
         element = ET.Element("item", a="1", b="2")
 
         assert element.keys() is not element.keys()
+        assert element.items() is not element.items()
         assert element.items() == [("a", "1"), ("b", "2")]
         assert element.get("missing", "default") == "default"
 
@@ -640,6 +1073,84 @@ class TestAttributesAndCopies:
 
         assert shallow is not root and shallow[0] is root[0]
         assert shallow.attrib is root.attrib
+
+    def test_an_empty_attribute_dict_is_not_shared(self) -> None:
+        root = ET.Element("r")
+        assert root.attrib == {}
+
+        shallow = copy.copy(root)
+        root.set("a", "1")
+
+        assert shallow.attrib == {}
+
+    def test_a_shallow_copy_grows_with_the_children(self) -> None:
+        few, many = crowded(2_500), crowded(100_000)
+
+        peaks = [settled_peak(lambda: copy.copy(few)), settled_peak(lambda: copy.copy(many))]
+
+        assert peaks[1] > peaks[0] * 20, f"40x the children peaked at {peaks}"
+
+    def test_a_deep_copy_grows_with_elements_and_attributes(self) -> None:
+        def attributed(count: int) -> ET.Element:
+            return ET.Element("e", {f"a{index}": "1" for index in range(count)})
+
+        def populated(count: int) -> ET.Element:
+            root = ET.Element("e")
+            for _ in range(count):
+                ET.SubElement(root, "item")
+            return root
+
+        elements = [populated(1_000), populated(40_000)]
+        attributes = [attributed(1_000), attributed(40_000)]
+
+        for small, large in (elements, attributes):
+            peaks = [settled_peak(lambda e=e: copy.deepcopy(e)) for e in (small, large)]  # type: ignore[misc]
+            assert peaks[1] > peaks[0] * 20, f"40x the size peaked at {peaks}"
+
+    def test_a_deep_copy_passes_the_recursion_limit_in_c(self) -> None:
+        depth = sys.getrecursionlimit() + 100
+
+        copied = copy.deepcopy(chain(depth))
+
+        assert sum(1 for _ in copied.iter()) == depth + 1
+
+    def test_elements_held_elsewhere_are_copied_through_python(self) -> None:
+        held: list[ET.Element] = []
+        root = chain(sys.getrecursionlimit() + 100, held)
+
+        with pytest.raises(RecursionError):
+            copy.deepcopy(root)
+
+    @pytest.mark.skipif(
+        sys.version_info < (3, 13)
+        or sys.version_info[2] < DEEPCOPY_GUARDED.get(sys.version_info[:2], 0),
+        reason="deepcopy() checks the C stack from 3.13.14, 3.14.5 and 3.15",
+    )
+    def test_exhausting_the_c_stack_raises(self, tmp_path: pathlib.Path) -> None:
+        # A thread fixes the stack size, and a subprocess contains a crash.
+        source = textwrap.dedent(
+            """
+            import copy, threading
+            import xml.etree.ElementTree as ET
+
+            root = ET.fromstring("<a>" * 200_000 + "</a>" * 200_000)
+
+            def deep_copy():
+                try:
+                    copy.deepcopy(root)
+                except RecursionError:
+                    print("RecursionError")
+
+            threading.stack_size(8 * 1024 * 1024)
+            thread = threading.Thread(target=deep_copy)
+            thread.start()
+            thread.join()
+            """
+        )
+
+        result = _run_block(source, tmp_path)
+
+        assert (result.returncode, result.stdout.strip()) == (0, "RecursionError"), result.stderr
 
     def test_a_deep_copy_copies_the_children_and_shares_the_strings(self) -> None:
         root = ET.fromstring("<r a='1'><b>text</b></r>")
@@ -1045,6 +1556,77 @@ class TestOtherConstructors:
         assert name == ET.QName("{urn:x}tag")
         assert hash(name) == hash("{urn:x}tag")
 
+    def test_a_qname_and_its_string_are_interchangeable(self) -> None:
+        name: Any = ET.QName("urn:x", "tag")
+
+        text = "{urn:x}tag"
+
+        assert ET.QName(text).text is text
+        assert str(name) is name.text
+        assert repr(name) == "<QName '{urn:x}tag'>"
+        assert {name: 1}["{urn:x}tag"] == 1
+        assert {"{urn:x}tag": 2}[name] == 2
+        assert name != 3
+
+    def test_a_qname_comparison_is_one_string_comparison(self) -> None:
+        name: Any = ET.QName(CountingTag("{urn:x}tag"))
+        other = ET.QName(CountingTag("{urn:x}tag"))
+
+        for compare in (
+            lambda: name == other,
+            lambda: name == "{urn:x}tag",
+            lambda: "{urn:x}tag" == name,
+        ):
+            assert compare()
+            assert counted(compare) == 1
+
+    def test_qnames_order_as_their_strings(self) -> None:
+        low: Any = ET.QName("urn:x", "a")
+        high = ET.QName("urn:x", "b")
+
+        assert low < high and low <= high and high > low and high >= low
+        assert not low > high and not low >= high
+        assert low < "{urn:x}b" and "{urn:x}b" >= low
+        assert low <= "{urn:x}a" and low >= "{urn:x}a"
+        for compare in (
+            lambda: low < 3,
+            lambda: low <= 3,
+            lambda: low > 3,
+            lambda: low >= 3,
+        ):
+            with pytest.raises(TypeError):
+                compare()
+
+    def test_a_qname_hashes_its_string_once_per_call(self) -> None:
+        class CountingHash(str):
+            calls = 0
+
+            def __hash__(self) -> int:
+                CountingHash.calls += 1
+                return str.__hash__(self)
+
+        name = ET.QName(CountingHash("{urn:x}tag"))
+
+        assert hash(name) == hash("{urn:x}tag")
+        assert CountingHash.calls == 1
+        hash(name)
+        assert CountingHash.calls == 2
+
+    @pytest.mark.timing
+    def test_the_string_keeps_its_hash(self) -> None:
+        def first_and_second() -> tuple[int, int]:
+            name = ET.QName("urn:x", "t" * 10_000_000)
+            start = time.perf_counter_ns()
+            hash(name)
+            middle = time.perf_counter_ns()
+            hash(name)
+            return middle - start, time.perf_counter_ns() - middle
+
+        runs = [first_and_second() for _ in range(5)]
+        first, second = min(run[0] for run in runs), min(run[1] for run in runs)
+
+        assert first > second * 100, f"first hash {first}ns, second {second}ns"
+
     def test_iselement_checks_for_a_tag_attribute(self) -> None:
         class Tagged:
             tag = "t"
@@ -1053,8 +1635,14 @@ class TestOtherConstructors:
         assert ET.iselement(Tagged())
         assert not ET.iselement("a")
 
-    def test_version_is_a_string(self) -> None:
-        assert ET.VERSION == "1.3.0"
+    def test_version_is_a_string_and_deprecated(self) -> None:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            version = ET.VERSION
+
+        assert version == "1.3.0"
+        deprecated = sys.version_info >= (3, 15)
+        assert [w.category for w in caught] == ([DeprecationWarning] if deprecated else [])
 
     def test_an_element_without_children_is_false(self) -> None:
         match = ET.fromstring("<r><empty/></r>").find("empty")
@@ -1064,8 +1652,9 @@ class TestOtherConstructors:
             truth = bool(match)
 
         assert match is not None and truth is False
-        if sys.version_info >= (3, 12):
-            assert [warning.category for warning in caught] == [DeprecationWarning]
+        warns = sys.version_info >= (3, 12)
+        assert ("__bool__" in vars(ET.Element)) == warns
+        assert [w.category for w in caught] == ([DeprecationWarning] if warns else [])
 
 
 XI = 'xmlns:xi="http://www.w3.org/2001/XInclude"'

@@ -4,7 +4,9 @@ These cover the rows and paragraphs that pin the dict page to the official
 CPython time-complexity table: iteration, `|` and `|=`, `update()` iterating
 its argument, and the hash table that deletion does not shrink. They also
 cover the dict page's rows beyond that table: collisions, `popitem()`,
-removing the oldest key, equality and the views. The lookup rows are timed in
+removing the oldest key, equality, the views, and the dunder methods - the
+refused orderings and `__ror__()`, `iter()`, `repr()`, `__sizeof__()` and
+`dict[...]`. The lookup rows are timed in
 tests/test_builtin_complexity.py.
 
 Measurement scope:
@@ -52,6 +54,38 @@ Measurement scope:
 * `dict.fromkeys()` is asserted to share one value object, and `get()` and
   `setdefault()` to hash a counted key once where `key in d` then `d[key]`
   hashes it twice.
+* Each dunder named beside an operator in the dict table is called directly
+  and asserted to give the operator's result. Each dunder the audit gates on
+  the dict page is asserted to be covered by its own `dict.__x__(` mention,
+  and by nothing else except the collision example's `def __eq__`.
+* `__lt__`, `__le__`, `__gt__` and `__ge__` return `NotImplemented` against
+  a dict and a list, `<` between two dicts raises `TypeError`, and on two
+  1,000-item dicts of counted keys and values they hash and compare nothing.
+  `__lt__()` between two dicts costs under x5 for 100x the items.
+* `__ror__()` returns `NotImplemented` for a list, a list of pairs, an int
+  and a `MappingProxyType`, and `[] | d` raises `TypeError`; with a dict
+  `other` that leads with a key `d` lacks it returns a new dict, a copy of
+  `other` updated from `d` in `other`'s key order, and leaves both operands
+  unchanged; on 3.15+ a `frozendict` `other` gives a new `frozendict` the
+  same way.
+  On a 100,000-item dict, refusing an int traces under 1/1,000 of the dict's
+  size while a dict `other` traces over half of it, and refusing costs under
+  x5 for 100x the items.
+* `iter(d)` and `reversed(d)` cost under x5 for 100x the items (1,000 and
+  100,000 int keys), and each traces under 1,000 bytes on 100,000 keys.
+* `repr()` of 1,000 keys and 1,000 values, each with a distinct
+  five-character repr, calls each one's `__repr__` exactly once, and
+  `str()` and `dict.__repr__()` give the same text. A dict whose one value
+  has a 10,000,000-character repr traces between one and three times the
+  whole result's length in bytes. `__sizeof__()` and `sys.getsizeof()`
+  give the same size for ten one-character values as for ten
+  1,000,000-character ones, and for ten short keys as for ten
+  1,000,000-character ones, and the sparse dict's `__sizeof__()` equals a
+  full 200,000-key dict's.
+  `sys.getsizeof()`, `__sizeof__()` and looking up `d.keys` cost under x5
+  for 100x the items. `dict.__getattribute__()` returns the bound method and
+  raises `AttributeError` for a missing name, and `dict[str, int]` is a
+  `types.GenericAlias` equal to `dict.__class_getitem__((str, int))`.
 * Every fenced Python block on both pages runs in its own subprocess, and a
   mutated assertion in one of them is asserted to fail.
 
@@ -66,10 +100,20 @@ Not settled here:
   operand; `items()` views were run only against an `items()` view.
 * The O(n²) front-removal measurement inserts nothing while draining; mixed
   with insertions, periodic resizes compact the table and bound the scan.
+* The `repr()` row's O(w) time follows from the released
+  Objects/dictobject.c (`dict_repr()` appends each key's and value's text
+  once to one Unicode writer); the tests count the reprs called and trace
+  the peak of one long result, but do not time it. On 3.15 locally, ten
+  values whose reprs total 1,000,000 and 10,000,000 characters differ by
+  about x100 while 10,000,000 and 40,000,000 differ by x4.5, a step a
+  two-size ratio would misread as superlinear. The O(n + m) of `__ror__()`
+  with a dict `other` is the `d | other` row's, reached with the operands
+  swapped, and is not timed separately.
 """
 
 from __future__ import annotations
 
+import builtins
 import pathlib
 import re
 import subprocess
@@ -77,10 +121,13 @@ import sys
 import textwrap
 import time
 import tracemalloc
+import types
 from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
+
+from scripts import audit_documentation as audit
 
 DOCS = pathlib.Path(__file__).parent.parent / "docs" / "builtins"
 PAGES = {"dict.md": 7, "dict_func.md": 6}
@@ -478,6 +525,281 @@ class TestSingleLookupMethods:
         Counted.reset()
         d.setdefault(key, []).append(1)
         assert Counted.hashes == 1 and d[key] == [1]
+
+
+def peak_bytes(func: Callable[[], Any]) -> int:
+    """Peak traced allocation while func runs, after one untraced warm-up call."""
+    func()
+    tracemalloc.start()
+    try:
+        func()
+        return tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+
+def int_dict(size: int) -> dict[int, int]:
+    """`size` int keys from 2,000 up, clear of the small-int cache."""
+    return {i: i for i in range(2_000, 2_000 + size)}
+
+
+# typeshed declares neither the orderings nor a __ror__ that accepts any operand.
+ORDERINGS = {name: vars(dict)[name] for name in ("__lt__", "__le__", "__gt__", "__ge__")}
+ROR = vars(dict)["__ror__"]
+SIZES = (1_000, 100_000)
+
+
+class TestTheOperatorDundersAreTheOperators:
+    """Each dunder named beside an operator in the dict table does what the operator does."""
+
+    def test_item_access_membership_and_length(self) -> None:
+        d = {"a": 1}
+
+        dict.__setitem__(d, "b", 2)
+        assert d == {"a": 1, "b": 2}
+        assert dict.__getitem__(d, "b") == d["b"] == 2
+        assert dict.__contains__(d, "a") and not dict.__contains__(d, "z")
+        assert dict.__len__(d) == len(d) == 2
+        dict.__delitem__(d, "a")
+        assert d == {"b": 2}
+        with pytest.raises(KeyError):
+            dict.__getitem__(d, "a")
+
+    def test_merging_iteration_and_equality(self) -> None:
+        d = {"a": 1, "b": 2}
+        same = d
+
+        merged = dict.__or__(d, {"c": 3})
+        assert merged == d | {"c": 3} and merged is not d
+        assert dict.__ior__(d, [("c", 3)]) is same and d == merged
+        assert list(dict.__iter__(d)) == list(d) == ["a", "b", "c"]
+        assert list(dict.__reversed__(d)) == list(reversed(d)) == ["c", "b", "a"]
+        assert dict.__eq__(d, {"c": 3, "b": 2, "a": 1}) is True
+        assert dict.__ne__(d, {"a": 1}) is True
+
+
+class TestOrderingIsRefused:
+    """`d < other` and the other orderings | O(1) | return `NotImplemented`, so
+    `<` between two dicts raises `TypeError`. Two 1,000-item dicts of counted
+    keys and values are compared: no key or value is hashed or compared, and
+    `__lt__()` on 100x the items is held under x5 in time."""
+
+    @pytest.mark.parametrize("name", list(ORDERINGS))
+    def test_each_ordering_returns_not_implemented(self, name: str) -> None:
+        d = {"a": 1}
+
+        assert ORDERINGS[name](d, {"a": 1}) is NotImplemented
+        assert ORDERINGS[name](d, [("a", 1)]) is NotImplemented
+
+    def test_ordering_two_dicts_raises(self) -> None:
+        with pytest.raises(TypeError, match="'<' not supported"):
+            _ = {"a": 1} < {"a": 2}  # type: ignore[operator]
+
+    @pytest.mark.parametrize("name", list(ORDERINGS))
+    def test_ordering_hashes_and_compares_no_item(self, name: str) -> None:
+        left = {Counted(i): Counted(i) for i in range(1_000)}
+        right = {Counted(i): Counted(i) for i in range(1_000)}
+        Counted.reset()
+
+        assert ORDERINGS[name](left, right) is NotImplemented
+        assert Counted.hashes == 0 and Counted.comparisons == 0
+
+    @pytest.mark.timing
+    def test_lt_does_not_scale_with_the_dicts(self) -> None:
+        small, large = (int_dict(size) for size in SIZES)
+        small_twin, large_twin = (int_dict(size) for size in SIZES)
+        less = ORDERINGS["__lt__"]
+
+        small_ns = best_ns(lambda: less(small, small_twin), inner=10_000)
+        large_ns = best_ns(lambda: less(large, large_twin), inner=10_000)
+
+        assert large_ns < small_ns * 5, f"{small_ns:.0f}ns vs {large_ns:.0f}ns on 100x"
+
+
+class TestReflectedOr:
+    """`dict.__ror__(other)` | O(1), O(n + m) when `other` is a dict: returns
+    `NotImplemented` for an `other` that is neither a dict nor, on 3.15+, a
+    `frozendict`, so `[] | d` raises `TypeError`, and copies a dict or
+    `frozendict` `other` and updates the copy from `d`.
+
+    The refusal is held under 1/1,000 of a 100,000-item dict's size in traced
+    allocation, against a dict `other`, which allocates the dict's whole
+    table, and its time is held under x5 for 100x the items."""
+
+    def test_anything_but_a_dict_is_refused(self) -> None:
+        d = {"a": 1}
+
+        for other in ([], [("b", 2)], 5, types.MappingProxyType({"b": 2})):
+            assert ROR(d, other) is NotImplemented
+        with pytest.raises(TypeError, match="unsupported operand"):
+            _ = [] | d  # type: ignore[operator]
+
+    def test_a_dict_other_is_copied_and_updated_from_the_receiver(self) -> None:
+        d = {"a": 1, "b": 2}
+        other = {"z": 9, "a": 0}
+
+        result = ROR(d, other)
+
+        assert list(result.items()) == [("z", 9), ("a", 1), ("b", 2)]
+        assert result is not other and result is not d
+        assert other == {"z": 9, "a": 0} and d == {"a": 1, "b": 2}
+
+    @pytest.mark.skipif(sys.version_info < (3, 15), reason="frozendict exists from 3.15")
+    def test_a_frozendict_other_is_copied_and_updated_from_the_receiver(self) -> None:
+        frozen = vars(builtins)["frozendict"]({"z": 9, "a": 0})
+        d = {"a": 1, "b": 2}
+
+        result = ROR(d, frozen)
+
+        assert type(result) is type(frozen) and result is not frozen
+        assert list(result.items()) == [("z", 9), ("a", 1), ("b", 2)]
+        assert frozen == {"z": 9, "a": 0} and d == {"a": 1, "b": 2}
+
+    def test_the_refusal_allocates_far_less_than_the_dict(self) -> None:
+        d = int_dict(SIZES[1])
+        size = sys.getsizeof(d)
+
+        refused = peak_bytes(lambda: ROR(d, 5))
+        merged = peak_bytes(lambda: ROR(d, {}))
+
+        assert refused * 1_000 < size, f"refusing peaked at {refused} bytes"
+        assert merged > size // 2, f"merging peaked at {merged} of {size} bytes"
+
+    @pytest.mark.timing
+    def test_the_refusal_does_not_scale_with_the_dict(self) -> None:
+        small, large = (int_dict(size) for size in SIZES)
+
+        small_ns = best_ns(lambda: ROR(small, 5), inner=10_000)
+        large_ns = best_ns(lambda: ROR(large, 5), inner=10_000)
+
+        assert large_ns < small_ns * 5, f"{small_ns:.0f}ns vs {large_ns:.0f}ns on 100x"
+
+
+class TestMakingAnIteratorIsConstant:
+    """`iter(d)`, `reversed(d)` | O(1) | O(1): neither walks nor copies the
+    dict. 100x the items is held under x5 in time, and each iterator's traced
+    peak under 1,000 bytes on a 100,000-item dict."""
+
+    @pytest.mark.timing
+    @pytest.mark.parametrize("make", [iter, reversed], ids=["iter", "reversed"])
+    def test_the_cost_does_not_scale_with_the_dict(self, make: Callable[[Any], Any]) -> None:
+        small, large = (int_dict(size) for size in SIZES)
+
+        small_ns = best_ns(lambda: make(small), inner=10_000)
+        large_ns = best_ns(lambda: make(large), inner=10_000)
+
+        assert large_ns < small_ns * 5, f"{small_ns:.0f}ns vs {large_ns:.0f}ns on 100x"
+
+    @pytest.mark.parametrize("make", [iter, reversed], ids=["iter", "reversed"])
+    def test_the_dict_is_not_copied(self, make: Callable[[Any], Any]) -> None:
+        d = int_dict(SIZES[1])
+
+        peak = peak_bytes(lambda: make(d))
+
+        assert peak < 1_000, f"making an iterator peaked at {peak} bytes"
+
+
+class CountedRepr:
+    """An object whose repr() calls are counted per instance."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.calls = 0
+
+    def __repr__(self) -> str:
+        self.calls += 1
+        return self.text
+
+
+class TestObjectProtocol:
+    """`d.name` | O(1); `repr(d)`, `str(d)` | O(w) | O(w), w = length of the
+    result, plus each key's and value's repr(); `sys.getsizeof(d)`,
+    `__sizeof__()` | O(1), counting the table and not the keys and values;
+    `dict[str, int]` | a `types.GenericAlias`."""
+
+    def test_repr_formats_every_key_and_value_once(self) -> None:
+        keys = [CountedRepr(f"K{i:04d}") for i in range(1_000)]
+        values = [CountedRepr(f"V{i:04d}") for i in range(1_000)]
+        d = dict(zip(keys, values, strict=True))
+
+        text = repr(d)
+
+        assert all(item.calls == 1 for item in keys + values)
+        assert text.startswith("{K0000: V0000, K0001: V0001") and text.endswith("K0999: V0999}")
+        assert dict.__repr__(d) == str(d) == text
+
+    def test_repr_allocates_the_length_of_its_result(self) -> None:
+        d = {2_000: CountedRepr("x" * 10_000_000)}
+        width = len(repr(d))
+
+        peak = peak_bytes(lambda: repr(d))
+
+        assert width < peak < 3 * width, f"a {width}-character repr peaked at {peak} bytes"
+
+    def test_the_size_counts_the_table_not_the_keys_and_values(self) -> None:
+        small = dict.fromkeys([f"{i}" for i in range(10)], "x")
+        large_values = dict.fromkeys([f"{i}" for i in range(10)], "x" * 1_000_000)
+        large_keys = dict.fromkeys([f"{i}" + "x" * 999_999 for i in range(10)], "x")
+
+        for other in (large_values, large_keys):
+            assert small.__sizeof__() == other.__sizeof__()
+            assert sys.getsizeof(small) == sys.getsizeof(other)
+        assert sparse_dict().__sizeof__() == int_dict(PEAK).__sizeof__()
+
+    @pytest.mark.timing
+    @pytest.mark.parametrize("name", ["sys.getsizeof", "__sizeof__", "d.keys"])
+    def test_size_and_attribute_lookup_do_not_scale_with_the_dict(self, name: str) -> None:
+        operations: dict[str, Callable[[dict[int, int]], Any]] = {
+            "sys.getsizeof": sys.getsizeof,
+            "__sizeof__": lambda d: d.__sizeof__(),
+            "d.keys": lambda d: d.keys,
+        }
+        op = operations[name]
+        small, large = (int_dict(size) for size in SIZES)
+
+        small_ns = best_ns(lambda: op(small), inner=10_000)
+        large_ns = best_ns(lambda: op(large), inner=10_000)
+
+        assert large_ns < small_ns * 5, f"{name}: {small_ns:.0f}ns vs {large_ns:.0f}ns on 100x"
+
+    def test_getattribute_finds_the_bound_method(self) -> None:
+        d = {"a": 1}
+
+        keys = dict.__getattribute__(d, "keys")
+        assert keys == d.keys and keys() == {"a"}
+        with pytest.raises(AttributeError):
+            dict.__getattribute__(d, "missing")
+
+    def test_subscripting_the_class_gives_a_generic_alias(self) -> None:
+        alias = dict[str, int]
+
+        assert isinstance(alias, types.GenericAlias)
+        assert alias.__origin__ is dict and alias.__args__ == (str, int)
+        assert dict.__class_getitem__((str, int)) == alias
+
+
+DICT_PAGE = DOCS / "dict.md"
+# The collision example's key class defines __eq__, a bare mention the audit also accepts.
+EXAMPLE_MENTIONS = {"__eq__": "def __eq__("}
+
+
+@pytest.mark.parametrize("dunder", sorted(audit.audited_dunders(dict)))
+def test_the_dict_page_covers_each_dunder_only_through_its_own_mention(dunder: str) -> None:
+    name = f"builtins.dict.{dunder}"
+    text = DICT_PAGE.read_text(encoding="utf-8")
+    removed = text.replace(f"`dict.{dunder}(", "`removed(")
+    assert removed != text, f"dict.{dunder}() is not on the dict page"
+    if dunder in EXAMPLE_MENTIONS:
+        unmentioned = removed.replace(EXAMPLE_MENTIONS[dunder], "def removed(")
+        assert unmentioned != removed, f"the example no longer defines {dunder}"
+        assert audit.documents_name(removed, "builtins", name, dedicated=True)
+        assert audit.documents_name(
+            text.replace(EXAMPLE_MENTIONS[dunder], "def removed("), "builtins", name, dedicated=True
+        )
+        removed = unmentioned
+
+    assert audit.documents_name(text, "builtins", name, dedicated=True)
+    assert not audit.documents_name(removed, "builtins", name, dedicated=True)
 
 
 def _blocks(page: str) -> list[tuple[int, str]]:

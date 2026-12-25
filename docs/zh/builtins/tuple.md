@@ -1,5 +1,5 @@
 ---
-source_sha: 0f682082c1e815cf6cb74518bbbdc670c90d687d42c87d1afd5e6f989b5ac7c8
+source_sha: c8caad0bdf8fcdaeb57effd5f4591831bdf44b0e5e9680dbf0250d826d141d69
 translated: machine
 ---
 
@@ -15,22 +15,31 @@ translated: machine
 
 | 操作 | 时间 | 空间 | 备注 |
 |-----------|------|-------|-------|
-| `len(t)` | O(1) | O(1) | 长度存储在元组中，无需计数 |
-| `t[k]` | O(1) | O(1) | 直接索引 |
-| `t[i:j]`（切片） | O(j-i) | O(j-i) | 带步长时为 O(m)；类型恰好是 `tuple` 的元组的 `t[:]` 返回 `t` 本身 |
+| `len(t)`、`tuple.__len__()` | O(1) | O(1) | 长度存储在元组中，无需计数 |
+| `t[k]`、`tuple.__getitem__(k)` | O(1) | O(1) | 直接索引 |
+| `t[i:j]`（切片）、`tuple.__getitem__(slice)` | O(j-i) | O(j-i) | 带步长时为 O(m)；类型恰好是 `tuple` 的元组的 `t[:]` 返回 `t` 本身 |
 | `t.index(x)` | O(n) | O(1) | 线性搜索；`t.index(x, i, j)` 只搜索 `t[i:j]`，为 O(j-i) |
 | `t.count(x)` | O(n) | O(1) | 线性扫描 |
-| `x in t`（成员测试） | O(n) | O(1) | 线性搜索 |
+| `x in t`（成员测试）、`tuple.__contains__(x)` | O(n) | O(1) | 线性搜索 |
 | `tuple(t)`、`copy.copy(t)` | O(1) | O(1) | 当 `t` 的类型恰好是 `tuple` 时返回 `t` 本身；元组没有 `copy()` 方法 |
 | `tuple(iterable)` | O(n) | O(n) | n = 可迭代对象产出的元素数；见 [tuple()](tuple_func.md) |
-| `t1 + t2`（拼接） | O(len(t1)+len(t2)) | O(len(t1)+len(t2)) | |
-| `t * k`（重复） | O(nk) | O(nk) | k ≤ 0 得到空元组 |
-| `t1 == t2` | O(min(len(t1), len(t2))) | O(1) | 即使长度不同也会比较元素；在第一对不相等的元素处停止 |
-| `t1 < t2`、`<=`、`>`、`>=` | O(min(len(t1), len(t2))) | O(1) | 在第一对不相等的元素处停止 |
+| `t1 + t2`（拼接）、`tuple.__add__(t2)` | O(len(t1)+len(t2)) | O(len(t1)+len(t2)) | 当 `t` 的类型恰好是 `tuple` 时，`t + ()` 和 `() + t` 返回 `t` 本身 |
+| `t * k`、`k * t`（重复）、`tuple.__mul__(k)`、`tuple.__rmul__(k)` | O(nk) | O(nk) | k ≤ 0 得到空元组；当 `t` 的类型恰好是 `tuple` 时，`t * 1` 返回 `t` 本身 |
+| `t1 == t2`、`t1 != t2`、`tuple.__eq__(t2)`、`tuple.__ne__(t2)` | O(min(len(t1), len(t2))) | O(1) | 即使长度不同也会比较元素；在第一对不相等的元素处停止。与对应元素是同一对象的元素无需调用其 `==` 即视为相等 |
+| `t1 < t2`、`<=`、`>`、`>=`、`tuple.__lt__(t2)`、`tuple.__le__(t2)`、`tuple.__gt__(t2)`、`tuple.__ge__(t2)` | O(min(len(t1), len(t2))) | O(1) | 在第一对不相等的元素处停止。另一个操作数不是元组时，全部六个比较特殊方法都以 O(1) 返回 `NotImplemented` |
 | `for x in t`（迭代） | O(n) | O(1) | 每步 O(1) |
-| `reversed(t)` | O(1) | O(1) | 惰性迭代器；遍历它为 O(n) |
+| `iter(t)`、`reversed(t)`、`tuple.__iter__()` | O(1) | O(1) | 惰性迭代器；遍历它为 O(n) |
 | `min(t)`、`max(t)` | O(n) | O(1) | n-1 次比较 |
-| `hash(t)` | 首次调用 O(n)；3.14+ 之后的调用为 O(1) | O(1) | 3.11-3.13 每次调用都重新计算；若有元素不可哈希则抛出 `TypeError`，且不缓存任何结果 |
+| `hash(t)`、`tuple.__hash__()` | 首次调用 O(n)；3.14+ 之后的调用为 O(1) | O(1) | 3.11-3.13 每次调用都重新计算；若有元素不可哈希则抛出 `TypeError`，且不缓存任何结果 |
+
+### 对象协议
+
+| 操作 | 时间 | 空间 | 备注 |
+|-----------|------|-------|-------|
+| `t.name`、`tuple.__getattribute__(name)` | O(1) | O(1) | |
+| `repr(t)`、`str(t)`、`tuple.__repr__()` | O(w) | O(w) | w = 结果的长度；另加每个元素的 `repr()`。经由自身某个元素再次遇到的元组显示为 `(...)` |
+| `tuple.__getnewargs__()` | O(1)；子类实例为 O(n) | O(1)；子类实例为 O(n) | 类型恰好是 `tuple` 时为 `(t,)`；子类实例的元素会被复制到一个普通元组中 |
+| `tuple[int]`、`tuple.__class_getitem__(item)` | O(1) | O(1) | 用于类型注解的 `types.GenericAlias` |
 
 ## 复制返回同一个元组
 

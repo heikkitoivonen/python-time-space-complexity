@@ -1,5 +1,5 @@
 ---
-source_sha: a15a59a2e896d04888dafc57e64dd677615bec4310ef7fc6de1e8eb9c35a355e
+source_sha: 33313e4092bdbafc7955e397773601b1ae86f234aaef155c4997d8ff606348bf
 translated: machine
 ---
 
@@ -18,20 +18,23 @@ translated: machine
 
 | 操作 | 时间 | 空间 | 说明 |
 |-----------|------|-------|-------|
-| `len(d)` | O(1) | O(1) | 元素个数已保存 |
-| `d[key]`, `d.get(key, default=None)` | 平均 O(1)，最坏 O(n) | O(1) | 键不存在时 `d[key]` 抛出 `KeyError` |
-| `key in d` | 平均 O(1)，最坏 O(n) | O(1) | |
-| `d[key] = value` | 摊还 O(1) | O(1) | 使哈希表增长的那次调用以 O(n) 重建它 |
-| `del d[key]`, `d.pop(key[, default])` | 平均 O(1)，最坏 O(n) | O(1) | 键不存在时抛出 `KeyError`，除非给 `pop()` 提供默认值；哈希表不会缩小 |
+| `len(d)`, `dict.__len__()` | O(1) | O(1) | 元素个数已保存 |
+| `d[key]`, `d.get(key, default=None)`, `dict.__getitem__(key)` | 平均 O(1)，最坏 O(n) | O(1) | 键不存在时 `d[key]` 抛出 `KeyError` |
+| `key in d`, `dict.__contains__(key)` | 平均 O(1)，最坏 O(n) | O(1) | |
+| `d[key] = value`, `dict.__setitem__(key, value)` | 摊还 O(1) | O(1) | 使哈希表增长的那次调用以 O(n) 重建它 |
+| `del d[key]`, `d.pop(key[, default])`, `dict.__delitem__(key)` | 平均 O(1)，最坏 O(n) | O(1) | 键不存在时抛出 `KeyError`，除非给 `pop()` 提供默认值；哈希表不会缩小 |
 | `d.setdefault(key, default=None)` | 摊还 O(1) | O(1) | 一次查找，键不存在时再加一次插入 |
 | `d.popitem()` | 摊还 O(1) | O(1) | 移除最后插入的键值对；字典为空时抛出 `KeyError` |
 | `d.clear()` | O(n) | O(1) | 释放每个键和值 |
 | `d.copy()` | O(n) | O(n) | 浅拷贝：键和值是共享的，不会被复制 |
 | `dict.fromkeys(iterable, value=None)` | O(m) | O(m) | 每个键都映射到同一个 `value` 对象 |
-| `d.update(other)`, `d \|= other` | 摊还 O(m) | O(m) | 原地修改，另加迭代 `other` 的开销：映射或键值对的可迭代对象 |
-| `d \| other` | O(n + m) | O(n + m) | 新字典：`d` 的副本再用 `other` 更新。`dict` 只处理 `dict` 或 `frozendict` 类型的 `other`，其他情况交给 `other.__ror__` |
-| 迭代 `d`、`reversed(d)` | O(n) | O(1) | 按插入顺序或其逆序 |
-| `d == other`, `d != other` | O(n) | O(1) | 忽略顺序；长度不同时为 O(1) |
+| `d.update(other)`, `d \|= other`, `dict.__ior__(other)` | 摊还 O(m) | O(m) | 原地修改，另加迭代 `other` 的开销：映射或键值对的可迭代对象 |
+| `d \| other`, `dict.__or__(other)` | O(n + m) | O(n + m) | 新字典：`d` 的副本再用 `other` 更新。`dict` 只处理 `dict` 或 `frozendict` 类型的 `other`，其他情况交给 `other.__ror__` |
+| `dict.__ror__(other)` | O(1)，`other` 是 `dict` 或 `frozendict` 时为 O(n + m) | O(1)，`other` 是 `dict` 或 `frozendict` 时为 O(n + m) | 对其他任何 `other` 返回 `NotImplemented`，因此 `[] \| d` 抛出 `TypeError`；`other` 是字典时复制它并用 `d` 更新 |
+| `iter(d)`, `reversed(d)`, `dict.__iter__()`, `dict.__reversed__()` | O(1) | O(1) | |
+| 迭代 `d` 或 `reversed(d)` | O(n) | O(1) | 按插入顺序或其逆序 |
+| `d == other`, `d != other`, `dict.__eq__(other)`, `dict.__ne__(other)` | O(n) | O(1) | 忽略顺序；长度不同时为 O(1) |
+| `d < other`, `d <= other`, `d > other`, `d >= other`, `dict.__lt__(other)`, `dict.__le__(other)`, `dict.__gt__(other)`, `dict.__ge__(other)` | O(1) | O(1) | 返回 `NotImplemented`，因此两个字典之间的 `<` 抛出 `TypeError` |
 
 ### 视图
 
@@ -52,6 +55,15 @@ translated: machine
 删除元素不会缩小哈希表。移除大部分元素后，遍历哈希表的操作——迭代 `d` 或视图、`copy()`、
 `d | other`、`other.update(d)`、`d == other` 和 `dict(d)`——所需时间仍与字典以前的大小成正比，
 直到之后的插入触发扩容重建。`len()` 和查找不受影响。
+
+### 对象协议
+
+| 操作 | 时间 | 空间 | 说明 |
+|-----------|------|-------|-------|
+| `d.name`, `dict.__getattribute__(name)` | O(1) | O(1) | |
+| `repr(d)`, `str(d)`, `dict.__repr__()` | O(w) | O(w) | w = 结果的长度；另加每个键和值的 `repr()` |
+| `sys.getsizeof(d)`, `dict.__sizeof__()` | O(1) | O(1) | 只计算哈希表本身，不计它引用的键和值 |
+| `dict[str, int]`, `dict.__class_getitem__(item)` | O(1) | O(1) | 用于类型注解的 `types.GenericAlias` |
 
 ## 查找与冲突
 

@@ -105,9 +105,24 @@ Measurement scope:
   `setundobuffer(None)` before 3.14.9 and 3.15.1 and work from them, while
   `clearstamps()` with nothing to clear never raises; `Terminator` is raised by the first command after
   the screen stops running. `pos()` and `turtles()` return the stored objects.
-  `Vec2D` arithmetic, `Shape` construction, `write_docstringdict()`, the
+  `Shape` construction, `write_docstringdict()`, the
   module-level delegation to the anonymous turtle and `RawTurtle()` on a bare
   canvas are asserted by their results.
+* `Vec2D` is settled by the type and value of each result. A vector compares,
+  hashes, orders, indexes and measures as the plain pair, and its slices are
+  plain tuples. `+` and `-` take a vector or a plain pair on the right; a pair
+  on the left of `+` concatenates into four elements, and on the left of `-`
+  and `*` raises. `*` is a number for a `Vec2D` operand and a vector for an
+  `int`, `float`, `bool` or `Fraction` on the right, for int and for float
+  components, and the `Fraction` raises on the left; a plain pair on the
+  right raises for `float` components and, for `int` ones, repeats the pair
+  into each component.
+  `repr()` of (1/3, 2) evaluates to (0.33, 2.0). Copies by `copy()`,
+  `deepcopy()` and every pickle protocol are new equal vectors.
+* A `ScrolledCanvas` built without its constructor, on a recording Tcl
+  interpreter, sends item access to the frame's path and `cget()` and
+  `config()` to the canvas's, one call each, and `str()` and `repr()` make no
+  call; `str()` returns the stored path itself.
 * Every fenced Python block runs in its own subprocess with the singleton
   screen replaced by one on the recording canvas, so `Screen()` and
   `Turtle()` work without a display and `mainloop()` returns; a mutated
@@ -123,8 +138,8 @@ Not settled here:
   `window_width()`, `window_height()`, `screensize()` and `bgcolor()`, which
   are single Tk calls here and cannot be priced further.
 * `Screen()` building the Tk window on its first call, `Turtle()` creating
-  it, `ScrolledCanvas`, `setup()`, `title()`, `bye()`, `exitonclick()`,
-  `mainloop()`, `textinput()` and `numinput()` need a display or block on
+  it, `ScrolledCanvas()` laying out its widgets, `setup()`, `title()`,
+  `bye()`, `exitonclick()`, `mainloop()`, `textinput()` and `numinput()` need a display or block on
   the event loop. They are exercised only as no-ops through the headless
   screen the page examples run on.
 * `TNavigator`, `TPen`, `TurtleScreenBase`, `Tbuffer`, `RawTurtle.screens`,
@@ -134,6 +149,13 @@ Not settled here:
   which changes what `clone()`'s deep copy allocates per id but not how it
   scales, and comparison counts include the scans of both `in` and
   `remove()` on the stamp list.
+* `Vec2D` components are small ints and floats, and products with a
+  `Fraction`; the digits of a wide int are not varied, and the page scopes its
+  bounds to numbers of fixed size. Attributes set on a vector, which a copy
+  carries, are left out. The lengths of a `ScrolledCanvas` option value and
+  path name are not varied: Tk converts the value, `repr()` formats the path
+  in Lib/tkinter/__init__.py, and the page prices an option access by its
+  value, as the tkinter page does, not by the path naming the widget.
 * Timings vary items, stamps, buffer slots and coordinates one at a time on
   one input shape each. The frame formulas are not tested under world
   coordinates or other angle units, where the source scales the distance and
@@ -145,9 +167,12 @@ Not settled here:
 
 from __future__ import annotations
 
+import ast
+import copy
 import itertools
 import math
 import pathlib
+import pickle
 import re
 import runpy
 import subprocess
@@ -158,6 +183,7 @@ import tkinter
 import tracemalloc
 import turtle
 from collections.abc import Callable, Iterator
+from fractions import Fraction
 from typing import Any
 
 import pytest
@@ -1398,22 +1424,6 @@ class TestShapesAndVectors:
 
         assert setup.pen.get_shapepoly() == ((50, -20), (30, 20), (-50, 20), (-30, -20))
 
-    def test_vec2d_arithmetic(self) -> None:
-        a = turtle.Vec2D(3, 4)
-        b = turtle.Vec2D(1, 2)
-
-        assert a + b == (4, 6)
-        assert a - b == (2, 2)
-        assert a * b == 11
-        assert a * 2 == (6, 8)
-        assert 2 * a == (6, 8)
-        assert -a == (-3, -4)
-        assert abs(a) == 5
-        rotated = turtle.Vec2D(1, 0).rotate(90)
-        assert (round(rotated[0]), round(rotated[1])) == (0, 1)
-        assert repr(a) == "(3.00,4.00)"
-        assert isinstance(a, tuple)
-
     def test_pos_and_turtles_return_the_stored_objects(self) -> None:
         setup = Setup(tracer=0)
 
@@ -1442,6 +1452,169 @@ class TestShapesAndVectors:
         assert setup.pen.distance(other.pos()) == 5
         assert setup.pen.distance(other) == 5
         assert round(setup.pen.towards(other)) == 53
+
+
+class TestVec2D:
+    """`Vec2D` rows: a tuple of two whose operators are a vector's. Each result
+    is checked for type as well as value, since a vector equals the plain pair
+    a wrong answer would return."""
+
+    def test_it_compares_hashes_and_indexes_as_the_plain_pair(self) -> None:
+        vec = turtle.Vec2D(3, 4)
+
+        assert isinstance(vec, tuple)
+        assert vec == (3, 4)
+        assert hash(vec) == hash((3, 4))
+        assert vec < (3, 5)
+        assert (vec[0], vec[1], len(vec)) == (3, 4, 2)
+        for name in ("__eq__", "__hash__", "__lt__", "__getitem__", "__len__"):
+            assert getattr(turtle.Vec2D, name) is getattr(tuple, name), name
+
+    def test_a_slice_is_a_plain_tuple(self) -> None:
+        vec = turtle.Vec2D(3, 4)
+
+        assert type(vec[:]) is tuple
+        assert vec[:] == (3, 4)
+        assert vec[0:1] == (3,)
+
+    @pytest.mark.parametrize("other", [turtle.Vec2D(1, 2), (1, 2)], ids=["vector", "pair"])
+    def test_addition_and_subtraction_are_componentwise(self, other: Any) -> None:
+        vec = turtle.Vec2D(3, 5)
+
+        for result, expected in ((vec + other, (4, 7)), (vec - other, (2, 3))):
+            assert type(result) is turtle.Vec2D
+            assert result == expected
+
+    def test_a_pair_on_the_left_is_the_tuple_s_operator(self) -> None:
+        pair: Any = (1, 2)
+        vec = turtle.Vec2D(3, 4)
+
+        joined = pair + vec
+        assert type(joined) is tuple
+        assert joined == (1, 2, 3, 4)
+        with pytest.raises(TypeError):
+            _ = pair - vec
+        with pytest.raises(TypeError):
+            _ = pair * vec
+
+    def test_multiplying_vectors_is_the_inner_product(self) -> None:
+        product: Any = turtle.Vec2D(3, 4) * turtle.Vec2D(1, 2)
+
+        assert type(product) is int
+        assert product == 11
+
+    def test_a_plain_pair_is_not_multiplied_as_a_vector(self) -> None:
+        pair: Any = (1, 2)
+
+        with pytest.raises(TypeError):
+            _ = turtle.Vec2D(3.0, 4.0) * pair
+        repeated: Any = turtle.Vec2D(1, 2) * pair
+        assert type(repeated) is turtle.Vec2D
+        assert tuple(repeated) == ((1, 2), (1, 2, 1, 2))
+
+    @pytest.mark.parametrize("number", [2, 2.0, True, Fraction(1, 2)], ids=repr)
+    @pytest.mark.parametrize("pair", [(3, 4), (3.0, 4.0)], ids=["ints", "floats"])
+    def test_a_number_on_the_right_scales(self, pair: tuple[float, float], number: Any) -> None:
+        vec = turtle.Vec2D(*pair)
+
+        scaled: Any = vec * number
+
+        assert type(scaled) is turtle.Vec2D
+        assert scaled is not vec
+        assert tuple(scaled) == (pair[0] * number, pair[1] * number)
+
+    def test_a_number_on_the_left_must_be_an_int_or_a_float(self) -> None:
+        vec: Any = turtle.Vec2D(3, 4)
+
+        for number in (2, 2.0, True):
+            scaled = number * vec
+            assert type(scaled) is turtle.Vec2D
+            assert scaled is not vec
+            assert tuple(scaled) == (3 * number, 4 * number)
+        fraction: Any = Fraction(1, 2)
+        with pytest.raises(TypeError):
+            _ = fraction * vec
+
+    def test_negation_length_and_rotation(self) -> None:
+        vec = turtle.Vec2D(3, 4)
+
+        assert type(-vec) is turtle.Vec2D
+        assert -vec == (-3, -4)
+        assert type(abs(vec)) is float
+        assert abs(vec) == 5
+        rotated = turtle.Vec2D(1, 0).rotate(90)
+        assert type(rotated) is turtle.Vec2D
+        assert (round(rotated[0], 9), round(rotated[1], 9)) == (0, 1)
+
+    def test_repr_rounds_to_two_decimals(self) -> None:
+        vec = turtle.Vec2D(1 / 3, 2)
+
+        assert repr(turtle.Vec2D(3, 4)) == "(3.00,4.00)"
+        assert repr(vec) == str(vec) == "(0.33,2.00)"
+        shown = ast.literal_eval(repr(vec))
+        assert type(shown) is tuple
+        assert shown != vec
+        assert tuple(vec) == (1 / 3, 2)
+
+    def test_copies_and_pickles_are_new_equal_vectors(self) -> None:
+        vec: Any = turtle.Vec2D(1 / 3, 2)
+
+        arguments = vec.__getnewargs__()
+        assert type(arguments) is tuple
+        assert arguments == (1 / 3, 2)
+        copies = [copy.copy(vec), copy.deepcopy(vec)]
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            copies.append(pickle.loads(pickle.dumps(vec, protocol)))
+        for made in copies:
+            assert type(made) is turtle.Vec2D
+            assert made is not vec
+            assert made == vec
+
+
+class RecordingTcl:
+    """A Tcl interpreter that records each command and answers it."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[Any, ...]] = []
+
+    def call(self, *args: Any) -> str:
+        # `cget` passes words, `configure` one tuple of them.
+        self.calls.append(args[0] if isinstance(args[0], tuple) else args)
+        return "white"
+
+
+class TestScrolledCanvas:
+    """`ScrolledCanvas` rows: item access is the frame's, `cget()` and
+    `config()` the canvas's. The object skips its constructor, which needs a
+    display, and holds the attributes the methods read."""
+
+    def build(self) -> tuple[Any, RecordingTcl]:
+        tcl = RecordingTcl()
+        scrolled: Any = object.__new__(turtle.ScrolledCanvas)
+        canvas: Any = object.__new__(tkinter.Canvas)
+        scrolled.tk = canvas.tk = tcl
+        scrolled._w, canvas._w = ".frame", ".canvas"
+        scrolled._canvas = canvas
+        return scrolled, tcl
+
+    def test_item_access_reaches_the_frame_and_cget_the_canvas(self) -> None:
+        scrolled, tcl = self.build()
+
+        assert scrolled["bg"] == "white"
+        scrolled["bg"] = "red"
+        assert tcl.calls == [(".frame", "cget", "-bg"), (".frame", "configure", "-bg", "red")]
+
+        tcl.calls.clear()
+        assert scrolled.cget("bg") == "white"
+        scrolled.config(bg="red")
+        assert tcl.calls == [(".canvas", "cget", "-bg"), (".canvas", "configure", "-bg", "red")]
+
+    def test_str_and_repr_show_the_frame_s_path_without_a_tk_call(self) -> None:
+        scrolled, tcl = self.build()
+
+        assert str(scrolled) is scrolled._w
+        assert repr(scrolled) == "<turtle.ScrolledCanvas object .frame>"
+        assert tcl.calls == []
 
 
 class TestScreen:

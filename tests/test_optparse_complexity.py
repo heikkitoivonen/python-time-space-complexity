@@ -22,7 +22,9 @@ Measurement scope:
   parser: the abbreviation costs more than 50x across that range and the
   exact spelling less than 3x. Ambiguous and unknown prefixes are asserted
   to reach `error()`, and `get_option()`/`has_option()` to reject an
-  abbreviation.
+  abbreviation. An ambiguous one that fits 1,024 options makes over 20x the
+  string comparisons of one that fits 64, and under 64x: sorting p strings is
+  O(p log p), where a scan would be 16x and comparing all pairs 256x.
 * `get_default_values()` and `parse_args()` without `values` call
   `check_value` once per option with a string default, 1,000 times for
   1,000 such options; `parse_args()` given a `Values` converts no default,
@@ -47,6 +49,12 @@ Measurement scope:
   during a callback, `%prog` expansion, `$COLUMNS` setting the formatter
   width, `SUPPRESS_HELP`/`SUPPRESS_USAGE`, `standard_option_list` and
   `destroy()` are asserted by direct observation.
+* `Values.__eq__` compares each of 1,000 counting values once, against a
+  `Values` and against a `dict`, and none when the sizes differ.
+  `Values.__str__` and `__repr__` call each of 1,000 values' `__repr__` once.
+  `str(AmbiguousOptionError)` is asserted to hold every one of 10 and 1,000
+  matches. The texts of `Option` and of the other exceptions are asserted
+  whole.
 * Every fenced Python block runs in its own subprocess, and a mutated
   assertion in one of them is asserted to fail.
 
@@ -61,15 +69,19 @@ Not settled here:
   off the page: they are absent from the official documentation, and the
   first two cost whatever importing or executing their source costs.
 * Treating option and argument strings as O(1) is a cost-model assumption;
-  string lengths, callback costs, custom `check_value` costs and `nargs`
+  so is a fixed few option strings per option, which `Option.__str__` joins.
+  String lengths, callback costs, custom `check_value` costs and `nargs`
   above 2 are not varied.
 """
 
 from __future__ import annotations
 
+import argparse
+import collections
 import io
 import optparse
 import pathlib
+import random
 import re
 import subprocess
 import sys
@@ -77,6 +89,7 @@ import textwrap
 import time
 from collections.abc import Callable
 from typing import Any, NoReturn
+from unittest import mock
 
 import pytest
 
@@ -136,6 +149,24 @@ class CountingChoice(str):
         return str.__eq__(self, other)
 
     __hash__ = str.__hash__
+
+
+class CountingValue:
+    """An option value that counts its own comparisons and its own reprs."""
+
+    def __init__(self) -> None:
+        self.comparisons = 0
+        self.reprs = 0
+
+    def __eq__(self, other: object) -> bool:
+        self.comparisons += 1
+        return isinstance(other, CountingValue)
+
+    __hash__ = None  # type: ignore[assignment]
+
+    def __repr__(self) -> str:
+        self.reprs += 1
+        return "<v>"
 
 
 class RecordingSink:
@@ -297,6 +328,33 @@ class TestLongOptionLookup:
         with pytest.raises(ValueError, match="ambiguous option: --ver"):
             parser.parse_args(["--ver"])
 
+    def test_an_ambiguous_prefix_sorts_the_strings_it_fits(self) -> None:
+        comparisons = 0
+
+        class CountingStr(str):
+            def __lt__(self, other: str) -> bool:
+                nonlocal comparisons
+                comparisons += 1
+                return super().__lt__(other)
+
+        def counted(fits: int) -> int:
+            nonlocal comparisons
+            parser = RaisingParser(add_help_option=False)
+            numbers = list(range(fits))
+            random.Random(0).shuffle(numbers)
+            for number in numbers:
+                parser.add_option(CountingStr(f"--name{number:06d}"), action="store_true")
+            comparisons = 0
+            with pytest.raises(ValueError, match="ambiguous option") as caught:
+                parser.parse_args(["--name"])
+            listed = str(caught.value).partition("(")[2].rstrip("?)").split(", ")
+            assert listed == [f"--name{number:06d}" for number in range(fits)]
+            return comparisons
+
+        ratio = counted(1_024) / counted(64)
+
+        assert 20 < ratio < 64, f"16x the matching options cost x{ratio:.1f} comparisons"
+
     def test_an_unknown_option_is_an_error(self) -> None:
         with pytest.raises(ValueError, match="no such option: --nope"):
             self.parser(0).parse_args(["--nope"])
@@ -388,6 +446,74 @@ class TestDefaultsAreBuiltPerParse:
         assert values == {"a": 1, "b": None}
         assert values.ensure_value("b", []) == []
         assert values.ensure_value("a", 5) == 1
+
+
+class TestValuesCompareAndPrintEveryAttribute:
+    """`Values.__eq__` | O(d), O(1) and `Values.__str__`/`__repr__` | O(d):
+    each attribute's value is compared, or shown, once. Counted with values
+    that record their own comparisons and reprs."""
+
+    SIZE = 1_000
+
+    def contents(self, size: int = SIZE) -> dict[str, CountingValue]:
+        return {f"opt{index}": CountingValue() for index in range(size)}
+
+    @pytest.mark.parametrize("wrap", [optparse.Values, dict])
+    def test_equality_compares_each_value_once(
+        self, wrap: Callable[[dict[str, CountingValue]], object]
+    ) -> None:
+        left, right = self.contents(), self.contents()
+
+        assert optparse.Values(left) == wrap(right)
+        assert {value.comparisons for value in left.values()} == {1}
+        assert {value.comparisons for value in right.values()} == {0}
+
+    @pytest.mark.parametrize("wrap", [optparse.Values, dict])
+    def test_different_sizes_are_unequal_without_a_comparison(
+        self, wrap: Callable[[dict[str, CountingValue]], object]
+    ) -> None:
+        left, right = self.contents(), self.contents(self.SIZE - 1)
+
+        assert optparse.Values(left) != wrap(right)
+        assert {value.comparisons for value in (*left.values(), *right.values())} == {0}
+
+    def test_different_contents_are_unequal(self) -> None:
+        values = optparse.Values({"n": 1})
+
+        assert values != optparse.Values({"n": 2})
+        assert values != {"n": 2}
+        assert values != {"m": 1}
+        assert {"n": 1} == values
+        assert values == collections.OrderedDict(n=1)
+
+    def test_any_other_type_is_not_implemented(self) -> None:
+        values = optparse.Values({"n": 1})
+
+        for other in ([("n", 1)], "{'n': 1}", None, argparse.Namespace(n=1)):
+            assert values.__eq__(other) is NotImplemented
+            assert values != other
+        # The other operand then decides
+        assert values.__eq__(mock.ANY) is NotImplemented
+        assert values == mock.ANY
+
+    def test_values_are_unhashable(self) -> None:
+        with pytest.raises(TypeError, match="unhashable type: 'Values'"):
+            hash(optparse.Values())
+
+    @pytest.mark.parametrize("show", [str, repr])
+    def test_the_text_shows_each_value_once(self, show: Callable[[object], str]) -> None:
+        contents = self.contents()
+
+        text = show(optparse.Values(contents))
+
+        assert {value.reprs for value in contents.values()} == {1}
+        assert text.count("<v>") == self.SIZE
+
+    def test_str_is_the_dict_and_repr_adds_the_class_and_address(self) -> None:
+        values = optparse.Values({"n": 1, "name": "x"})
+
+        assert str(values) == "{'n': 1, 'name': 'x'}"
+        assert repr(values) == f"<Values at 0x{id(values):x}: {{'n': 1, 'name': 'x'}}>"
 
 
 class TestChoiceScansItsChoices:
@@ -546,6 +672,53 @@ class TestDeclarationErrors:
             None,
             None,
         )
+
+
+class TestOptionAndErrorText:
+    """`Option.__str__`/`__repr__` and the exceptions' `__str__` | O(1): the
+    option's own strings and one message. `AmbiguousOptionError.__str__` | O(p):
+    every match is in the message."""
+
+    def test_an_option_shows_its_strings_short_ones_first(self) -> None:
+        option = optparse.Option("--file", "-f", "--input", "-i", help="not shown")
+
+        assert str(option) == "-f/-i/--file/--input"
+        assert repr(option) == f"<Option at 0x{id(option):x}: -f/-i/--file/--input>"
+
+    def test_declaration_errors_name_the_option(self) -> None:
+        option = optparse.Option("-f", "--file")
+
+        for error in (optparse.OptionError, optparse.OptionConflictError):
+            assert str(error("bad", option)) == "option -f/--file: bad"
+
+    def test_an_option_without_strings_leaves_the_message_alone(self) -> None:
+        with pytest.raises(optparse.OptionError) as caught:
+            optparse.Option("x")
+
+        assert str(caught.value) == caught.value.msg
+        assert caught.value.msg.startswith("invalid option string 'x'")
+
+    def test_a_value_error_is_its_message(self) -> None:
+        message = "option -n: invalid integer value: 'x'"
+
+        assert str(optparse.OptionValueError(message)) is message
+
+    def test_a_bad_option_error_names_the_argument(self) -> None:
+        assert str(optparse.BadOptionError("--nope")) == "no such option: --nope"
+
+    @pytest.mark.parametrize("matches", [10, 1_000])
+    def test_an_ambiguous_option_error_lists_every_match(self, matches: int) -> None:
+        names = [f"--opt{index:04d}" for index in range(matches)]
+        parser = RaisingParser(add_help_option=False)
+        parser.add_option("--unrelated")
+        for name in names:
+            parser.add_option(name)
+        expected = f"ambiguous option: --opt ({', '.join(names)}?)"
+
+        assert str(optparse.AmbiguousOptionError("--opt", names)) == expected
+        with pytest.raises(ValueError) as caught:
+            parser.parse_args(["--opt"])
+        assert str(caught.value) == expected
 
 
 class TestActions:

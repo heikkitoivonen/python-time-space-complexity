@@ -40,6 +40,7 @@ call `TerminateProcess()` and `interrupt()` is unavailable, there is no resource
 | `Process.terminate()`, `Process.kill()`, `Process.interrupt()` | O(1) | O(1) | Send SIGTERM, SIGKILL or SIGINT and return without waiting; `join()` waits for the exit. `interrupt()` is Python 3.14+ |
 | `Process.close()` | O(1) | O(1) | Raises `ValueError` while the process is alive; afterwards `is_alive()`, `join()`, `exitcode` and `pid` raise it |
 | `Process.name`, `Process.daemon`, `Process.authkey`, `Process.pid`, `Process.ident`, `Process.exitcode`, `Process.sentinel` | O(1) | O(1) | `pid`, `ident` and `exitcode` are `None` until `start()`, and `sentinel` raises `ValueError`; `exitcode` polls the child |
+| `repr(process)`, `Process.__repr__()` | O(ℓ) | O(ℓ) | ℓ = the name's length. Shows the name, pids and status, polling the child as `exitcode` does; not the target or its arguments. Works after `close()` |
 
 ### Contexts and module functions
 
@@ -60,6 +61,7 @@ call `TerminateProcess()` and `interrupt()` is unavailable, there is no resource
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `multiprocessing.Pool(processes=None, initializer=None, initargs=(), maxtasksperchild=None)` | O(p·(s + k)) | O(p) | Starts p workers, by default `os.process_cpu_count()` (`os.cpu_count()` before Python 3.13), and three handler threads |
+| `with pool:`, `Pool.__enter__()` | O(1) | O(1) | Returns the pool; raises `ValueError` once it is closed or terminated |
 | `Pool.map(func, iterable, chunksize=None)`, `Pool.starmap(func, iterable, chunksize=None)` | O(n + b + w) | O(n + b) | Blocks for every result and returns them in input order; an iterable without `len()` is listed first. Items go out in chunks of ⌈n / 4p⌉ by default and `func` is pickled once per chunk, so `chunksize=1` pickles it n times |
 | `Pool.map_async(...)`, `Pool.starmap_async(...)` | O(n) | O(n) | Lists an input without `len()` and allocates a slot per result in the caller, then returns; a handler thread chunks, pickles and sends the items |
 | `Pool.apply(func, args=(), kwds={})` | O(b + w) | O(b) | One task, blocked on until its result is back |
@@ -68,7 +70,10 @@ call `TerminateProcess()` and `interrupt()` is unavailable, there is no resource
 | Iterating an `imap()` or `imap_unordered()` result | O(w) per item | O(n + b) | Results are unpickled and buffered as they arrive, consumed or not, so a slow consumer ends up holding all n; `imap()` also holds any that arrive ahead of their turn |
 | `Pool.close()` | O(1) | O(1) | Refuses new tasks; queued ones still run |
 | `Pool.join()` | O(w + p) | O(1) | Raises `ValueError` unless `close()` or `terminate()` came first |
-| `Pool.terminate()` | O(w + p + q + b) | O(b) | q = tasks still queued, which it discards; kills every worker and waits for it. `with Pool() as pool:` calls this on exit, so work still running is lost, not waited for |
+| `Pool.terminate()`, leaving `with pool:`, `Pool.__exit__(exc_type, exc_val, exc_tb)` | O(w + p + q + b) | O(b) | q = tasks still queued, which it discards; kills every worker and waits for it. Leaving the block is `terminate()`, not `close()` and `join()`, so work still running is lost, not waited for |
+| Dropping the last reference to a pool, `Pool.__del__()` | O(w + p) | O(1) | Kills the workers and waits for them, with a `ResourceWarning` if neither `close()` nor `terminate()` was called. Unfinished tasks keep the pool alive until they are done |
+| `repr(pool)`, `Pool.__repr__()` | O(1) | O(1) | The state and the number of workers |
+| `pickle.dumps(pool)`, `Pool.__reduce__()` | O(1) | O(1) | Raises `NotImplementedError`, as does a task whose function is a bound method of an object holding the pool |
 | `multiprocessing.pool.ThreadPool(processes=None, initializer=None, initargs=())` | O(p) | O(p) | The same API on p threads of this process: tasks and results are passed by reference, so no row above pays b. A thread cannot be killed, so `terminate()` returns while a running task carries on |
 
 ### AsyncResult
@@ -77,6 +82,7 @@ call `TerminateProcess()` and `interrupt()` is unavailable, there is no resource
 |-----------|------|-------|-------|
 | `AsyncResult.get(timeout=None)`, `AsyncResult.wait(timeout=None)` | O(w) | O(1) | The pool's result thread has already unpickled the result; `get(timeout)` raises `multiprocessing.TimeoutError`, which is not the builtin |
 | `AsyncResult.ready()`, `AsyncResult.successful()` | O(1) | O(1) | `successful()` raises `ValueError` until ready |
+| `multiprocessing.pool.AsyncResult[int]`, `AsyncResult.__class_getitem__(item)` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
 | `callback`, `error_callback` of the `_async` methods | O(f) | O(f) | Run in a pool handler thread, normally the one delivering results, before `ready()` turns true, so a slow one holds up every result behind it |
 
 ### Queue, JoinableQueue and SimpleQueue
@@ -94,6 +100,9 @@ call `TerminateProcess()` and `interrupt()` is unavailable, there is no resource
 | `SimpleQueue.put(obj)` | O(b + w) | O(b) | Pickles in the caller, then writes under the writer lock |
 | `SimpleQueue.get()` | O(w + b) | O(b) | |
 | `SimpleQueue.empty()`, `SimpleQueue.close()` | O(1) | O(1) | |
+| `pickle.dumps(queue)`, `Queue.__getstate__()`, `JoinableQueue.__getstate__()`, `SimpleQueue.__getstate__()` | O(1) | O(1) | Raises `RuntimeError` except while a process is being started, so a queue reaches a worker through `Process(args=...)` or a pool's `initargs`, not as a pool task argument. One made by the `fork` context raises it even then, if the child starts by another method |
+| Unpickling a queue in a child, `Queue.__setstate__(state)`, `JoinableQueue.__setstate__(state)`, `SimpleQueue.__setstate__(state)` | O(1) | O(1) | The same pipe and locks, and for a `JoinableQueue` the same count of unfinished tasks. A `Queue` or `JoinableQueue` starts with an empty buffer and no feeder thread: items the parent has yet to write stay in the parent, whose feeder sends them |
+| `multiprocessing.queues.Queue[int]`, `Queue.__class_getitem__(item)`, `multiprocessing.queues.SimpleQueue[int]`, `SimpleQueue.__class_getitem__(item)` | O(1) | O(1) | A `types.GenericAlias` for type annotations. `multiprocessing.Queue` is a method, not the class, so subscripting it raises `TypeError`. `Queue` and `JoinableQueue` have it from Python 3.12 |
 
 ### Pipe and Connection
 
@@ -105,6 +114,8 @@ call `TerminateProcess()` and `interrupt()` is unavailable, there is no resource
 | `Connection.recv_bytes_into(buf, offset=0)` | O(w + b) | O(b) | Too small a buffer raises `BufferTooShort` carrying the message |
 | `Connection.poll(timeout=0.0)` | O(w) | O(1) | Immediate by default |
 | `Connection.fileno()`, `Connection.close()`, `Connection.closed`, `Connection.readable`, `Connection.writable` | O(1) | O(1) | |
+| `with conn:`, `Connection.__enter__()`, `Connection.__exit__(exc_type, exc_value, exc_tb)` | O(1) | O(1) | Returns the connection itself; leaving the block closes it |
+| Dropping the last reference to a connection, `Connection.__del__()` | O(1) | O(1) | Closes it if it is still open, with no `ResourceWarning` |
 
 ### Listener and Client
 
@@ -113,6 +124,7 @@ call `TerminateProcess()` and `interrupt()` is unavailable, there is no resource
 | `multiprocessing.connection.Listener(address=None, family=None, backlog=1, authkey=None)` | O(1) | O(1) | Binds and listens on a socket, or a named pipe on Windows |
 | `Listener.accept()` | O(w) | O(1) | Waits for a client; with an `authkey`, the two sides then run `deliver_challenge()` and `answer_challenge()` |
 | `Listener.close()`, `Listener.address`, `Listener.last_accepted` | O(1) | O(1) | `last_accepted` is `None` until a client connects |
+| `with listener:`, `Listener.__enter__()`, `Listener.__exit__(exc_type, exc_value, exc_tb)` | O(1) | O(1) | Returns the listener itself; leaving the block closes it, but not the connections it accepted |
 | `multiprocessing.connection.Client(address, family=None, authkey=None)` | O(w) | O(1) | Connects and authenticates as `accept()` does; with no `authkey` on either side, nothing is checked |
 | `multiprocessing.connection.wait(object_list, timeout=None)` | O(len(object_list) + w) | O(len(object_list)) | Registers every object on each call and returns a new list of the ready ones, empty after a timeout |
 | `multiprocessing.connection.deliver_challenge(connection, authkey)`, `multiprocessing.connection.answer_challenge(connection, authkey)` | O(w) | O(1) | An HMAC exchange of fixed-size messages; a mismatched key raises `AuthenticationError` on both sides |
@@ -128,6 +140,11 @@ call `TerminateProcess()` and `interrupt()` is unavailable, there is no resource
 | `Semaphore.acquire(block=True, timeout=None)` | O(w) | O(1) | Immediate while the count is above zero |
 | `Semaphore.release()` | O(1) | O(1) | `BoundedSemaphore` raises `ValueError` past its initial value; on macOS it checks only an initial value of 1 |
 | `Semaphore.get_value()` | O(1) | O(1) | Raises `NotImplementedError` on macOS |
+| `with lock:`, `Lock.__enter__()`, `Lock.__exit__(exc_type, exc_val, exc_tb)` | O(w) | O(1) | `acquire()` with no timeout, then `release()`; the same for an `RLock` and both semaphores |
+| `pickle.dumps(lock)`, `Lock.__getstate__()` | O(1) | O(1) | Raises `RuntimeError` when a `Queue` would; so does an `RLock`, a semaphore, a `Condition`, an `Event` or a `Barrier` |
+| Unpickling a lock in a child, `Lock.__setstate__(state)` | O(1) | O(1) | Opens the same operating-system semaphore; the same for an `RLock` and both semaphores. An `RLock` its parent holds is not held by the child |
+| `repr(lock)`, `Lock.__repr__()`, `RLock.__repr__()` | O(ℓ) | O(ℓ) | ℓ = the length of the names shown. If the calling thread took the lock, names the process and, unless its name is `MainThread`, the thread; otherwise says `SomeOtherThread`, `SomeOtherProcess` or, for a free lock, `None`. An `RLock` adds how many times the caller holds it. Does not wait for the lock |
+| `repr(semaphore)`, `Semaphore.__repr__()`, `BoundedSemaphore.__repr__()` | O(1) | O(1) | The count, `unknown` on macOS, without waiting; for a `BoundedSemaphore`, also the initial value |
 
 ### Condition
 
@@ -135,10 +152,13 @@ call `TerminateProcess()` and `interrupt()` is unavailable, there is no resource
 |-----------|------|-------|-------|
 | `multiprocessing.Condition(lock=None)` | O(1) | O(1) | A new `RLock` unless given a lock |
 | `Condition.acquire()`, `Condition.release()` | O(w) | O(1) | The underlying lock's |
+| `with condition:`, `Condition.__enter__()`, `Condition.__exit__(exc_type, exc_val, exc_tb)` | O(w) | O(1) | Acquires the underlying lock with no timeout, then releases it once, even if the block raised |
 | `Condition.wait(timeout=None)` | O(w + d) | O(1) | Releases a lock held d times all the way, waits, and takes it back d times |
 | `Condition.wait_for(predicate, timeout=None)` | O(w + c·(f + d)) | O(f) | c = predicate calls, one before waiting and one per wakeup |
 | `Condition.notify(n=1)` | O(u + t + w) | O(1) | u = sleepers it wakes, t = waits that timed out since the last notify, whose bookkeeping it clears first. It waits for every woken sleeper to acknowledge, so a sleeper killed mid-wait blocks it for good |
 | `Condition.notify_all()` | O(v + t + w) | O(1) | `notify()` for every sleeper |
+| `pickle.dumps(condition)`, `Condition.__getstate__()`, `Condition.__setstate__(state)` | O(1) | O(1) | Pickling raises `RuntimeError` when a `Queue` would. A child given the condition has the same lock and sleepers, so its `notify()` wakes a waiter in the parent |
+| `repr(condition)`, `Condition.__repr__()` | O(ℓ) | O(ℓ) | The underlying lock's `repr()` and the number of sleepers, `unknown` on macOS; does not wait for the lock |
 
 ### Event
 
@@ -148,6 +168,7 @@ call `TerminateProcess()` and `interrupt()` is unavailable, there is no resource
 | `Event.set()` | O(v + t + w) | O(1) | Wakes every waiter through `notify_all()`, killed-sleeper hang included |
 | `Event.clear()`, `Event.is_set()` | O(w) | O(1) | Both take the event's lock |
 | `Event.wait(timeout=None)` | O(w) | O(1) | Immediate once set |
+| `repr(event)`, `Event.__repr__()` | O(w) | O(1) | Shows `set` or `unset`. Calls `is_set()`, so it waits for the event's lock, which a `set()` in progress holds |
 
 ### Barrier
 
@@ -157,19 +178,29 @@ call `TerminateProcess()` and `interrupt()` is unavailable, there is no resource
 | `Barrier.wait(timeout=None)` | O(w + v + f) | O(f) | The last of the parties runs `action`, f, and wakes the others; a timeout that expires breaks the barrier |
 | `Barrier.reset()`, `Barrier.abort()` | O(v + w) | O(1) | Every waiter raises `BrokenBarrierError`; `abort()` leaves the barrier broken, `reset()` does not |
 | `Barrier.parties`, `Barrier.n_waiting`, `Barrier.broken` | O(1) | O(1) | |
+| `pickle.dumps(barrier)` | O(b) | O(b) | b = the pickled `action`. One that cannot be pickled, such as a lambda, fails first; then the barrier's condition raises `RuntimeError` when a `Queue` would |
+| `Barrier.__getstate__()`, `Barrier.__setstate__(state)` | O(1) | O(1) | Hand over the shared count of waiters, so parties in different processes meet at one barrier. `__getstate__()` never raises by itself |
+| `repr(barrier)`, `Barrier.__repr__()` | O(1) | O(1) | `n_waiting` and `parties`, or that the barrier is broken, without waiting |
 
 ### Value and Array
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `multiprocessing.RawValue(typecode_or_type, *args)`, `multiprocessing.Value(typecode_or_type, *args, lock=True)` | O(z) | O(z) | z = the type's size, zeroed and then initialised; `Value()` wraps it with an `RLock`, or returns the raw ctypes object with `lock=False` |
-| `multiprocessing.RawArray(typecode_or_type, size_or_initializer)`, `multiprocessing.Array(typecode_or_type, size_or_initializer, *, lock=True)` | O(z) | O(z) | z = the whole array, zeroed or copied from the sequence. A child given it through `Process()` shares the memory rather than copying it; as a pool task argument, this and every object in this table raises `RuntimeError` |
+| `multiprocessing.RawArray(typecode_or_type, size_or_initializer)`, `multiprocessing.Array(typecode_or_type, size_or_initializer, *, lock=True)` | O(z) | O(z) | z = the whole array, zeroed or copied from the sequence. A child given it through `Process()` shares the memory rather than copying it; as a pool task argument, this and every object in this table raises `RuntimeError`. The rows below take one item's or field's size as constant |
 | `multiprocessing.sharedctypes.synchronized(obj, lock=None, ctx=None)` | O(1) | O(1) | The wrapper `Value()` and `Array()` return, put around an existing ctypes object without copying it; the wrapper class for a `Structure` type is built once, costing its field count |
-| `Value.value` | O(w) | O(1) | Under the wrapper's lock; a `c_char` array's `value` is a new bytes object, O(z) |
-| `Array[i]`, `Array[i] = x` | O(w) | O(1) | Under the lock |
-| `Array[i:j]` | O(w + j − i) | O(j − i) | A new list, or bytes for a `'c'` array and str for a `'u'` array, under the lock |
-| `len(Array)` | O(1) | O(1) | Takes no lock |
-| `Value.get_lock()`, `Value.get_obj()`, `Value.acquire()`, `Value.release()` | O(w) | O(1) | The wrapper's lock and raw object; only `acquire()` waits, and `with value:` holds the lock |
+| `multiprocessing.sharedctypes.copy(obj)` | O(z) | O(z) | A new raw object in shared memory. Takes a raw object, such as `Value.get_obj()` returns; a wrapper raises `TypeError` |
+| `Value.value` | O(w) | O(1) | Under the wrapper's lock; for a `c_char` array it is `Array.value`. A structure's wrapper has the structure's fields instead, each access taking the lock |
+| `Array.value`, `Array.raw` | O(w + z) | O(z) | Under the lock. Only a `'c'` array's wrapper has them: a new bytes object, up to the first null byte for `value` and the whole array for `raw` |
+| `Array[i]`, `Array.__getitem__(i)`, `Array[i] = x`, `Array.__setitem__(i, x)` | O(w) | O(1) | Under the lock |
+| `Array[i:j]`, `Array.__getslice__(i, j)` | O(w + j − i) | O(j − i) | j − i = items the slice selects. A new list, or bytes for a `'c'` array and str for a `'u'` array, taking the lock once. Slicing itself calls `__getitem__()` |
+| `Array[i:j] = values`, `Array.__setslice__(i, j, values)` | O(w + j − i) | O(1) | Takes the lock once, and once more per item read if `values` is an `Array` with the same lock. Raises `ValueError` for a sequence of another length than the slice selects; a value of the wrong type raises `TypeError` with those before it already written. Slice assignment itself calls `__setitem__()` |
+| `for x in Array`, `x in Array` | O(w + z) | O(1) | Calls `__getitem__()` for each item and once more to find the end, taking the lock every time, so another process can write between two items; `in` stops at a match. `Array[:]` takes the lock once |
+| `len(Array)`, `Array.__len__()` | O(1) | O(1) | Takes no lock |
+| `Value.get_lock()`, `Value.get_obj()`, `Value.acquire()`, `Value.release()` | O(w) | O(1) | The wrapper's lock and raw object, and the lock's own methods; only `acquire()` waits. An `Array` has them too |
+| `with value:`, `Value.__enter__()`, `Value.__exit__(exc_type, exc_val, exc_tb)` | O(w) | O(1) | Holds the wrapper's lock for the block; the same for an `Array`. `with value as x` binds what the lock's own `__enter__()` returns, `True` for this module's locks, not the wrapper. With the default `RLock` the block can use the wrapper; with `lock=Lock()`, reading or writing it there deadlocks, so use `get_obj()` |
+| `repr(value)`, `Value.__repr__()` | O(1) | O(1) | Shows the raw object: what a `Value` holds, but only the type and address of an `Array` or a structure. Takes no lock |
+| `pickle.dumps(value)`, `Value.__reduce__()` | O(1) | O(1) | Raises `RuntimeError` when a `Queue` would, as do `copy.copy()` and `copy.deepcopy()`; so does an `Array`. A child is sent the lock and where the memory is, not its contents |
 
 ### SharedMemory
 
@@ -180,15 +211,21 @@ call `TerminateProcess()` and `interrupt()` is unavailable, there is no resource
 | `SharedMemory.name`, `SharedMemory.size` | O(1) | O(1) | |
 | `SharedMemory.close()` | O(1) | O(1) | Unmaps this process's view, leaving the block; raises `BufferError` while a slice of `buf` is still alive |
 | `SharedMemory.unlink()` | O(1) | O(1) | Destroys the block; call it once, from one process |
+| Dropping the last reference to a block, `SharedMemory.__del__()` | O(1) | O(1) | Closes this process's handle, never calling `unlink()`, so the block stays. From 3.14.11 and 3.15.3 a `buf` kept from the object stays usable, holding the memory mapped until it goes; before, it is released with the object |
+| `repr(block)`, `SharedMemory.__repr__()` | O(1) | O(1) | The name and size |
+| `pickle.dumps(block)`, `SharedMemory.__reduce__()` | O(1) | O(1) | The name and size, not the bytes. Unpickling, `copy.copy()` and `copy.deepcopy()` attach to the same block, which must still exist, and track it even where the original passed `track=False` |
 
 ### ShareableList
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `multiprocessing.shared_memory.ShareableList(sequence=None, *, name=None)` | O(z) | O(z) | Packs every item into a new block of z bytes, which grows with the item count and the str and bytes lengths; attaching by `name` is O(e) |
-| `ShareableList[i]`, `ShareableList[i] = x` | O(1) | O(1) | A str or bytes slot costs its size, fixed when the list is built: from 3.14.11 and 3.15.3 the smallest multiple of 8 that holds the item's encoded bytes; before, the next multiple of 8 above its length in characters, which can cut a non-ASCII str short when it is packed. A longer value raises `ValueError`. The list's length is fixed |
-| `len(ShareableList)` | O(1) | O(1) | |
-| `ShareableList.count(value)`, `ShareableList.index(value)` | O(z) | O(1) | Read the items one at a time, `index()` up to the first match |
+| `ShareableList[i]`, `ShareableList.__getitem__(i)`, `ShareableList[i] = x`, `ShareableList.__setitem__(i, x)` | O(y) | O(y) | y = bytes in the item's slot, wherever it is in the list: 8 for a number, bool or `None`. A str or bytes slot's size is fixed when the list is built: from 3.14.11 and 3.15.3 the smallest multiple of 8 that holds the item's encoded bytes; before, the next multiple of 8 above its length in characters, which can cut a non-ASCII str short when it is packed. A longer value raises `ValueError`, a str only once all of it has been encoded. The list's length is fixed |
+| `len(ShareableList)`, `ShareableList.__len__()` | O(1) | O(1) | |
+| `ShareableList.count(value)`, `ShareableList.index(value)`, `value in ShareableList` | O(z) | O(y) | Read the items one at a time, `index()` and `in` up to the first match; y = the largest slot read |
+| `repr(ShareableList)`, `ShareableList.__repr__()` | O(z) | O(z) | Reads every item into a new list |
+| `pickle.dumps(ShareableList)`, `ShareableList.__reduce__()` | O(1) | O(1) | The block's name, no items. Unpickling, `copy.copy()` and `copy.deepcopy()` attach to the same block at O(e), so a write through one shows in the other |
+| `multiprocessing.shared_memory.ShareableList[int]`, `ShareableList.__class_getitem__(item)` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
 | `ShareableList.format` | O(e) | O(e) | A new string of every item's struct format |
 | `ShareableList.shm` | O(1) | O(1) | The `SharedMemory` holding the list |
 
@@ -198,17 +235,25 @@ call `TerminateProcess()` and `interrupt()` is unavailable, there is no resource
 |-----------|------|-------|-------|
 | `multiprocessing.Manager()` | O(k + s + m) | O(k) | Starts a `SyncManager`'s server process and waits for its address |
 | `SyncManager.list()`, `SyncManager.dict()`, `SyncManager.set()`, `SyncManager.Namespace()`, `SyncManager.Value()`, `SyncManager.Array()`, `SyncManager.Queue()`, `SyncManager.JoinableQueue()`, `SyncManager.Lock()`, `SyncManager.RLock()`, `SyncManager.Semaphore()`, `SyncManager.BoundedSemaphore()`, `SyncManager.Condition()`, `SyncManager.Event()`, `SyncManager.Barrier()`, `SyncManager.Pool()` | O(m + b + f) | O(b) | Builds the object in the server, at its constructor's cost f, and returns a proxy; initial contents cross as b bytes. `set()` is Python 3.14+ |
-| Calling a proxy method | O(m + b + f) | O(b) | Every call is a round trip, and a thread's first call also opens its connection. Iterating a list or dict proxy costs a round trip per element; `proxy[:]` on a list and `copy()`, `keys()`, `values()` or `items()` on a dict copy it in one |
+| Calling a proxy method, `proxy[i]`, `len(proxy)`, `x in proxy`, `proxy += items` | O(m + b + f) | O(b) | Every call is a round trip, and a thread's first call also opens its connection. `==` is not a call: two proxies, or a proxy and a list, compare by identity. Each distinct proxy inside a result costs one more round trip. Iterating a list or dict proxy costs a round trip per element; `proxy[:]` on a list and `copy()`, `keys()`, `values()` or `items()` on a dict copy it in one |
+
+### Namespace
+
+| Operation | Time | Space | Notes |
+|-----------|------|-------|-------|
+| `repr(namespace)`, `Namespace.__repr__()` | O(h log h) | O(h) | h = attributes, with names taken as short, shown sorted without those that start with `_`; plus the `repr()` of each value. `str()` of a `Namespace` proxy runs it in the server |
 
 ### BaseManager
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `multiprocessing.managers.BaseManager(address=None, authkey=None, serializer='pickle', ...)` | O(1) | O(1) | Nothing starts until `start()` or `connect()` |
-| `BaseManager.start(initializer=None, initargs=())` | O(k + s + m + b) | O(k + b) | Starts the server process; b = the registry, initializer and arguments, pickled under `spawn` and `forkserver`. A second call raises `ProcessError`; `with manager:` shuts it down on exit |
+| `BaseManager.start(initializer=None, initargs=())` | O(k + s + m + b) | O(k + b) | Starts the server process; b = the registry, initializer and arguments, pickled under `spawn` and `forkserver`. A second call raises `ProcessError` |
 | `BaseManager.connect()` | O(m) | O(1) | Reaches a server another process started; nothing is spawned |
 | `BaseManager.get_server()` | O(1) | O(1) | A server to run in this process with `serve_forever()`; raises `ProcessError` once started |
 | `BaseManager.shutdown()`, `BaseManager.join(timeout=None)` | O(w) | O(1) | `shutdown()` exists only once started |
+| `with manager:`, `BaseManager.__enter__()` | O(k + s + m + b) | O(k + b) | Calls `start()`, or returns at once in O(1) if the manager is already running; raises `ProcessError` once it has shut down |
+| `BaseManager.__exit__(exc_type, exc_val, exc_tb)` | O(w) | O(1) | Calls `shutdown()`, so on a manager that only called `connect()` it raises `AttributeError` and leaves the server running |
 | `BaseManager.register(typeid, callable=None, proxytype=None, ...)` | O(r) | O(r) | A classmethod: the first call on a subclass copies the r registrations it inherits, and later ones are O(1) |
 | `BaseManager.address` | O(1) | O(1) | |
 
@@ -218,6 +263,10 @@ call `TerminateProcess()` and `interrupt()` is unavailable, there is no resource
 |-----------|------|-------|-------|
 | `BaseProxy._callmethod(methodname, args=(), kwds={})` | O(m + b + f) | O(b) | The round trip behind every proxy method |
 | `BaseProxy._getvalue()` | O(m + b) | O(b) | One round trip returning a copy of the referent |
+| `str(proxy)`, `BaseProxy.__str__()` | O(m + b + f) | O(b) | One round trip for the referent's `repr()`, f; if that fails, says so in the text instead of raising |
+| `repr(proxy)`, `BaseProxy.__repr__()` | O(1) | O(1) | The proxy's class, its typeid and its own `id()`, not the referent; no round trip |
+| `copy.deepcopy(proxy)`, `BaseProxy.__deepcopy__(memo)` | O(m + b) | O(b) | `_getvalue()`: a copy of the referent, not another proxy. Raises `RemoteError` where the server cannot pickle the referent, such as a lock or a queue |
+| `pickle.dumps(proxy)`, `BaseProxy.__reduce__()` | O(1) | O(1) | Where the referent is, not its contents; unpickling, or `copy.copy()`, is O(m) and gives another proxy to it, though a pickle does not keep the referent alive. Except while a process is being started the `authkey` is left out, so the unpickling process needs the same `current_process().authkey`. Iterating a dict proxy that was unpickled, or that a child was given, raises `AttributeError`; iterate its `keys()` |
 
 ### SharedMemoryManager
 
@@ -226,7 +275,8 @@ call `TerminateProcess()` and `interrupt()` is unavailable, there is no resource
 | `multiprocessing.managers.SharedMemoryManager(address=None, authkey=None)` | O(1) | O(1) | A `BaseManager`; `start()` costs what it does there |
 | `SharedMemoryManager.SharedMemory(size)` | O(m) | O(z) | Creates the block in the caller and registers it with the server in one round trip |
 | `SharedMemoryManager.ShareableList(sequence)` | O(m + z) | O(z) | The same, for a `ShareableList` |
-| `SharedMemoryManager.shutdown()` | O(g² + w) | O(g) | g = blocks it registered; it unlinks each one and removes its name from the front of a list |
+| `SharedMemoryManager.shutdown()`, leaving `with manager:` | O(g² + w) | O(g) | g = blocks it registered; it unlinks each one and removes its name from the front of a list |
+| Dropping the last reference to a manager, `SharedMemoryManager.__del__()` | O(g² + w) | O(g) | A running manager is shut down as `shutdown()` would, and the blocks it made do not keep it alive |
 
 ### multiprocessing.dummy
 
@@ -553,7 +603,7 @@ if __name__ == "__main__":
 - **Python 3.13+**: `Pool()` defaults to `os.process_cpu_count()` workers; `SharedMemory` takes `track=False`
 - **Python 3.14+**: The default start method on POSIX other than macOS is `forkserver`, not `fork`; `Process.interrupt()`, `Lock.locked()`, `RLock.locked()`, `Semaphore.locked()` and `SyncManager.set()` added
 - **Python 3.14.9+ and 3.15.1+**: The default start method is chosen on first use; on POSIX other than macOS it is `forkserver` only when a temporary file can be created, and `spawn` otherwise
-- **Python 3.14.11+ and 3.15.3+**: A `ShareableList` str or bytes slot is the smallest multiple of 8 holding the item's encoded bytes, so a non-ASCII str is no longer cut short and an item whose length is a multiple of 8 gets no spare 8 bytes
+- **Python 3.14.11+ and 3.15.3+**: A `ShareableList` str or bytes slot is the smallest multiple of 8 holding the item's encoded bytes, so a non-ASCII str is no longer cut short and an item whose length is a multiple of 8 gets no spare 8 bytes; a `buf` kept from a `SharedMemory` stays usable after the object is dropped
 
 ## Related Modules
 

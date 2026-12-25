@@ -20,11 +20,12 @@ outstanding tasks - and prices acquiring the queue's lock and comparing two item
 | `Queue.put_nowait(item)` | O(1) | O(1) | `put(item, block=False)`: raises `Full` instead of waiting |
 | `Queue.get(block=True, timeout=None)` | O(1) | O(1) | Removes the oldest item; waits while the queue is empty |
 | `Queue.get_nowait()` | O(1) | O(1) | `get(block=False)`: raises `Empty` instead of waiting |
-| `Queue.qsize()`, `Queue.empty()`, `Queue.full()` | O(1) | O(1) | A snapshot: another thread can change the queue before the answer is used |
+| `Queue.qsize()`, `Queue.empty()`, `Queue.full()` | O(1) | O(1) | A snapshot: another thread can change the queue before the answer is used. On every class here `len(q)` raises `TypeError` and `if q:` is always true |
 | `Queue.task_done()` | O(1); O(w) for the last item | O(1) | Marks one item from `get()` finished; the call that finishes the last outstanding item wakes every thread in `join()`. Raises `ValueError` when called more often than items were put |
 | `Queue.join()` | O(1) | O(1) | Waits until every item put has had its `task_done()`; returns at once when none is outstanding |
 | `Queue.shutdown(immediate=False)` | O(w) | O(1) | Python 3.13+. Wakes every thread blocked in `put()` or `get()`; later `put()` calls raise `ShutDown`, and `get()` does once the queue is empty |
 | `Queue.shutdown(immediate=True)` | O(n + w) | O(1) | Python 3.13+. Also discards all n items and counts each as done, so `join()` waits only for items already taken; on a `PriorityQueue` that is n heap pops, O(n log n + w) |
+| `queue.Queue[int]`, `Queue.__class_getitem__(item)` | O(1) | O(1) | A `types.GenericAlias` for type annotations; `PriorityQueue` and `LifoQueue` inherit it |
 
 ### PriorityQueue
 
@@ -51,6 +52,8 @@ outstanding tasks - and prices acquiring the queue's lock and comparing two item
 | `SimpleQueue.get(block=True, timeout=None)` | O(1) amortized | O(1) amortized | Removes the oldest item; waits while the queue is empty |
 | `SimpleQueue.get_nowait()` | O(1) amortized | O(1) amortized | `get(block=False)`: raises `Empty` instead of waiting |
 | `SimpleQueue.qsize()`, `SimpleQueue.empty()` | O(1) | O(1) | A snapshot, as for `Queue` |
+| `queue.SimpleQueue[int]`, `SimpleQueue.__class_getitem__(item)` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
+| `sys.getsizeof(simple_queue)`, `SimpleQueue.__sizeof__()` | O(1) | O(1) | Python 3.15+: counts the buffer, which shrinks as items are taken, but not the items. Earlier versions inherit `object`'s, which leaves the buffer out, so the result is the same at any length |
 
 ### Exceptions
 

@@ -60,6 +60,20 @@ Measurement scope:
   `BytesIO` open and closes a file it opened. `closed`, `fileno()`,
   `readable()`, `writable()` and `seekable()` are asserted by value, and
   `mode` and `name` from 3.13; a text mode returns an `io.TextIOWrapper`.
+* `iter(f)` and `f.__enter__()` return the file and raise `ValueError` once
+  it is closed. A subclass counting `readline()` calls sees one per `next()`,
+  plus the one that finds the end. At level 1, `next()` on a file whose first
+  line is 6 bytes takes at most one block plus one read buffer; on one whose
+  first line is about 2,000,000 random bytes, followed by as many again, it
+  takes between 0.9x and 1.2x the line. A `with` block that raises a
+  `KeyError` propagates that same object, and the written stream
+  decompresses; `__exit__()` called on an open writer returns `None` and
+  ends its stream. A write-mode `BZ2File` dropped without `close()` still
+  leaves a complete stream in its `BytesIO`, which stays open; when the
+  finishing write raises `OSError`, the sink sees that one attempt, nothing
+  escapes, and the error reaches
+  `sys.unraisablehook` once from 3.13 and not at all on 3.11 and 3.12
+  outside dev mode and debug builds.
 * `compression.bz2` is asserted to be this module's names from 3.14.
 * Every fenced Python block runs in its own subprocess, and a mutated
   assertion in one of them is asserted to fail.
@@ -88,6 +102,13 @@ Not settled here:
   bytes produce no output - many empty concatenated streams, or
   `writelines()` over many empty items - costs time in the streams or items
   passed over, is not measured, and is outside those bounds.
+* `BZ2File.__del__()` is priced as the `close()` it calls. When an
+  unreferenced file is collected is the interpreter's to decide; the tests
+  drop the last reference and call `gc.collect()`. Freeing the buffers is not
+  priced.
+* `BZ2Compressor` and `BZ2Decompressor` define no dunders beyond
+  construction; their refusal to pickle or copy comes from `object` and is
+  not documented on the page.
 * `BZ2File.raw` is reported by the audit's runtime inspection although the
   class does not have it, and the inherited `readinto1()`, `detach()`,
   `truncate()` and `isatty()` are the `io` base class's; the page documents
@@ -98,6 +119,7 @@ from __future__ import annotations
 
 import bz2
 import functools
+import gc
 import io
 import pathlib
 import random
@@ -107,8 +129,9 @@ import sys
 import textwrap
 import time
 import tracemalloc
+import warnings
 from collections.abc import Callable
-from typing import Any
+from typing import Any, SupportsIndex
 
 import pytest
 
@@ -566,6 +589,162 @@ class TestBZ2File:
         with bz2.open(io.BytesIO(bz2.compress(b"a\nb\n")), "rt", encoding="ascii") as f:
             assert isinstance(f, io.TextIOWrapper)
             assert f.read() == "a\nb\n"
+
+
+class TestBZ2FileProtocols:
+    """`iter(f)` and `BZ2File.__enter__()` | O(1) | O(1): the file itself, or
+    `ValueError` once closed. `next(f)` | O(r + B) | O(r): one `readline()`,
+    so a short first line takes one block and a long one the blocks it spans,
+    plus a read buffer either way. `BZ2File.__exit__()`
+    and `BZ2File.__del__()` | O(B) | O(B): they call `close()`, which ends a
+    written stream."""
+
+    LONG = 2_000_000
+
+    @property
+    def long_line(self) -> bytes:
+        return random_bytes(self.LONG).replace(b"\n", b"")
+
+    def test_iter_and_enter_return_the_file(self) -> None:
+        f = bz2.BZ2File(io.BytesIO(bz2.compress(b"a\n")))
+
+        assert iter(f) is f
+        assert f.__enter__() is f
+
+        f.close()
+        with pytest.raises(ValueError, match="closed file"):
+            iter(f)
+        with pytest.raises(ValueError, match="closed file"):
+            f.__enter__()
+
+    def test_next_calls_readline_once_per_line(self) -> None:
+        calls = 0
+
+        class Counting(bz2.BZ2File):
+            def readline(self, size: SupportsIndex = -1) -> bytes:
+                nonlocal calls
+                calls += 1
+                return super().readline(size)
+
+        with Counting(io.BytesIO(bz2.compress(b"a\nb\nc\n"))) as f:
+            for expected, count in [(b"a\n", 1), (b"b\n", 2), (b"c\n", 3)]:
+                assert next(f) == expected
+                assert calls == count
+            with pytest.raises(StopIteration):
+                next(f)
+            assert calls == 4, "the end is found by one more readline()"
+
+    def test_next_takes_the_blocks_its_line_spans(self) -> None:
+        rest = self.long_line + b"\n" + self.long_line
+        short = CountingBytesIO(bz2.compress(b"short\n" + rest, 1))
+        long = CountingBytesIO(bz2.compress(rest, 1))
+
+        with bz2.BZ2File(short) as f:
+            assert next(f) == b"short\n"
+        with bz2.BZ2File(long) as f:
+            assert next(f) == self.long_line + b"\n"
+
+        assert short.taken <= 110_000 + io.DEFAULT_BUFFER_SIZE, f"took {short.taken} bytes"
+        assert long.taken > 0.9 * len(self.long_line), f"took {long.taken} bytes"
+        assert long.taken < 1.2 * len(self.long_line), f"took {long.taken} bytes"
+
+    def test_exit_closes_and_does_not_suppress(self) -> None:
+        target = io.BytesIO()
+        error = KeyError("raised in the block")
+
+        with pytest.raises(KeyError) as caught, bz2.BZ2File(target, "wb") as f:
+            f.write(b"held in the block\n")
+            raise error
+
+        assert caught.value is error
+        assert f.closed
+        assert bz2.decompress(target.getvalue()) == b"held in the block\n"
+
+        other = io.BytesIO()
+        g = bz2.BZ2File(other, "wb")
+        g.write(b"open")
+        assert g.__exit__(None, None, None) is None
+        assert g.closed
+        assert bz2.decompress(other.getvalue()) == b"open"
+
+    def test_collecting_an_open_writer_ends_its_stream(self) -> None:
+        target = io.BytesIO()
+
+        def write_and_drop() -> None:
+            f = bz2.BZ2File(target, "wb", compresslevel=1)
+            f.write(b"held in the block\n")
+            assert target.getvalue() == b""
+
+        write_and_drop()
+        gc.collect()
+
+        assert bz2.decompress(target.getvalue()) == b"held in the block\n"
+        assert not target.closed
+
+    @pytest.mark.parametrize("in_a_cycle", [False, True])
+    def test_a_cycle_holding_the_file_beneath_can_lose_the_stream(
+        self, in_a_cycle: bool, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        path = tmp_path / "data.bz2"
+        gc.collect()  # earlier tests' finalizers run before the hook is replaced
+        monkeypatch.setattr(sys, "unraisablehook", lambda unraisable: None)
+
+        def write_and_drop() -> None:
+            f = bz2.BZ2File(open(path, "wb"), "wb")  # noqa: SIM115
+            f.write(b"ten bytes.")
+            if in_a_cycle:
+                cycle: list[object] = [f]
+                cycle.append(cycle)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ResourceWarning)
+            enabled = gc.isenabled()
+            gc.disable()  # an early collection would change the order files are finalized in
+            try:
+                write_and_drop()
+                gc.collect()
+            finally:
+                if enabled:
+                    gc.enable()
+
+        if in_a_cycle:
+            assert path.read_bytes() == b""
+        else:
+            assert bz2.decompress(path.read_bytes()) == b"ten bytes."
+
+    def test_an_error_from_the_finalizing_close_is_not_raised(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        attempts = 0
+
+        class FailingSink(io.BytesIO):
+            def write(self, data: Any) -> int:
+                nonlocal attempts
+                if data:
+                    attempts += 1
+                    raise OSError("disk full")
+                return 0
+
+        reported: list[BaseException | None] = []
+        gc.collect()  # earlier tests' finalizers stay out of the count
+        monkeypatch.setattr(sys, "unraisablehook", lambda u: reported.append(u.exc_value))
+
+        def write_and_drop() -> None:
+            f = bz2.BZ2File(FailingSink(), "wb")
+            f.write(b"x")
+
+        write_and_drop()
+        gc.collect()
+
+        # 3.11 and 3.12 drop the error outside dev mode and debug builds; 3.13+ report it.
+        reports = (
+            sys.version_info >= (3, 13) or sys.flags.dev_mode or hasattr(sys, "gettotalrefcount")
+        )
+        assert attempts == 1, "the finalizer did not try to end the stream"
+        assert len(reported) == (1 if reports else 0), reported
+        assert all(
+            isinstance(error, OSError) and str(error) == "disk full" for error in reported
+        ), reported
 
 
 class TestVersionNotes:

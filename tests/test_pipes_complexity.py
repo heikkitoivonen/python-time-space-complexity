@@ -32,6 +32,14 @@ Measurement scope:
   a `'-.'` step and a step before a `'.-'` step.
 * `clone()` gets the debug flag, and a step added to either template after
   the clone changes only that template's command line.
+* `repr()` of a template shows the `(cmd, kind)` pairs in step order, each
+  command as Python's `repr()` of the string and not as `shlex.quote()` gives
+  it. With `os.system()`, `os.popen()`, `tempfile.mkstemp()` and
+  `pipes.quote()` replaced by functions that raise it still succeeds, and with
+  the debug flag on it prints nothing. Over steps of a 3-character command,
+  each 10x from 100 to 10,000 costs between 3x and 40x the time, and each 10x
+  from 1,000 to 100,000 between 5x and 20x the traced peak, where linear gives
+  10x and quadratic 100x. Command length is not varied.
 * Building the command line: with `os.system()` recording, `copy()` over
   100, 1,000 and 10,000 steps of a 256-character command costs more than 30x
   per 10x step, where linear gives 10x and quadratic 100x; at 2,000 and 32,000
@@ -93,9 +101,9 @@ Not settled here:
 * The deprecation in 3.11 and the removal in 3.13 come from the 3.12
   documentation and PEP 594.
 * The page-scoped audit checks no names on 3.13 and later, which have no
-  `pipes`. Run on 3.12 it checks nine names - the module, `Template` and its
-  `append`, `clone`, `copy`, `debug`, `open`, `prepend` and `reset` methods -
-  and reports none missing. Its classification list names
+  `pipes`. Run on 3.12 it checks ten names - the module, `Template` and its
+  `append`, `clone`, `copy`, `debug`, `open`, `prepend`, `reset` and
+  `__repr__` methods - and reports none missing. Its classification list names
   `Template.makepipeline()`, `Template.open_r()` and `Template.open_w()`,
   the helpers `copy()` and `open()` call, the module-level `makepipeline()`
   they call in turn, and the `stepkinds` list; none is on the page, nor are
@@ -342,6 +350,66 @@ class TestTheStepList:
         with contextlib.redirect_stdout(io.StringIO()):
             assert t.makepipeline("a", "b") == "set -x; head <a |\ncat >b"
             assert twin.makepipeline("a", "b") == "set -x; cat <a |\nsort >b"
+
+
+class TestRepr:
+    """`repr(t)`, `Template.__repr__()` | O(n) | O(n): the steps as they were
+    passed in, not the command line `copy()` would run."""
+
+    def test_it_shows_the_steps_and_runs_nothing(
+        self,
+        pipes: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        capfd: pytest.CaptureFixture[str],
+    ) -> None:
+        def refuse(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError(f"called with {args}")
+
+        monkeypatch.setattr(os, "system", refuse)
+        monkeypatch.setattr(os, "popen", refuse)
+        monkeypatch.setattr(tempfile, "mkstemp", refuse)
+        monkeypatch.setattr(pipes, "quote", refuse)
+
+        t = pipes.Template()
+        assert repr(t) == "<Template instance, steps=[]>"
+
+        t.append("sort $IN > $OUT", "ff")
+        t.append("tr 'a' b", "--")
+        t.prepend("wc", "--")
+        t.debug(True)
+
+        assert repr(t) == (
+            "<Template instance, steps="
+            """[('wc', '--'), ('sort $IN > $OUT', 'ff'), ("tr 'a' b", '--')]>"""
+        )
+        assert capfd.readouterr() == ("", "")
+        with pytest.raises(AssertionError, match="called with"):
+            t.copy("a", "b")
+
+    def test_the_peak_grows_linearly_with_the_steps(self, pipes: Any) -> None:
+        peaks = []
+        for steps in (1_000, 10_000, 100_000):
+            t = template(pipes, steps)
+            repr(t)  # warm
+            peaks.append(peak_bytes(lambda t=t: repr(t)))
+
+        ratios = [later / earlier for earlier, later in zip(peaks, peaks[1:], strict=False)]
+        assert all(5 < ratio < 20 for ratio in ratios), (
+            f"10x the steps peaked {[f'x{r:.1f}' for r in ratios]} ({peaks}); linear gives x10"
+        )
+
+    @pytest.mark.timing
+    def test_the_time_grows_linearly_with_the_steps(self, pipes: Any) -> None:
+        durations = []
+        for steps in (100, 1_000, 10_000):
+            t = template(pipes, steps)
+            durations.append(best_ns(lambda t=t: repr(t), repeats=20))
+
+        ratios = [later / earlier for earlier, later in zip(durations, durations[1:], strict=False)]
+        assert all(3 < ratio < 40 for ratio in ratios), (
+            f"10x the steps cost {[f'x{r:.1f}' for r in ratios]} ({durations} ns); "
+            "linear gives x10, quadratic x100"
+        )
 
 
 class Recorder:

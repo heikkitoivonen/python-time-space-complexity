@@ -86,6 +86,7 @@ for the default `'settrace'` backend.
 | `Breakpoint.deleteMe()` | O(k) | O(1) | Leaves `None` at its number: numbers are never reused |
 | `Breakpoint.enable()`, `Breakpoint.disable()` | O(1) | O(1) | A disabled breakpoint is passed over without counting a hit |
 | `Breakpoint.bpformat()`, `Breakpoint.bpprint(out=None)` | O(1) | O(1) | `bpprint()` writes `bpformat()` to `out`, `sys.stdout` by default |
+| `str(bp)`, `Breakpoint.__str__()` | O(1) | O(1) | The number and `file:line` only; `bpformat()` also gives the disposition, condition, ignore count and hits |
 | `Breakpoint.file`, `Breakpoint.line`, `Breakpoint.temporary`, `Breakpoint.cond`, `Breakpoint.funcname`, `Breakpoint.enabled`, `Breakpoint.ignore`, `Breakpoint.hits` | O(1) | O(1) | Plain attributes; `effective()` updates `hits` and `ignore` |
 | `Breakpoint.bpbynumber`, `Breakpoint.bplist` | O(1) | O(1) | The shared registries: a list indexed by number and a dict of lists keyed by `(file, line)` |
 

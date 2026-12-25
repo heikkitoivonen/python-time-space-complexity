@@ -18,6 +18,13 @@ Measurement scope:
   other URLs, so the cache is bounded. A warm split of a 1,000,000
   character URL costs under 5x a 10,000 character one (about 75 ns at both
   sizes on 3.14). `urlparse()` returns a new, equal result on every call.
+  A different `scheme`, or `missing_as_none=True`, is a cache entry of its own.
+* `missing_as_none` and `keep_empty` are parameters from 3.15 and raise
+  `TypeError` before it. Passing them leaves the space linear, by the same
+  probe as below. The default of `scheme` is `''` before 3.15 and `None` from
+  it, which only `missing_as_none=True` tells apart. The page names the
+  positional parameters as the official documentation does (`urlstring`,
+  `parts`); the source calls them `url` and `components`.
 * Linear space, one probe per row: the traced peak grows more than 20x from
   10,000 to 1,000,000 characters for `urlsplit` (cache cleared), `urlparse`,
   `urlunsplit`, `urlunparse`, `urljoin`, `urldefrag`, `unwrap`, the six quote
@@ -29,6 +36,17 @@ Measurement scope:
 * `hostname`, `port`, `username` and `password` are properties, and each
   access allocates more than 20x as much for a 1,000,000 character `netloc` as
   for a 10,000 character one.
+* The result types' methods, on all six types: `_replace()`,
+  `copy.replace()` and `__replace__()` (3.13+) return a new result holding
+  the very objects of the fields not replaced, and replacing the last field
+  beside a 1,000,000-character one peaks under 64 KB. `copy.copy()` and
+  `copy.deepcopy()` return the result itself from 3.15 and a new result with
+  the same field objects before it. `__getnewargs__()` is a plain tuple of
+  the same objects, and is what `__reduce_ex__(2)` hands `pickle`. From 3.15
+  `__getstate__()` is `None` after a default parse and one flag after
+  `missing_as_none=True`; on 3.15.0 to 3.15.3 it and `pickle.dumps()` at every
+  protocol raise `TypeError` for a result built directly, or unpickled
+  after a default parse. `repr()` is measured with the linear-space probe above.
 * Per-field cost: ten 1,000-character fields against a thousand 10-character
   ones, about 1.6x the characters, cost `urlencode` over 5x more (x27
   measured); the thousand-field query is the shorter string and costs
@@ -44,6 +62,18 @@ Measurement scope:
   than 50x one decoding to 1,000, percent- and base64-encoded, and the
   response is a
   `BytesIO` already holding the decoded body.
+* `addinfourl` and `HTTPError` over one stream: `read` is found on the
+  stream, not on any class of the wrapper; `iter()` returns a new generator
+  and leaves the stream where it was; `next()` on the wrapper raises
+  `TypeError`; leaving a `with` block closes the stream at offset 0, whether
+  or not the block raises, and entering again raises `ValueError`. A loopback
+  server shows that an `http:` URL gives an `HTTPResponse`, its own iterator.
+  Closing an `ftp:` response reads one reply on a stand-in `ftplib.FTP`.
+  `str()` and `repr()` of the errors are asserted by output, and with the
+  linear-space probe over the reason, which the constructor of `HTTPError`
+  copies from 3.14 and does not before it: under 64 KB for 1,000,000
+  characters. The `repr()` of the wrapped stream is priced at O(1), so a
+  stream with a long file name is not measured.
 * `urlretrieve()` of a 4 MB `file:` URL to a named file peaks under 512 KB
   and calls `reporthook` 513 times with the same block size, one call per
   block plus one before the first. A `file:` URL with no filename returns the
@@ -57,7 +87,9 @@ Measurement scope:
 * `build_opener()` registration counts comparisons and displaced list
   entries at 128 and 2,048 handlers: equal and ascending priorities displace
   nothing, descending ones displace h(h - 1) entries, so the worst case is
-  quadratic. `OpenerDirector.open()` calls each of 10 or 100 registered
+  quadratic. Adding a handler to 1,000 makes at most 30
+  `BaseHandler.__lt__` calls over the two lists it joins.
+  `OpenerDirector.open()` calls each of 10 or 100 registered
   request processors exactly once, and `error()` each of 10 or 100
   `http_error_418` handlers once before the default.
 * Round trips, through the in-process handler: a redirect to a new URL each
@@ -113,12 +145,17 @@ Measurement scope:
   which is what separates longest-match from "Allow wins". `read()` is
   exercised through a `file:` URL, and through the in-process peer a 401 or
   403 answer disallows everything and a 404 allows everything.
-  `site_maps()` returns the same list object each time.
+  `site_maps()` returns the same list object each time. `str()` renders
+  each rule once at 10 and 1,000 rules, in as many groups, in groups that all
+  name one agent, and in one group, and its peak grows more than 20x from a
+  10,000 to a 1,000,000 character rule path.
 * On 3.11 to 3.13, `URLopener` warns on construction and calls `getproxies()`
   with no mapping, `open()` returns a stream over an unread local file,
   `retrieve()` returns a local file's own path,
   `open_unknown()` raises `OSError`, and `FancyURLopener.prompt_user_passwd()`
-  returns what `input()` and `getpass()` supplied. Both classes are asserted
+  returns what `input()` and `getpass()` supplied. Dropping either opener
+  unlinks the 3 or 30 temporary files its own `retrieve()` left and no other
+  opener's. Both classes are asserted
   absent from 3.14.
 * `urlopen()` is asserted to take `cafile` before 3.13 and not from it.
 * Every fenced Python block runs in its own subprocess, and a mutated
@@ -160,19 +197,26 @@ from __future__ import annotations
 import base64
 import bisect
 import builtins
+import copy
+import ftplib
+import gc
 import getpass
 import http.client
 import http.cookiejar
+import http.server
 import inspect
 import io
 import os
 import pathlib
+import pickle
 import re
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 import tracemalloc
+import types
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -180,7 +224,7 @@ import urllib.response
 import urllib.robotparser
 from collections.abc import Callable, Iterator
 from functools import partial
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -340,6 +384,17 @@ class TestUrlsplitIsCached:
 
         assert urllib.parse.urlsplit(self.URL) is not first
 
+    def test_other_arguments_are_another_entry(self) -> None:
+        calls: list[dict[str, Any]] = [{}, {"scheme": "http"}]
+        if sys.version_info >= (3, 15):
+            calls.append({"missing_as_none": True})
+        urlsplit: Any = urllib.parse.urlsplit
+        results = [urlsplit(self.URL, **kwargs) for kwargs in calls]
+
+        assert len({id(result) for result in results}) == len(calls)
+        for kwargs, result in zip(calls, results, strict=True):
+            assert urlsplit(self.URL, **kwargs) is result
+
     def test_urlparse_builds_a_new_result(self) -> None:
         assert urllib.parse.urlparse(self.URL) is not urllib.parse.urlparse(self.URL)
         assert urllib.parse.urlparse(self.URL) == urllib.parse.urlparse(self.URL)
@@ -353,6 +408,55 @@ class TestUrlsplitIsCached:
         ratio = durations[1] / durations[0]
 
         assert ratio < 5, f"a cache hit must not scan the URL: {durations}, ratio={ratio}"
+
+
+class TestEmptyComponentParameters:
+    """`missing_as_none` on the parsing functions and `keep_empty` on the
+    building ones are Python 3.15+, and leave the bounds as they are."""
+
+    CASES: dict[str, tuple[str, Callable[[int], Any]]] = {
+        "urlsplit": ("missing_as_none", lambda size: "http://h/" + "p" * size + "?"),
+        "urlparse": ("missing_as_none", lambda size: "http://h/" + "p" * size + "?"),
+        "urldefrag": ("missing_as_none", lambda size: "http://h/" + "p" * size + "#"),
+        "urlunsplit": ("keep_empty", lambda size: ("http", "h", "/" + "p" * size, "", None)),
+        "urlunparse": ("keep_empty", lambda size: ("http", "h", "/" + "p" * size, None, "", None)),
+    }
+
+    @pytest.mark.parametrize("name", sorted(CASES))
+    def test_the_parameter_arrived_in_315(self, name: str) -> None:
+        parameter, make = self.CASES[name]
+        func = getattr(urllib.parse, name)
+        parameters = inspect.signature(func).parameters
+        assert (parameter in parameters) is (sys.version_info >= (3, 15))
+        if "scheme" in parameters:
+            assert parameters["scheme"].default == (None if sys.version_info >= (3, 15) else "")
+        if sys.version_info < (3, 15):
+            with pytest.raises(TypeError, match=parameter):
+                func(make(1), **{parameter: True})
+            return
+
+        assert parameters[parameter].kind is inspect.Parameter.KEYWORD_ONLY
+        if parameter == "missing_as_none":
+            assert parameters[parameter].default is False
+        assert_linear_space(lambda size: partial(func, make(size), **{parameter: True}), name)
+
+    @pytest.mark.skipif(
+        sys.version_info < (3, 15), reason="version: the parameters are Python 3.15+"
+    )
+    def test_an_empty_component_survives_the_round_trip(self) -> None:
+        parse: Any = urllib.parse
+        for split, build in (
+            (parse.urlsplit, parse.urlunsplit),
+            (parse.urlparse, parse.urlunparse),
+        ):
+            kept = split("//h/p?", missing_as_none=True)
+            assert (kept.scheme, kept.query, kept.fragment) == (None, "", None)
+            assert build(kept) == build(tuple(kept), keep_empty=True) == "//h/p?"
+            assert build(split("//h/p?")) == build(kept, keep_empty=False) == "//h/p"
+            assert split("//h/p?") == split("//h/p?", scheme="")
+            assert split("//h/p?", scheme="", missing_as_none=True).scheme == ""
+        assert parse.urldefrag("//h/p", missing_as_none=True).fragment is None
+        assert parse.urldefrag("//h/p").fragment == ""
 
 
 class TestParsingIsLinear:
@@ -561,6 +665,134 @@ class TestResultTypesAreNamedTuples:
         assert isinstance(result, urllib.parse.DefragResult)
         assert tuple(result) == ("https://example.com/p", "f")
         assert isinstance(urllib.parse.urldefrag(b"https://x/#f"), urllib.parse.DefragResultBytes)
+
+
+RESULT_TYPES: dict[str, tuple[str, ...]] = {
+    "SplitResult": ("https", "h", "/p", "q=1", "f"),
+    "ParseResult": ("https", "h", "/p", "v", "q=1", "f"),
+    "DefragResult": ("https://h/p", "f"),
+}
+
+
+def built_result(name: str, size: int = 1) -> Any:
+    """One of the six result types, built directly, its first field `size` long."""
+    fields = ("h" * size, *RESULT_TYPES[name.removesuffix("Bytes")][1:])
+    raw = tuple(field.encode() for field in fields) if name.endswith("Bytes") else fields
+    return getattr(urllib.parse, name)(*raw)
+
+
+def parsed_results(**kwargs: Any) -> dict[str, Any]:
+    """The six result types as the parsing functions return them."""
+    parsers: dict[str, Any] = {
+        "SplitResult": urllib.parse.urlsplit,
+        "ParseResult": urllib.parse.urlparse,
+        "DefragResult": urllib.parse.urldefrag,
+    }
+    url = "https://h/p;v?q=1#f"
+    results = {name: parse(url, **kwargs) for name, parse in parsers.items()}
+    results |= {f"{name}Bytes": parse(url.encode(), **kwargs) for name, parse in parsers.items()}
+    assert all(type(result).__name__ == name for name, result in results.items())
+    return results
+
+
+@pytest.mark.parametrize("name", [*RESULT_TYPES, *(f"{name}Bytes" for name in RESULT_TYPES)])
+class TestResultTypeProtocols:
+    """`repr`, `_replace`/`__replace__`, copying, `__getnewargs__` and
+    `__getstate__` rows, on each of the six result types. Sharing a field is
+    asserted by identity, so O(1) needs no measurement."""
+
+    def test_repr_shows_every_field_in_full(self, name: str) -> None:
+        result = built_result(name)
+        pairs = zip(result._fields, result, strict=True)
+
+        assert repr(result) == f"{name}({', '.join(f'{key}={value!r}' for key, value in pairs)})"
+        results = {size: built_result(name, size) for size in (SMALL, LARGE)}
+        assert_linear_space(lambda size: results[size].__repr__, f"{name}.__repr__")
+
+    def test_replace_shares_the_fields_it_is_not_given(self, name: str) -> None:
+        result = built_result(name, LARGE)
+        new = result[0][:3]
+        first = result._fields[0]
+        replaced = [result._replace(**{first: new})]
+        assert hasattr(result, "__replace__") is hasattr(copy, "replace")
+        assert hasattr(copy, "replace") is (sys.version_info >= (3, 13))
+        if sys.version_info >= (3, 13):
+            replaced += [copy.replace(result, **{first: new}), result.__replace__(**{first: new})]
+
+        for other in replaced:
+            assert type(other) is type(result) and other is not result
+            assert other[0] is new
+            assert all(a is b for a, b in zip(other[1:], result[1:], strict=True))
+
+    def test_replacing_a_late_field_shares_the_long_one(self, name: str) -> None:
+        """With every other field short, the 1,000,000-character one would show
+        a copy; the peak stays under 64 KB."""
+        result = built_result(name, LARGE)
+        fragment = result[0][:3]
+        call = partial(result._replace, fragment=fragment)
+
+        replaced = call()
+        assert replaced[0] is result[0] and replaced[-1] is fragment
+        assert peak_bytes(call) < 65_536
+
+    def test_a_copy_shares_every_field(self, name: str) -> None:
+        for result in (built_result(name), parsed_results()[name]):
+            for duplicate in (copy.copy(result), copy.deepcopy(result)):
+                assert type(duplicate) is type(result) and duplicate == result
+                assert all(a is b for a, b in zip(duplicate, result, strict=True))
+                assert (duplicate is result) is (sys.version_info >= (3, 15))
+        for method in ("__copy__", "__deepcopy__"):
+            assert hasattr(result, method) is (sys.version_info >= (3, 15))
+
+    def test_getnewargs_is_the_plain_tuple_pickle_rebuilds_from(self, name: str) -> None:
+        result = parsed_results()[name]
+        fields = result.__getnewargs__()
+
+        assert type(fields) is tuple
+        assert all(a is b for a, b in zip(fields, result, strict=True))
+        assert result.__reduce_ex__(2)[1] == (type(result), *fields)
+        assert result.__reduce_ex__(2)[2] is None
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            rebuilt = pickle.loads(pickle.dumps(result, protocol))
+            assert type(rebuilt) is type(result) and rebuilt == result
+
+    def test_getstate_holds_only_the_missing_as_none_setting(self, name: str) -> None:
+        cls = getattr(urllib.parse, name)
+        assert (cls.__getstate__ is object.__getstate__) is (sys.version_info < (3, 15))
+        if sys.version_info < (3, 15):
+            return
+
+        assert parsed_results()[name].__getstate__() is None
+        kept = parsed_results(missing_as_none=True)[name]
+        slots, state = kept.__getstate__()
+        assert slots is None and state == {"_keep_empty": True}
+        restored = pickle.loads(pickle.dumps(kept))
+        assert restored.__getstate__() == (slots, state)
+
+    @pytest.mark.skipif(
+        not (3, 15) <= sys.version_info[:3] <= (3, 15, 3),
+        reason="the refusal is documented for 3.15.0 to 3.15.3",
+    )
+    def test_a_result_that_was_not_parsed_cannot_be_pickled(self, name: str) -> None:
+        unpickled = pickle.loads(pickle.dumps(parsed_results()[name]))
+        for result in (built_result(name), unpickled):
+            with pytest.raises(TypeError, match="not subscriptable"):
+                result.__getstate__()
+            for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+                with pytest.raises(TypeError, match="not subscriptable"):
+                    pickle.dumps(result, protocol)
+
+
+@pytest.mark.parametrize(
+    "name", ["SplitResult", "SplitResultBytes", "ParseResult", "ParseResultBytes"]
+)
+def test_subscripting_a_result_type_makes_an_alias(name: str) -> None:
+    """`SplitResult[str]` | O(1) | O(1)."""
+    cls = getattr(urllib.parse, name)
+
+    for alias in (cls[str], cls.__class_getitem__(str)):
+        assert type(alias) is types.GenericAlias
+        assert alias.__origin__ is cls and alias.__args__ == (str,)
 
 
 @pytest.fixture
@@ -919,6 +1151,12 @@ class TestOpenerDispatch:
 class TestHandlerHooks:
     """The protocol, processing and base handler rows."""
 
+    @staticmethod
+    def _handler(order: int) -> Any:
+        """A handler with one hook, so a director registers it."""
+        hooks = {"handler_order": order, "http_request": lambda self, req: req}
+        return type("Hook", (urllib.request.BaseHandler,), hooks)()
+
     def test_add_parent_and_close(self) -> None:
         handler = urllib.request.BaseHandler()
         director = urllib.request.OpenerDirector()
@@ -927,6 +1165,36 @@ class TestHandlerHooks:
 
         assert handler.parent is director  # type: ignore[attr-defined]
         assert handler.close() is None
+
+    def test_handlers_compare_by_handler_order(self) -> None:
+        early, late = self._handler(100), self._handler(900)
+
+        assert early < late and not late < early
+        assert not early < early
+        assert late.__lt__(object()) is True
+
+    def test_adding_a_handler_bisects_with_lt(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Registering one more handler on 1,000 makes at most 30 comparisons,
+        over the two lists it joins, and lands by `handler_order`."""
+
+        director = urllib.request.OpenerDirector()
+        for order in range(2_000, 3_000):
+            director.add_handler(self._handler(order))
+        calls: list[Any] = []
+        original = urllib.request.BaseHandler.__lt__
+
+        def counting(self: Any, other: Any) -> bool:
+            calls.append(other)
+            return original(self, other)
+
+        monkeypatch.setattr(urllib.request.BaseHandler, "__lt__", counting)
+        added = self._handler(2_500)
+        director.add_handler(added)
+
+        assert 2 <= len(calls) <= 30
+        registered: Any = director
+        for handlers in (registered.handlers, registered.process_request["http"]):
+            assert handlers.index(added) == 501
 
     def test_an_unknown_scheme_raises_url_error(self) -> None:
         opener = urllib.request.build_opener()
@@ -1307,6 +1575,180 @@ class TestErrorsCarryTheirResponse:
         assert urllib.error.URLError(reason).reason is reason
         assert urllib.error.ContentTooShortError("short", content).content is content
 
+    def test_str_shows_the_reason_and_the_code(self) -> None:
+        URLError, HTTPError = urllib.error.URLError, urllib.error.HTTPError
+        error = HTTPError("https://h/secret", 404, "Not Found", headers(), io.BytesIO(b"body"))
+
+        assert str(error) == "HTTP Error 404: Not Found"
+        assert repr(error) == "<HTTPError 404: 'Not Found'>"
+        assert str(URLError(OSError("refused"))) == "<urlopen error refused>"
+        assert (
+            str(urllib.error.ContentTooShortError("short", ("", headers())))
+            == "<urlopen error short>"
+        )
+        assert error.fp is not None and error.fp.tell() == 0
+
+    @pytest.mark.parametrize("show", [str, repr])
+    def test_showing_an_error_costs_its_reason(self, show: Callable[[Any], str]) -> None:
+        def http_error(size: int) -> Any:
+            return urllib.error.HTTPError("http://h/", 404, "r" * size, headers(), None)
+
+        assert_linear_space(lambda size: partial(show, http_error(size)), f"{show}(HTTPError)")
+        assert_linear_space(
+            lambda size: partial(show, urllib.error.URLError("r" * size)), f"{show}(URLError)"
+        )
+
+    def test_building_an_http_error_copies_its_reason_from_314(self) -> None:
+        def build(size: int) -> Callable[[], Any]:
+            reason = "r" * size
+            return lambda: urllib.error.HTTPError("http://h/", 404, reason, headers(), None)
+
+        if sys.version_info >= (3, 14):
+            assert_linear_space(build, "HTTPError()")
+        else:
+            build(LARGE)()
+            assert peak_bytes(build(LARGE)) < 65_536
+
+    def test_an_http_error_inherits_the_response_protocol(self) -> None:
+        for name in ("__iter__", "__enter__", "__exit__", "__getattr__"):
+            inherited = getattr(urllib.response.addinfourl, name)
+            assert getattr(urllib.error.HTTPError, name) is inherited
+
+
+class TestResponseProtocol:
+    """`addinfourl` attribute, iteration and `with` rows, on `addinfourl`
+    itself and on the `HTTPError` that inherits them, and its `repr` row."""
+
+    LINES = b"first\nsecond\nthird\n"
+
+    @pytest.fixture(params=["addinfourl", "HTTPError"])
+    def wrap(self, request: pytest.FixtureRequest) -> Callable[[Any], Any]:
+        if request.param == "addinfourl":
+            return lambda fp: urllib.response.addinfourl(fp, headers(), "http://h/", 200)
+        return lambda fp: urllib.error.HTTPError("http://h/", 404, "Not Found", headers(), fp)
+
+    def test_other_attributes_come_from_the_stream(self, wrap: Callable[[Any], Any]) -> None:
+        stream = SocketLikeStream(self.LINES)
+        response = wrap(stream)
+
+        assert not any("read" in vars(cls) for cls in type(response).__mro__)
+        assert response.offset == 0
+        assert response.read(5) == b"first"
+        assert response.offset == stream.offset == 5
+        with pytest.raises(AttributeError):
+            response.no_such_attribute  # noqa: B018
+
+    def test_iter_is_a_new_generator_from_the_current_position(
+        self, wrap: Callable[[Any], Any]
+    ) -> None:
+        stream = io.BytesIO(self.LINES)
+        response = wrap(stream)
+        stream.readline()
+        first, second = iter(response), iter(response)
+
+        assert isinstance(first, types.GeneratorType) and first is not second
+        assert stream.tell() == len(b"first\n")
+        assert next(first) == b"second\n"
+        assert next(second) == b"third\n"
+        with pytest.raises(TypeError, match="not an iterator"):
+            next(response)
+
+    @pytest.mark.parametrize("raises", [False, True])
+    def test_leaving_the_block_closes_without_reading(
+        self, wrap: Callable[[Any], Any], raises: bool
+    ) -> None:
+        stream = SocketLikeStream(self.LINES)
+        response = wrap(stream)
+
+        try:
+            with response as entered:
+                assert entered is response
+                assert not stream.closed
+                if raises:
+                    raise LookupError
+        except LookupError:
+            assert raises
+        else:
+            assert not raises
+        assert stream.closed and stream.offset == 0
+        with pytest.raises(ValueError, match="closed file"):
+            response.__enter__()
+
+    def test_repr_shows_the_stream(self) -> None:
+        stream = SocketLikeStream(self.LINES)
+        response: Any = urllib.response.addinfourl(
+            cast("Any", stream), headers(), "http://h/secret", 299
+        )
+        shown = repr(response)
+
+        assert repr(stream) in shown and str(id(response)) in shown
+        assert shown == f"<addinfourl at {id(response)} whose fp = {stream!r}>"
+        assert stream.offset == 0
+
+    def test_an_http_url_returns_its_own_iterator(self) -> None:
+        """A loopback server, because the claim is about the class `HTTPHandler`
+        returns."""
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"first\nsecond\n")
+
+            def log_message(self, format: str, *args: Any) -> None:
+                pass
+
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with http.server.HTTPServer(("127.0.0.1", 0), Handler) as server:
+            server.timeout = 30
+            thread = threading.Thread(target=server.handle_request)
+            thread.start()
+            try:
+                url = f"http://127.0.0.1:{server.server_port}/"
+                with opener.open(url, timeout=30) as response:
+                    assert type(response) is http.client.HTTPResponse
+                    assert iter(response) is response
+                    assert next(response) == b"first\n"
+            finally:
+                thread.join()
+
+    def test_closing_an_ftp_response_reads_the_final_reply(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A stand-in for `ftplib.FTP` records the replies read."""
+        replies: list[str] = []
+        lines = self.LINES
+
+        class DataConnection:
+            def makefile(self, mode: str) -> io.BytesIO:
+                return io.BytesIO(lines)
+
+            def close(self) -> None:
+                pass
+
+        class FakeFTP:
+            def connect(self, *args: Any) -> None: ...
+            def login(self, *args: Any) -> None: ...
+            def cwd(self, *args: Any) -> None: ...
+            def voidcmd(self, *args: Any) -> None: ...
+            def close(self) -> None: ...
+
+            def ntransfercmd(self, command: str) -> tuple[Any, int]:
+                return DataConnection(), len(lines)
+
+            def voidresp(self) -> None:
+                replies.append("final")
+
+        monkeypatch.setattr(ftplib, "FTP", FakeFTP)
+        opener = urllib.request.OpenerDirector()
+        opener.add_handler(urllib.request.FTPHandler())
+
+        with opener.open("ftp://127.0.0.1/file.txt") as response:
+            assert type(response) is urllib.response.addinfourl
+            assert response.read(5) == b"first"
+            assert replies == []
+        assert replies == ["final"]
+
 
 class TestResponseWrappersAddNoBuffering:
     """`urllib.response.*`: attributes over an already-open stream."""
@@ -1329,6 +1771,12 @@ class TestResponseWrappersAddNoBuffering:
             wrapped.status,
         )
         assert wrapped.read() == b"body"
+
+    def test_addinfourl_derives_from_two_of_the_three(self) -> None:
+        bases = urllib.response.addinfourl.__mro__
+
+        assert urllib.response.addbase in bases and urllib.response.addinfo in bases
+        assert urllib.response.addclosehook not in bases
 
     def test_the_bases_wrap_the_same_stream(self) -> None:
         stream = io.BytesIO(b"body")
@@ -1404,6 +1852,64 @@ class TestRobotFileParser:
         assert parser.site_maps() == ["https://example.com/a.xml"]
         assert parser.site_maps() is parser.site_maps()
         assert empty.site_maps() is None
+
+    def test_str_renders_the_groups_on_every_call(self) -> None:
+        robots = self._parser(
+            [
+                "# a comment",
+                "User-agent: mybot",
+                "Crawl-delay: 5",
+                "Request-rate: 1/10",
+                "Disallow: /private  # why",
+                "",
+                "User-agent: *",
+                "Allow: /open",
+                "Sitemap: https://example.com/sitemap.xml",
+            ]
+        )
+
+        assert str(robots) == (
+            "User-agent: mybot\nCrawl-delay: 5\nRequest-rate: 1/10\nDisallow: /private\n\n"
+            "User-agent: *\nAllow: /open"
+        )
+        assert str(robots) is not str(robots)
+        assert str(urllib.robotparser.RobotFileParser()) == ""
+
+    @pytest.mark.parametrize("groups", [10, 1_000])
+    @pytest.mark.parametrize("shape", ["agents", "one agent", "rules"])
+    def test_str_renders_each_rule_once(
+        self, monkeypatch: pytest.MonkeyPatch, groups: int, shape: str
+    ) -> None:
+        """Merging the groups of one agent does not repeat rules in the text."""
+        lines: list[str] = ["User-agent: mybot"] if shape == "rules" else []
+        for index in range(groups):
+            if shape != "rules":
+                lines.append(
+                    f"User-agent: bot{index}" if shape == "agents" else "User-agent: mybot"
+                )
+            lines.append(f"Disallow: /{index}")
+        robots = self._parser(lines)
+        rendered: list[Any] = []
+        rule: Any = vars(urllib.robotparser)["RuleLine"]
+        original = rule.__str__
+
+        def counting(self: Any) -> str:
+            rendered.append(self)
+            return original(self)
+
+        monkeypatch.setattr(rule, "__str__", counting)
+        text = str(robots)
+
+        assert len(rendered) == groups
+        assert [line for line in text.splitlines() if line] == lines
+
+    def test_str_allocates_with_the_rule_text(self) -> None:
+        robots = {
+            size: self._parser(["User-agent: mybot", "Disallow: /" + "p" * size])
+            for size in (SMALL, LARGE)
+        }
+
+        assert_linear_space(lambda size: robots[size].__str__, "RobotFileParser.__str__")
 
     def test_delay_and_rate_come_from_the_group(self) -> None:
         parser = self._parser(
@@ -1669,6 +2175,36 @@ class TestLegacyOpeners:
         )
 
         assert os.path.samefile(local, source)
+
+    @pytest.mark.parametrize("kind", ["URLopener", "FancyURLopener"])
+    @pytest.mark.parametrize("count", [3, 30])
+    def test_dropping_an_opener_deletes_its_temporary_files(
+        self, monkeypatch: pytest.MonkeyPatch, kind: str, count: int
+    ) -> None:
+        unlinked: list[str] = []
+        unlink = os.unlink
+
+        def counting(path: str) -> None:
+            unlinked.append(path)
+            unlink(path)
+
+        def answer(self: Any, fullurl: str, data: Any = None) -> Any:
+            return urllib.response.addinfourl(io.BytesIO(b"body"), headers(), fullurl)
+
+        monkeypatch.setattr(os, "unlink", counting)
+        monkeypatch.setattr(getattr(urllib.request, "URLopener"), "open", answer)  # noqa: B009
+        opener, other = self._opener(kind, proxies={}), self._opener(kind, proxies={})
+        paths = [opener.retrieve(f"http://h/{index}")[0] for index in range(count)]
+        kept = other.retrieve("http://h/kept")[0]
+        assert all(os.path.exists(path) for path in (*paths, kept))
+
+        del opener
+        gc.collect()
+
+        assert sorted(unlinked) == sorted(paths)
+        assert not any(os.path.exists(path) for path in paths) and os.path.exists(kept)
+        other.__del__()
+        assert not os.path.exists(kept)
 
     def test_open_returns_a_stream_and_open_unknown_raises(self, tmp_path: pathlib.Path) -> None:
         source = tmp_path / "source.txt"

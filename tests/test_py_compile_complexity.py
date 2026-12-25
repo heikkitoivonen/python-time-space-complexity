@@ -37,6 +37,19 @@ Measurement scope:
   a TIMESTAMP module serves the old value and a CHECKED_HASH module the new
   one. After an edit that changes the size, an UNCHECKED_HASH module still
   serves the old value.
+* `str(error)` is the `.msg` object, for exceptions whose text is 10 and
+  1,000,000 characters long, and `traceback.format_exception_only` runs once,
+  while a `SyntaxError` is wrapped, and not again for two `str()` calls. It
+  runs once with a `msg` argument too, whose object `str()` then returns; an
+  empty `msg` leaves the default. The default text of a compiled `SyntaxError`
+  holds the file, the source line and the caret; that of an
+  `IndentationError` or a `ValueError` is `Sorry: `, the type's name and the
+  exception's own text.
+* A `PyCompileError` pickles at every protocol, and loading each pickle raises
+  `AttributeError`, as `copy.copy` and `copy.deepcopy` do: the constructor is
+  handed the message where it expects the exception type.
+* The eight dunders `PycInvalidationMode` takes from `enum` are the same
+  objects as `enum.Enum`'s, so the `enum` page's rows are theirs.
 * `python -m py_compile` with a broken file between two good ones exits 1,
   writes the `SyntaxError` to stderr and leaves only the first file compiled;
   `-` reads the file names from stdin.
@@ -49,31 +62,35 @@ Not settled here:
   names, is read from Lib/py_compile.py, where each name is a separate
   `compile()` call; the peak is not measured across files.
 * `PyCompileError`'s O(e) is read from its constructor, which formats the
-  message once with `traceback.format_exception_only`; e is defined as that
-  message's length, so there is nothing further to vary.
+  default message and, for a `SyntaxError`, a string holding the file name.
+  Neither length is varied against the constructor's cost.
 * Filesystem costs (`stat`, `makedirs`, the atomic rename) are priced at
   O(1) by the page's cost model and are not varied.
 * Import-time cost of each invalidation mode is outside this module and is
   not measured; only the behaviour of the check is.
-* Lib/py_compile.py is unchanged in behaviour from 3.11 through 3.14, so no
-  test is version-gated.
+* `compile()`, `PyCompileError` and `PycInvalidationMode` are the same source
+  in Lib/py_compile.py from 3.11 through 3.15, so no test is version-gated.
 """
 
 from __future__ import annotations
 
 import contextlib
+import copy
+import enum
 import importlib
 import importlib.machinery
 import importlib.util
 import io
 import os
 import pathlib
+import pickle
 import py_compile
 import re
 import subprocess
 import sys
 import textwrap
 import time
+import traceback
 import tracemalloc
 from collections.abc import Callable
 from typing import Any
@@ -302,8 +319,106 @@ class TestReportingFailures:
         assert real.read_bytes() == b"", "the link target is left alone"
 
 
+class TestPyCompileError:
+    """`str(error)`, `PyCompileError.__str__()` | O(1) | Returns `.msg` itself."""
+
+    def _raised_by(self, directory: pathlib.Path, source: str) -> py_compile.PyCompileError:
+        module = directory / "module.py"
+        module.write_text(source)
+        with pytest.raises(py_compile.PyCompileError) as caught:
+            py_compile.compile(str(module), doraise=True)
+        return caught.value
+
+    def _counting_formats(self, monkeypatch: pytest.MonkeyPatch) -> list[int]:
+        calls: list[int] = []
+        original = traceback.format_exception_only
+
+        def counted(*args: Any, **kwargs: Any) -> list[str]:
+            calls.append(1)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(traceback, "format_exception_only", counted)
+        return calls
+
+    @pytest.mark.parametrize("length", [10, 1_000_000])
+    def test_str_is_the_stored_message(self, length: int) -> None:
+        for exc in (SyntaxError("x" * length), ValueError("x" * length)):
+            error = py_compile.PyCompileError(type(exc), exc, "module.py")
+
+            assert len(error.msg) > length
+            assert str(error) is error.msg
+
+    def test_the_message_is_formatted_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls = self._counting_formats(monkeypatch)
+
+        error = py_compile.PyCompileError(SyntaxError, SyntaxError("bad"), "module.py")
+        assert len(calls) == 1
+
+        assert str(error) == str(error) == "SyntaxError: bad\n"
+        assert len(calls) == 1
+
+    def test_a_msg_argument_replaces_the_formatted_default(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls = self._counting_formats(monkeypatch)
+        message = "a message of the caller's"
+
+        error = py_compile.PyCompileError(SyntaxError, SyntaxError("bad"), "module.py", message)
+        assert len(calls) == 1, "the default is formatted all the same"
+        empty = py_compile.PyCompileError(SyntaxError, SyntaxError("bad"), "module.py", "")
+
+        assert str(error) is message
+        assert str(empty) == "SyntaxError: bad\n"
+        assert len(calls) == 2, "neither str() formats again"
+
+    def test_a_syntax_error_is_laid_out_as_in_a_traceback(self, tmp_path: pathlib.Path) -> None:
+        error = self._raised_by(tmp_path, "def (\n")
+
+        lines = str(error).splitlines()
+
+        assert lines[0] == f'  File "{tmp_path / "module.py"}", line 1'
+        assert lines[1] == "    def ("
+        assert lines[2].strip() == "^"
+        assert lines[3] == "SyntaxError: invalid syntax"
+
+    def test_any_other_exception_reads_sorry(self, tmp_path: pathlib.Path) -> None:
+        indentation = self._raised_by(tmp_path, "  value = 1\n")
+        other = py_compile.PyCompileError(ValueError, ValueError("bad"), "module.py")
+
+        assert indentation.exc_type_name == "IndentationError"
+        assert str(indentation) == f"Sorry: IndentationError: {indentation.exc_value}"
+        assert str(other) == "Sorry: ValueError: bad"
+
+    def test_copying_and_unpickling_raise(self, tmp_path: pathlib.Path) -> None:
+        error = self._raised_by(tmp_path, "def (\n")
+
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            data = pickle.dumps(error, protocol)
+            with pytest.raises(AttributeError, match="__name__"):
+                pickle.loads(data)
+        for duplicate in (copy.copy, copy.deepcopy):
+            with pytest.raises(AttributeError, match="__name__"):
+                duplicate(error)
+
+
 class TestInvalidationModes:
     """TIMESTAMP misses a same-size, same-mtime edit; the hash modes record a hash."""
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "__copy__",
+            "__deepcopy__",
+            "__dir__",
+            "__format__",
+            "__hash__",
+            "__reduce_ex__",
+            "__repr__",
+            "__str__",
+        ],
+    )
+    def test_the_dunders_are_the_enum_modules_own(self, name: str) -> None:
+        assert getattr(MODES, name) is getattr(enum.Enum, name)
 
     def _import_after_edit(
         self,

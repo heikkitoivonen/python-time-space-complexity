@@ -44,7 +44,10 @@ Measurement scope:
 * `all_feature_names` has ten names including `barry_as_FLUFL`, each naming a
   `_Feature`; the two still optional are `barry_as_FLUFL` and `annotations`.
   `getOptionalRelease()` and `getMandatoryRelease()` return the `optional` and
-  `mandatory` objects themselves. `annotations.mandatory` is asserted to be
+  `mandatory` objects themselves. `repr()` of each of the ten features is
+  `"_Feature"` plus the repr of the tuple `(optional, mandatory, compiler_flag)`,
+  whose parts are a 5-tuple, a 5-tuple or `None`, and an int, so the output has
+  a fixed shape. `annotations.mandatory` is asserted to be
   `None`, which matches Lib/__future__.py at v3.11.14, v3.12.12, v3.13.11 and
   v3.14.2.
 * Every fenced Python block runs in its own subprocess, and a mutated assertion
@@ -57,11 +60,12 @@ Not settled here:
   Lib/__future__.py; they are not measured.
 * `compiler_flag` values are not asserted beyond `annotations` enabling its
   feature; the page does not state them.
-* Coverage: the page-scoped audit reports no missing names. The official
-  inventory's `_Feature`, `compiler_flag`, `getOptionalRelease` and
-  `getMandatoryRelease` are listed as documented but unresolved, because the
-  audit does not inspect a single-underscore class; the page documents them in
-  its `_Feature` table and the tests above cover them. `all_feature_names`,
+* Coverage: the page-scoped audit reports no missing names. `_Feature` is
+  audited through its `RETURNED_TYPES` entry, which inspects the class's members,
+  `__repr__` included, but not the class binding itself: `_Feature` has a single
+  underscore and is not in `__all__`, so the inventory's `__future__._Feature`
+  is listed as documented but unresolved. The page documents it in its
+  `_Feature` table and the tests above cover it. `all_feature_names`,
   `barry_as_FLUFL` and each feature's `optional`, `mandatory` and
   `compiler_flag` are runtime discoveries outside that inventory, covered by
   the same rows. The `CO_*` constants are not in `__all__` and are not on the
@@ -340,7 +344,8 @@ class TestFutureFlagsInDynamicCode:
 
 class TestTheFeatureTable:
     """`all_feature_names`, the nine feature attributes and `_Feature` members
-    | O(1) | O(1): stored values, returned as they are."""
+    | O(1) | O(1): stored values, returned as they are; `repr()` formats three
+    of them."""
 
     def test_all_feature_names_lists_ten_features(self) -> None:
         names = __future__.all_feature_names
@@ -367,6 +372,18 @@ class TestTheFeatureTable:
         assert feature.getOptionalRelease() is feature.optional
         assert feature.getMandatoryRelease() is feature.mandatory
         assert len(feature.optional) == 5
+
+    @pytest.mark.parametrize("name", __future__.all_feature_names)
+    def test_the_repr_formats_the_three_stored_values(self, name: str) -> None:
+        feature = getattr(__future__, name)
+        fields = (feature.optional, feature.mandatory, feature.compiler_flag)
+
+        assert repr(feature) == f"_Feature{fields!r}"
+        assert type(feature.optional) is tuple and len(feature.optional) == 5
+        assert feature.mandatory is None or (
+            type(feature.mandatory) is tuple and len(feature.mandatory) == 5
+        )
+        assert type(feature.compiler_flag) is int
 
     def test_annotations_has_no_mandatory_release(self) -> None:
         mandatory = __future__.annotations.getMandatoryRelease()

@@ -84,8 +84,39 @@ Measurement scope:
   representation are held fixed. Objects/unicodeobject.c in CPython v3.12.15,
   `PyUnicode_Append`, copies both operands into this fresh flat buffer;
   the sum of the copied lengths establishes the quadratic work without timing.
+* `iter()` and `with` return the stream itself from every concrete class, and
+  raise once it is closed, except that a closed `BytesIO` still returns
+  itself from `iter()`. `next()` over 5,000 two-byte lines makes at most five
+  raw reads through a 4,096-byte buffer, in a `BufferedReader` and a
+  `BufferedRandom`, and writes out what a `BufferedRandom` holds. With a
+  1,000,000-byte buffer a two-byte line from a `BufferedRWPair` peaks over
+  900,000 bytes, and from a `BufferedReader` under 64 KB. The base
+  `readline()` on an object with `peek()` makes one `peek()` and one `read()`
+  per chunk.
+* Leaving a `with` block closes once and lets a `KeyError` through. When the
+  flush fails with `OSError`, that error is raised, with or without an
+  exception in the block, and the stream and its raw sink are both closed.
+* A dropped writer, text or binary, leaves its three bytes in the file; one
+  held by a reference cycle is collected and leaves an empty file on 3.11 to
+  3.15. An error from the `close()` a
+  collection makes reaches `sys.unraisablehook` from 3.13, and before that
+  only in development mode or a debug build.
+* `repr()` of each file-backed class is the name's `repr()` and under 100
+  characters more. `sys.getsizeof()` of a buffered object grows by exactly the
+  difference between a 10,000- and a 1,000,000-byte buffer and drops it on
+  `close()`; a `BytesIO` sharing a megabyte reports under 10,000 bytes, and
+  over a megabyte once a write has copied it.
+* `copy.copy()`, `__reduce__()`, and `pickle.dumps()` and `__reduce_ex__()` at
+  every protocol raise `TypeError` for the five file-backed classes;
+  `__getstate__()` raises from 3.13. `BytesIO` and `StringIO` copy, and pickle
+  from protocol 2, with their position and attributes.
+  `BytesIO.__getstate__()` holds the shared 10 MB object itself, and
+  `__setstate__()` and `copy.copy()` peak over 10 MB. `StringIO`'s pair each
+  peak over a megabyte for a million characters.
 * `io.Reader` and `io.Writer` accept any object with the method and reject
-  one without it; they are skipped before 3.14. `UnsupportedOperation` is
+  one without it, asking `__subclasshook__()` once per class; they are
+  skipped before 3.14. The hook's O(L) is read from `_check_methods()` in
+  Lib/_collections_abc.py, which walks the MRO. `UnsupportedOperation` is
   both an `OSError` and a `ValueError`, and `io.BlockingIOError` is the
   builtin.
 * Every fenced Python block runs in its own subprocess and temporary working
@@ -117,7 +148,12 @@ Not settled here:
 * `BytesIO.truncate()` on a stream that does not share its bytes shrinks its
   buffer with `realloc`, whose cost is the allocator's; the O(n) bound is
   shown through the shared case, which copies.
-* `io.Reader` and `io.Writer` checks are asserted by result, not timed.
+* `io.Reader` and `io.Writer` checks are asserted by result and by counting
+  hook calls, not timed.
+* `TextIOWrapper.__repr__()` is priced by the name; the mode and encoding it
+  also spells are short strings, held fixed.
+* A `BufferedRWPair` is left out of the refusal rows: protocols 0 and 1 pickle
+  one from 3.12, to a pair that raises on use.
 * The audit's unclassified runtime members of the concrete classes -
   `BufferedRWPair.close`, `BufferedRandom.peek` and the like - are the base
   class rows inherited; `UnsupportedOperation.winerror` exists only on
@@ -126,24 +162,30 @@ Not settled here:
 
 from __future__ import annotations
 
+import copy
+import gc
 import io
 import os
 import pathlib
+import pickle
 import re
 import subprocess
 import sys
 import textwrap
 import time
 import tracemalloc
+import types
+import warnings
+import weakref
 from collections.abc import Callable
 from functools import partial
 from itertools import pairwise
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
 PAGE = pathlib.Path(__file__).parent.parent / "docs" / "stdlib" / "io.md"
-EXPECTED_BLOCKS = 9
+EXPECTED_BLOCKS = 10
 
 SMALL_PEAK = 64_000
 TEN_MB = 10_000_000
@@ -808,16 +850,19 @@ class TestStringIOCopies:
 
         assert peak > 1_000_000, f"getvalue() of a million characters peaked at {peak}"
 
-    @pytest.mark.parametrize("operation", ["readline", "truncate"])
+    @pytest.mark.parametrize("operation", ["readline", "next", "truncate"])
     def test_converting_after_appends_takes_space_too(self, operation: str) -> None:
         buffer = io.StringIO()
         for _ in range(1_000):
             buffer.write("x" * 999 + "\n")
         buffer.seek(0)
 
-        peak = peak_bytes(
-            buffer.readline if operation == "readline" else partial(buffer.truncate, 1)
-        )
+        calls: dict[str, Callable[[], object]] = {
+            "readline": buffer.readline,
+            "next": partial(next, buffer),
+            "truncate": partial(buffer.truncate, 1),
+        }
+        peak = peak_bytes(calls[operation])
 
         assert peak > 1_000_000, f"the first {operation} after appends peaked at {peak}"
 
@@ -1016,6 +1061,384 @@ class TestStrConcatenation:
         assert text == row * rows
 
 
+def opened(path: pathlib.Path, kind: str) -> Any:
+    """An open stream of the named class over the existing file `path`; a
+    `BufferedRWPair` is over two in-memory streams instead."""
+    if kind == "BufferedRWPair":
+        return io.BufferedRWPair(io.BytesIO(b"a\n"), io.BytesIO())  # type: ignore[arg-type]
+    if kind == "FileIO":
+        return open(path, "rb", buffering=0)
+    if kind == "TextIOWrapper":
+        return open(path, encoding="ascii")
+    return open(
+        path, {"BufferedReader": "rb", "BufferedWriter": "wb", "BufferedRandom": "r+b"}[kind]
+    )
+
+
+BUFFERED = ["BufferedReader", "BufferedWriter", "BufferedRandom"]
+FILE_BACKED = ["FileIO", *BUFFERED, "TextIOWrapper"]
+
+
+class TestIteration:
+    """`iter(f)` | O(1), the stream itself; `next(f)` | one `readline()`, which
+    a buffered reader serves from its buffer and a `BufferedRWPair` through a
+    `peek()` that copies the buffer for each line."""
+
+    @pytest.mark.parametrize("kind", [*FILE_BACKED, "BufferedRWPair"])
+    def test_a_file_is_its_own_iterator_until_closed(
+        self, tmp_path: pathlib.Path, kind: str
+    ) -> None:
+        path = tmp_path / "data"
+        path.write_bytes(b"a\n")
+        with opened(path, kind) as f:
+            assert iter(f) is f
+        with pytest.raises(ValueError, match="closed file"):
+            iter(f)
+
+    def test_only_bytesio_iterates_once_closed(self) -> None:
+        binary, text = io.BytesIO(b"a\n"), io.StringIO("a\n")
+        assert iter(binary) is binary
+        assert iter(text) is text
+        binary.close()
+        text.close()
+
+        assert iter(binary) is binary
+        with pytest.raises(ValueError, match="closed file"):
+            next(binary)
+        with pytest.raises(ValueError, match="closed file"):
+            iter(text)
+
+    def test_next_returns_one_line(self, tmp_path: pathlib.Path) -> None:
+        path = tmp_path / "data"
+        path.write_bytes(b"ab\ncd\n")
+
+        for kind in ("FileIO", "BufferedReader", "BufferedRandom"):
+            with opened(path, kind) as f:
+                assert (next(f), f.tell()) == (b"ab\n", 3)
+        with opened(path, "TextIOWrapper") as f:
+            assert next(f) == "ab\n"
+        binary, text = io.BytesIO(b"ab\ncd\n"), io.StringIO("ab\ncd\n")
+        assert (next(binary), binary.tell()) == (b"ab\n", 3)
+        assert (next(text), text.tell()) == ("ab\n", 3)
+
+    @pytest.mark.parametrize("cls", [io.BufferedReader, io.BufferedRandom])
+    def test_buffered_lines_cost_one_raw_read_per_buffer(self, cls: Any) -> None:
+        class Seekable(CountingRaw):
+            def seekable(self) -> bool:
+                return True
+
+            def writable(self) -> bool:
+                return True
+
+            def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+                self.pos = offset if whence == os.SEEK_SET else self.pos + offset
+                return self.pos
+
+        raw = Seekable(b"x\n" * 5_000)
+        buffered = cls(raw, buffer_size=4096)
+
+        next(buffered)
+        assert raw.requested == [4096]
+        assert sum(1 for _ in buffered) == 4_999
+        assert raw.reads <= 5
+
+    def test_next_on_a_random_writes_out_the_buffer_first(self) -> None:
+        events: list[str] = []
+
+        class Raw(io.BytesIO):
+            def write(self, b: Any) -> int:
+                events.append("write")
+                return super().write(b)
+
+            def readinto(self, buffer: Any) -> int:
+                events.append("read")
+                return super().readinto(buffer)
+
+        raw = Raw(b"ab\ncd\n")
+        stream = io.BufferedRandom(raw)  # type: ignore[arg-type]
+        stream.write(b"Z")
+        assert events == []
+
+        assert next(stream) == b"b\n"
+        assert events[:2] == ["write", "read"]
+        assert raw.getvalue() == b"Zb\ncd\n"
+
+    @pytest.mark.serial
+    def test_a_pair_copies_its_buffer_for_each_line(self) -> None:
+        data, size = b"x\n" * 1_000_000, 1_000_000
+        pair = io.BufferedRWPair(io.BytesIO(data), io.BytesIO(), size)  # type: ignore[arg-type]
+        reader = io.BufferedReader(io.BytesIO(data), size)  # type: ignore[arg-type]
+        for stream in (pair, reader):
+            next(stream)
+
+        for _ in range(3):
+            pair_peak = peak_bytes(partial(next, pair))
+            reader_peak = peak_bytes(partial(next, reader))
+
+            assert pair_peak > size * 0.9, f"a 2-byte line from a pair peaked at {pair_peak}"
+            assert reader_peak < SMALL_PEAK, f"and from a reader at {reader_peak}"
+
+    def test_the_base_readline_peeks_then_reads(self) -> None:
+        calls: list[tuple[str, int]] = []
+
+        class Peekable(CountingRaw):
+            def peek(self, size: int = 0) -> bytes:
+                ahead = self.data[self.pos : self.pos + 5]
+                calls.append(("peek", len(ahead)))
+                return ahead
+
+            def read(self, size: int = -1) -> bytes | None:
+                calls.append(("read", size))
+                return super().read(size)
+
+        assert next(Peekable(b"abcdefgh\nxyz")) == b"abcdefgh\n"
+        assert calls == [("peek", 5), ("read", 5), ("peek", 5), ("read", 4)]
+
+
+class TestLeavingAWithBlock:
+    """`with f:` | O(1), the stream itself; `__exit__()` calls `close()`, whose
+    failed flush raises once the raw stream has been closed too."""
+
+    class FullSink(CountingSink):
+        def write(self, b: Any) -> int:
+            raise OSError("disk full")
+
+    @pytest.mark.parametrize("kind", [*FILE_BACKED, "BufferedRWPair", "BytesIO", "StringIO"])
+    def test_entering_returns_the_stream_until_closed(
+        self, tmp_path: pathlib.Path, kind: str
+    ) -> None:
+        path = tmp_path / "data"
+        path.write_bytes(b"a\n")
+        stream = getattr(io, kind)() if kind in ("BytesIO", "StringIO") else opened(path, kind)
+        with stream as entered:
+            assert entered is stream
+        assert stream.closed
+        with pytest.raises(ValueError, match="closed file"), stream:
+            pass
+
+    def test_leaving_calls_close_and_keeps_the_exception(self) -> None:
+        closes: list[int] = []
+
+        class Raw(io.RawIOBase):
+            def close(self) -> None:
+                closes.append(1)
+                super().close()
+
+        raw = Raw()  # held, so that no finalizer can make the call
+        with pytest.raises(KeyError, match="body"), raw:
+            raise KeyError("body")
+
+        assert closes == [1]
+
+    @pytest.mark.parametrize("text", [False, True])
+    @pytest.mark.parametrize("body_raises", [False, True])
+    def test_a_failed_flush_raises_and_still_closes(self, text: bool, body_raises: bool) -> None:
+        sink = self.FullSink()
+        writer = io.BufferedWriter(sink)
+        stream: Any = io.TextIOWrapper(writer, encoding="ascii") if text else writer
+
+        with pytest.raises(OSError, match="disk full"), stream:
+            stream.write("x" if text else b"x")
+            if body_raises:
+                raise KeyError("body")
+
+        assert stream.closed
+        assert sink.closed
+
+
+class TestCollectingAnOpenStream:
+    """`IOBase.__del__()` calls `close()` and raises nothing; a cycle can lose
+    what a writer still holds."""
+
+    @pytest.fixture(autouse=True)
+    def quiet(self) -> Any:
+        gc.collect()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ResourceWarning)
+            yield
+
+    @pytest.mark.parametrize("mode", ["w", "wb"])
+    def test_a_collected_writer_is_flushed(self, tmp_path: pathlib.Path, mode: str) -> None:
+        path = tmp_path / "data"
+        f = open(path, mode)  # noqa: SIM115
+        f.write("abc" if mode == "w" else b"abc")
+        assert path.read_bytes() == b""
+
+        del f
+        gc.collect()
+
+        assert path.read_bytes() == b"abc"
+
+    @pytest.mark.skipif(sys.implementation.name != "cpython", reason="CPython's cycle collector")
+    @pytest.mark.parametrize("mode", ["w", "wb"])
+    def test_a_writer_in_a_cycle_loses_its_buffer(self, tmp_path: pathlib.Path, mode: str) -> None:
+        class Holder:
+            pass
+
+        path = tmp_path / "data"
+        holder: Any = Holder()
+        holder.me = holder
+        holder.file = open(path, mode)  # noqa: SIM115
+        holder.file.write("abc" if mode == "w" else b"abc")
+        collected = weakref.ref(holder.file)
+
+        del holder
+        gc.collect()
+
+        assert collected() is None
+        assert path.read_bytes() == b""
+
+    def test_an_error_goes_to_the_unraisable_hook_from_3_13(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        seen: list[str] = []
+        monkeypatch.setattr(sys, "unraisablehook", lambda args: seen.append(str(args.exc_value)))
+        writer = io.BufferedWriter(TestLeavingAWithBlock.FullSink())
+        writer.write(b"x")
+
+        del writer
+        gc.collect()
+
+        if sys.version_info >= (3, 13) or sys.flags.dev_mode or hasattr(sys, "gettotalrefcount"):
+            assert seen == ["disk full"]
+        else:
+            assert seen == []
+
+
+class TestReprAndSizeof:
+    """`repr(f)` | O(u): built from the name; `sys.getsizeof(f)` counts the
+    memory the object itself holds."""
+
+    @pytest.mark.parametrize("kind", FILE_BACKED)
+    def test_repr_spells_the_name(self, tmp_path: pathlib.Path, kind: str) -> None:
+        path = tmp_path / ("n" * 100)
+        path.write_bytes(b"")
+        with opened(path, kind) as f:
+            text = repr(f)
+        assert f"name={str(path)!r}" in text
+        assert len(text) < len(repr(str(path))) + 100
+        assert (f"name={str(path)!r}" in repr(f)) is (kind != "FileIO")
+        if kind == "FileIO":
+            assert repr(f) == "<_io.FileIO [closed]>"
+        if kind == "TextIOWrapper":
+            assert "mode='r' encoding='ascii'" in text
+            with io.TextIOWrapper(open(path, "rb"), encoding="ascii") as wrapped:  # noqa: SIM115
+                assert repr(wrapped) == f"<_io.TextIOWrapper name={str(path)!r} encoding='ascii'>"
+
+    def test_repr_without_a_name(self) -> None:
+        for cls in (io.BufferedReader, io.BufferedWriter, io.BufferedRandom):
+            assert repr(cls(io.BytesIO())) == f"<_io.{cls.__name__}>"  # type: ignore[arg-type]
+        text = io.TextIOWrapper(io.BytesIO(), encoding="ascii")
+        assert repr(text) == "<_io.TextIOWrapper encoding='ascii'>"
+
+    @pytest.mark.parametrize("cls", [io.BufferedReader, io.BufferedWriter, io.BufferedRandom])
+    def test_a_buffered_size_counts_the_buffer(self, cls: Any) -> None:
+        small, large = (cls(io.BytesIO(b"x" * 500_000), size) for size in (10_000, 1_000_000))
+
+        assert sys.getsizeof(large) - sys.getsizeof(small) == 990_000
+        large.close()
+        small.close()
+        assert sys.getsizeof(large) == sys.getsizeof(small) < 10_000
+
+        short, long = (io.BytesIO(bytearray(size)) for size in (10_000, TEN_MB))
+        assert sys.getsizeof(long) > sys.getsizeof(short) + 1_000_000
+        assert sys.getsizeof(cls(short, 4096)) == sys.getsizeof(cls(long, 4096))
+
+    def test_a_bytesio_size_leaves_out_shared_contents(self) -> None:
+        data = b"x" * 1_000_000
+        stream = io.BytesIO(data)
+        assert sys.getsizeof(stream) < 10_000
+
+        stream.write(b"y")
+
+        assert sys.getsizeof(stream) > 1_000_000
+
+    def test_a_fileio_attribute_is_the_stored_one(self, tmp_path: pathlib.Path) -> None:
+        path = str(tmp_path / "data")
+        with open(path, "wb", buffering=0) as f:
+            assert f.name is path
+            assert f.__getattribute__("name") is path
+        assert ("__getattribute__" in vars(io.FileIO)) is (sys.version_info < (3, 12))
+
+
+class TestCopyingAndPickling:
+    """A stream over a file refuses; `BytesIO` and `StringIO` carry their
+    contents, position and attributes, and a `StringIO` its newline setting."""
+
+    @pytest.mark.parametrize("kind", FILE_BACKED)
+    def test_a_file_backed_stream_refuses(self, tmp_path: pathlib.Path, kind: str) -> None:
+        path = tmp_path / "data"
+        path.write_bytes(b"")
+        with opened(path, kind) as f:
+            attempts: list[Callable[[], object]] = [partial(copy.copy, f), f.__reduce__]
+            for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+                attempts.append(partial(pickle.dumps, f, protocol))
+                attempts.append(partial(f.__reduce_ex__, protocol))
+            if sys.version_info >= (3, 13):
+                attempts.append(f.__getstate__)
+            else:
+                f.__getstate__()
+            for attempt in attempts:
+                with pytest.raises(TypeError, match="cannot pickle"):
+                    attempt()
+
+    @pytest.mark.parametrize("stream", [io.BytesIO(b"ab\ncd"), io.StringIO("ab\ncd")])
+    @pytest.mark.parametrize("protocol", [0, 1])
+    def test_the_oldest_protocols_refuse_memory_streams(self, stream: Any, protocol: int) -> None:
+        with pytest.raises(TypeError, match="cannot pickle"):
+            pickle.dumps(stream, protocol)
+
+    @pytest.mark.parametrize("protocol", [None, *range(2, pickle.HIGHEST_PROTOCOL + 1)])
+    @pytest.mark.parametrize("binary", [True, False])
+    def test_a_copy_reads_on_from_the_same_place(self, protocol: int | None, binary: bool) -> None:
+        stream: Any = io.BytesIO(b"ab\ncd") if binary else io.StringIO("ab\ncd")
+        next(stream)
+        stream.label = "tag"
+
+        if protocol is None:
+            clone = copy.copy(stream)
+        else:
+            clone = pickle.loads(pickle.dumps(stream, protocol))
+
+        assert clone.label == "tag"
+        assert (clone.tell(), clone.read()) == (3, b"cd" if binary else "cd")
+        clone.write(b"!" if binary else "!")
+        assert stream.tell() == 3
+        assert stream.getvalue() == (b"ab\ncd" if binary else "ab\ncd")
+
+    def test_a_stringio_state_keeps_the_newline_setting(self) -> None:
+        stream = io.StringIO("a\nb", newline="\r\n")
+        stream.seek(2)
+        assert stream.__getstate__() == ("a\r\nb", "\r\n", 2, None)
+
+        clone = copy.copy(stream)
+        clone.seek(0, os.SEEK_END)
+        clone.write("\n")
+
+        assert clone.getvalue() == "a\r\nb\r\n"
+
+    def test_a_bytesio_state_shares_and_restoring_copies(self) -> None:
+        data = b"x" * TEN_MB
+        stream, blank = cast(Any, io.BytesIO(data)), cast(Any, io.BytesIO())
+
+        assert stream.__getstate__()[0] is data
+        assert peak_bytes(stream.__getstate__) < SMALL_PEAK
+        assert peak_bytes(lambda: blank.__setstate__((data, 0, None))) > TEN_MB
+        assert peak_bytes(lambda: copy.copy(stream)) > TEN_MB
+
+        with stream.getbuffer():
+            first, second = stream.__getstate__()[0], stream.__getstate__()[0]
+            assert first == second == data
+            assert first is not second, "each state copies while the view is open"
+
+    def test_a_stringio_state_and_restoring_both_copy(self) -> None:
+        stream, blank = cast(Any, io.StringIO("x" * 1_000_000)), cast(Any, io.StringIO())
+        state = stream.__getstate__()
+
+        assert peak_bytes(stream.__getstate__) > 1_000_000
+        assert peak_bytes(lambda: blank.__setstate__(state)) > 1_000_000
+
+
 class TestProtocolsAndConstants:
     """`io.Reader` and `io.Writer` check for one method; the constants and
     exceptions are what the page says they are."""
@@ -1031,6 +1454,32 @@ class TestProtocolsAndConstants:
         assert not isinstance(OnlyRead(), io.Writer)  # type: ignore[attr-defined]
         assert isinstance(io.StringIO(), io.Writer)  # type: ignore[attr-defined]
         assert not isinstance(object(), io.Reader)  # type: ignore[attr-defined]
+
+    @pytest.mark.skipif(sys.version_info < (3, 14), reason="added in 3.14")
+    @pytest.mark.parametrize("name", ["Reader", "Writer"])
+    def test_the_hook_runs_once_per_class(self, name: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        protocol, method = getattr(io, name), {"Reader": "read", "Writer": "write"}[name]
+        hook, asked = protocol.__subclasshook__, []
+
+        def counting(candidate: type) -> object:
+            asked.append(candidate)
+            return hook(candidate)
+
+        monkeypatch.setattr(protocol, "__subclasshook__", counting)
+        base = type("Base", (), {method: lambda self, *args: None})
+        derived = type("Derived", (base,), {})
+
+        assert [isinstance(derived(), protocol) for _ in range(3)] == [True] * 3
+        assert issubclass(derived, protocol)
+        assert asked == [derived]
+        assert hook(int) is NotImplemented
+
+    @pytest.mark.skipif(sys.version_info < (3, 14), reason="added in 3.14")
+    def test_subscripting_builds_an_alias(self) -> None:
+        for protocol in (io.Reader, io.Writer):  # type: ignore[attr-defined]
+            alias = protocol[bytes]
+            assert type(alias) is types.GenericAlias
+            assert (alias.__origin__, alias.__args__) == (protocol, (bytes,))
 
     def test_constants_and_exceptions(self) -> None:
         assert (io.SEEK_SET, io.SEEK_CUR, io.SEEK_END) == (0, 1, 2)

@@ -53,9 +53,20 @@ Measurement scope:
   sort order; two functions named alike in different files leave one entry,
   the later one in that order.
   `ncalls` is `'3/1'` for three calls of which one was primitive.
-* `SortKey` has the nine members the page lists, and `SortKey('ncalls')` is
-  `SortKey.CALLS`. `str(SortKey.TIME)` is `'time'`.
-  `SortKey` and `get_stats_profile()` both predate the supported range.
+* `SortKey` has the nine members the page lists. The four alternative
+  spellings, `ncalls`, `cumtime`, `module` and `tottime`, look up their
+  member and are not equal to it; a prefix of a spelling raises `ValueError`,
+  whose message quotes the string, so that a rejected 2,000,000-character one
+  peaks more than 100x higher than a 2,000-character one.
+  Every member equals and hashes as its value, `str()`, `format()` and `%s`
+  give the value as a plain `str`, and a width pads it as it pads the value.
+  `copy()`, `deepcopy()` and pickling at every protocol return the member
+  itself.
+* `SortKey.__new_member__()` is called on a substituted value map, so the real
+  one is never changed. Its peak rises more than 100x from a 2,000-character
+  first spelling to a 2,000,000-character one, and each later spelling is
+  hashed once. `SortKey(value)` makes no call to a recording substitute.
+* `SortKey` and `get_stats_profile()` both predate the supported range.
 * Every method in the `Stats` table except `get_stats_profile()` and
   `dump_stats()` returns the same `Stats` object.
 * Every fenced Python block runs in its own subprocess with its own working
@@ -78,23 +89,34 @@ Not settled here:
 * Whether a file from `dump_stats()` loads under another Python version: the
   marshal format is not guaranteed stable across versions.
 * Report layout and column widths are not asserted.
-* The page-scoped audit reports no missing names. Its classification review
-  lists `SortKey`, `FunctionProfile` and `StatsProfile`, which the page
-  documents, and the helpers the official documentation does not:
+* That hashing a spelling is linear in its characters, which is the builtin
+  `str` hash, and that copying the first one is, beyond the two sizes above.
+  The bound on `SortKey.__new_member__()` counts characters, so it takes
+  spellings to be nonempty, as every one of the nine members' is.
+* The generated dunders of `FunctionProfile` and `StatsProfile`, which the
+  dataclasses page prices.
+* The page-scoped audit reports no missing names. The API inventory has
+  `SortKey` from 3.15 only, so on 3.11 to 3.14 the audit does not ask for its
+  dunders. The classification review lists `FunctionProfile`, `StatsProfile`
+  and, before 3.15, `SortKey`, which the page documents, and the helpers the
+  official documentation does not:
   `Stats.load_stats`, `init`, `get_top_level_stats`, `get_sort_arg_defs`,
   `sort_arg_dict_default`, `calc_callees`, `eval_print_amount`,
   `get_print_list`, `print_title`, `print_line`, `print_call_heading`,
   `print_call_line`, `TupleComp`, `add_callers`, `add_func_stats`,
-  `count_calls`, `f8`, `func_get_function_name`, `func_std_string` and
-  `func_strip_path`. Those are left off the page.
+  `count_calls`, `f8`, `func_get_function_name`, `func_std_string`,
+  `func_strip_path` and, on 3.15, `SampledStats`, `StatsLoaderShim`,
+  `stats_factory` and `print_call_subheading`. Those are left off the page.
 """
 
 from __future__ import annotations
 
+import copy
 import io
 import marshal
 import math
 import pathlib
+import pickle
 import pstats
 import random
 import re
@@ -652,7 +674,15 @@ class TestStatsProfile:
 
 class TestSortKey:
     """`SortKey` members are O(1) string enum constants; `SortKey(value)` takes
-    the alternative spellings too."""
+    the alternative spellings too, and `SortKey.__new_member__(cls, *values)` |
+    O(n) | O(n) runs only while the class is built."""
+
+    ALTERNATIVES = {
+        "ncalls": pstats.SortKey.CALLS,
+        "cumtime": pstats.SortKey.CUMULATIVE,
+        "module": pstats.SortKey.FILENAME,
+        "tottime": pstats.SortKey.TIME,
+    }
 
     def test_the_nine_members(self) -> None:
         assert {member.name for member in pstats.SortKey} == {
@@ -668,12 +698,100 @@ class TestSortKey:
         }
 
     def test_alternative_spellings_look_up_the_same_member(self) -> None:
-        assert pstats.SortKey("ncalls") is pstats.SortKey.CALLS
-        assert pstats.SortKey("tottime") is pstats.SortKey.TIME
         assert pstats.SortKey.CALLS == "calls"
+        for spelling, member in self.ALTERNATIVES.items():
+            assert pstats.SortKey(spelling) is member
+            assert member != spelling
 
-    def test_str_is_the_value_from_311(self) -> None:
-        assert str(pstats.SortKey.TIME) == "time"
+    def test_a_prefix_is_not_a_spelling(self) -> None:
+        make_stats(small_graph()).sort_stats("nc")
+
+        for prefix in ("nc", "cumu", "tim"):
+            with pytest.raises(ValueError, match="is not a valid SortKey"):
+                pstats.SortKey(prefix)
+
+    def test_a_rejected_string_is_quoted(self) -> None:
+        def reject(value: str) -> None:
+            with pytest.raises(ValueError):
+                pstats.SortKey(value)
+
+        with pytest.raises(ValueError, match="'absent' is not a valid SortKey"):
+            pstats.SortKey("absent")
+        peaks = [peak_bytes(partial(reject, "x" * size)) for size in (2_000, 2_000_000)]
+
+        assert peaks[1] > peaks[0] * 100, f"1,000x the characters: {peaks}"
+
+    def test_a_member_compares_hashes_and_formats_as_its_value(self) -> None:
+        for member in pstats.SortKey:
+            value = member.value
+            assert type(value) is str
+            assert member == value and hash(member) == hash(value)
+            table: dict[Any, str] = {value: "found"}
+            assert table[member] == "found"
+            for text in (str(member), format(member), f"{member}", "%s" % member):  # noqa: UP031
+                assert type(text) is str and text == value
+            padded = format(member, ">12")
+            assert type(padded) is str and padded == value.rjust(12)
+
+    def test_a_member_copies_and_pickles_to_itself(self) -> None:
+        for member in pstats.SortKey:
+            assert copy.copy(member) is member
+            assert copy.deepcopy(member) is member
+            for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+                assert pickle.loads(pickle.dumps(member, protocol)) is member
+
+    @staticmethod
+    def new_member(monkeypatch: pytest.MonkeyPatch) -> tuple[Callable[..., Any], dict[Any, Any]]:
+        """`SortKey.__new_member__`, registering into a dict of the test's own."""
+        registered: dict[Any, Any] = {}
+        monkeypatch.setattr(pstats.SortKey, "_value2member_map_", registered)
+        make = getattr(pstats.SortKey, "__new_member__")  # noqa: B009 - not in typeshed
+        return partial(make, pstats.SortKey), registered
+
+    def test_new_member_registers_the_later_spellings(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        make, registered = self.new_member(monkeypatch)
+
+        made = make("first", "second", "third")
+
+        assert type(made) is pstats.SortKey
+        assert made == made.value == "first"
+        assert list(registered) == ["second", "third"]
+        assert all(member is made for member in registered.values())
+
+    def test_new_member_copies_the_first_spelling(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        make, _ = self.new_member(monkeypatch)
+        make("warm")
+
+        peaks = [peak_bytes(partial(make, "x" * size)) for size in (2_000, 2_000_000)]
+
+        assert peaks[1] > peaks[0] * 100, f"1,000x the characters: {peaks}"
+
+    def test_new_member_hashes_each_later_spelling_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        hashed: list[str] = []
+
+        class Spelling(str):
+            def __hash__(self) -> int:
+                hashed.append(str(self))
+                return super().__hash__()
+
+        make, _ = self.new_member(monkeypatch)
+        make(*(Spelling(f"s{index}") for index in range(50)))
+
+        assert hashed == [f"s{index}" for index in range(1, 50)]
+
+    def test_lookup_never_calls_new_member(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls: list[Any] = []
+        monkeypatch.setattr(pstats.SortKey, "__new_member__", lambda *args: calls.append(args))
+
+        assert pstats.SortKey("time") is pstats.SortKey("tottime") is pstats.SortKey.TIME
+        with pytest.raises(ValueError):
+            pstats.SortKey("absent")
+
+        assert calls == []
 
 
 class TestChaining:

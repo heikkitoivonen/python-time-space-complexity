@@ -39,6 +39,7 @@ table and each called function's bytecode size are treated as O(1).
 | `Profile.enable(subcalls=True, builtins=True)` | O(s) | O(1) | Starts recording into the table, adding to whatever it holds. `subcalls=False` keeps no caller records, which removes e; `builtins=False` leaves built-in calls out of c |
 | `Profile.disable()` | O(s) | O(1) | Stops recording; the table is kept |
 | `with cProfile.Profile() as profiler:` | O(c) | O(f + e + d) | `enable()` on entry, `disable()` on exit |
+| `Profile.__enter__()`, `Profile.__exit__(*exc_info)` | O(s) | O(1) | What `with` calls: `enable()`, returning the profiler, then `disable()`; an exception raised in the block is not suppressed |
 | `Profile.runcall(func, /, *args, **kwargs)` | O(c) | O(f + e + d) | Returns what `func` returns. Each call adds to the same table, so use a new `Profile` per call to keep them apart |
 | `Profile.runctx(cmd, globals, locals)` | O(c) | O(f + e + d) | Runs `cmd` with `exec()`; returns the profiler |
 | `Profile.run(cmd)` | O(c) | O(f + e + d) | `runctx()` in `__main__`'s namespace |

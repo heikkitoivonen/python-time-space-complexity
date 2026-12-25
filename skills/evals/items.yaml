@@ -24,7 +24,7 @@
   case: worst
   time: {key: "O(n)"}
   space: {key: "O(1)"}
-  source: {page: docs/builtins/list.md, row: "| `x in l` (membership) | O(n) | O(1) |"}
+  source: {page: docs/builtins/list.md, row: "| `x in l` (membership), `list.__contains__(x)` | O(n) | O(1) |"}
 
 - id: isinstance-plain-class
   stratum: common
@@ -59,7 +59,7 @@
   case: worst
   time: {key: "O(j - i)"}
   space: {key: "O(j - i)"}
-  source: {page: docs/builtins/list.md, row: "| `l[i:j]` (slicing) | O(j-i) | O(j-i) |"}
+  source: {page: docs/builtins/list.md, row: "| `l[i:j]` (slicing), `list.__getitem__(slice)` | O(j-i) | O(j-i) |"}
 
 - id: len-list
   stratum: common
@@ -70,7 +70,7 @@
   case: worst
   time: {key: "O(1)"}
   space: {key: "O(1)"}
-  source: {page: docs/builtins/list.md, row: "| `len(l)` | O(1) | O(1) |"}
+  source: {page: docs/builtins/list.md, row: "| `len(l)`, `list.__len__()` | O(1) | O(1) |"}
 
 - id: dict-get
   stratum: common
@@ -83,7 +83,7 @@
   space: {key: "O(1)"}
   source:
     page: docs/builtins/dict.md
-    row: "| `d[key]`, `d.get(key, default=None)` | O(1) avg, O(n) worst | O(1) |"
+    row: "| `d[key]`, `d.get(key, default=None)`, `dict.__getitem__(key)` | O(1) avg, O(n) worst | O(1) |"
 
 - id: str-join
   stratum: common
@@ -189,7 +189,7 @@
   case: worst
   time: {key: "O(n)"}
   space: {key: "O(1)"}
-  source: {page: docs/stdlib/deque.md, row: "| `d[i]` / `d[i] = x` | O(min(i, n - i)) | O(1) |"}
+  source: {page: docs/stdlib/deque.md, row: "| `d[i]`, `deque.__getitem__(i)`, `d[i] = x`, `deque.__setitem__(i, x)` | O(min(i, n - i)) | O(1) |"}
 
 - id: str-hash-first-call
   stratum: tail
@@ -201,7 +201,7 @@
   space: {key: "O(1)"}
   source:
     page: docs/builtins/str.md
-    row: "| `hash(s)` | O(n) first call; O(1) after | O(1) |"
+    row: "| `hash(s)`, `str.__hash__()` | O(n) first call; O(1) after | O(1) |"
 
 - id: str-rfind
   stratum: tail
@@ -223,7 +223,7 @@
   case: worst
   time: {key: "O(n + N)", accept: ["O(N + n)"]}
   space: {key: "O(n + N)", accept: ["O(N + n)"]}
-  source: {page: docs/stdlib/collections.md, row: "| `len(cm)` | O(n + N) | O(n + N) |"}
+  source: {page: docs/stdlib/collections.md, row: "| `len(cm)`, `ChainMap.__len__()` | O(n + N) | O(n + N) |"}
 
 - id: statistics-median
   stratum: tail
@@ -260,7 +260,7 @@
   case: worst
   time: {key: "O(1)"}
   space: {key: "O(1)"}
-  source: {page: docs/builtins/list.md, row: "| `l[k]` | O(1) | O(1) |"}
+  source: {page: docs/builtins/list.md, row: "| `l[k]`, `list.__getitem__(k)` | O(1) | O(1) |"}
 
 - id: str-contains
   stratum: common
@@ -270,7 +270,7 @@
   case: worst
   time: {key: "O(n)", accept: ["O(n + m)", "O(m + n)"]}
   space: {key: "O(1)"}
-  source: {page: docs/builtins/str.md, row: "| `sub in s` (substring) | O(n) | O(1), O(m) to widen |"}
+  source: {page: docs/builtins/str.md, row: "| `sub in s` (substring), `str.__contains__(sub)` | O(n) | O(1), O(m) to widen |"}
 
 - id: list-from-iterator
   stratum: common
@@ -290,7 +290,7 @@
   case: worst
   time: {key: "O(1)"}
   space: {key: "O(1)"}
-  source: {page: docs/builtins/str.md, row: "| `s[:]`, `str(s)`, `copy.copy(s)` | O(1) | O(1) |"}
+  source: {page: docs/builtins/str.md, row: "| `s[:]`, `str(s)`, `copy.copy(s)`, `str.__str__()` | O(1) | O(1) |"}
 
 - id: getattr-literal-name
   stratum: common
@@ -384,7 +384,7 @@
   case: amortized
   time: {key: "O(m)"}
   space: {key: "O(m)"}
-  source: {page: docs/builtins/dict.md, row: '| `d.update(other)`, `d \|= other` | O(m) amortized | O(m) |'}
+  source: {page: docs/builtins/dict.md, row: '| `d.update(other)`, `d \|= other`, `dict.__ior__(other)` | O(m) amortized | O(m) |'}
 
 - id: str-lower
   stratum: common
@@ -706,7 +706,7 @@
     page: docs/stdlib/json.md
     row: >-
       | `json.loads(s, *, cls=None, object_hook=None, parse_float=None, parse_int=None,
-      parse_constant=None, object_pairs_hook=None)` | O(n) | O(n) |
+      parse_constant=None, object_pairs_hook=None, array_hook=None)` | O(n) | O(n) |
 
 - id: copy-copy-list
   stratum: common
@@ -728,7 +728,7 @@
   case: average
   time: {key: "O(a + m)", accept: ["O(m + a)"]}
   space: {key: "O(a + m)", accept: ["O(m + a)"]}
-  source: {page: docs/stdlib/functools.md, row: "| Calling a cached function, hit | O(a + m) | O(a + m) |"}
+  source: {page: docs/stdlib/functools.md, row: "| Calling a cached function, hit, `lru_cache.__call__(*args, **keywords)` | O(a + m) | O(a + m) |"}
 
 - id: defaultdict-missing-key
   stratum: common
@@ -835,8 +835,8 @@
   source:
     page: docs/builtins/set.md
     row: >-
-      | `s.intersection(other)`, `s & other` | O(min(n,m)); O(m) if `other` is not a set
-      | O(min(n,m)) |
+      | `s.intersection(other)`, `s & other`, `set.__and__(other)` | O(min(n,m)); O(m) if
+      `other` is not a set | O(min(n,m)) |
 
 - id: set-difference
   stratum: tail
@@ -847,7 +847,9 @@
   space: {key: "O(n)"}
   source:
     page: docs/builtins/set.md
-    row: "| `s.difference(other)`, `s - other` | O(n); O(n+m) if `other` is not a set | O(n) |"
+    row: >-
+      | `s.difference(other)`, `s - other`, `set.__sub__(other)` | O(n); O(n+m) if `other` is
+      not a set | O(n) |
 
 - id: list-del-slice
   stratum: tail
@@ -856,7 +858,7 @@
   case: worst
   time: {key: "O(n - i)"}
   space: {key: "O(j - i)"}
-  source: {page: docs/builtins/list.md, row: "| `del l[i:j]` | O(n-i) | O(j-i) |"}
+  source: {page: docs/builtins/list.md, row: "| `del l[i:j]`, `list.__delitem__(slice)` | O(n-i) | O(j-i) |"}
 
 - id: list-slice-assign
   stratum: tail
@@ -870,8 +872,8 @@
   source:
     page: docs/builtins/list.md
     row: >-
-      | `l[i:j] = t` | O(j-i) if len(t) == j-i, otherwise O(n-i+len(t)) amortized |
-      O(j-i+len(t)) |
+      | `l[i:j] = t`, `list.__setitem__(slice, t)` | O(j-i) if len(t) == j-i, otherwise
+      O(n-i+len(t)) amortized | O(j-i+len(t)) |
 
 - id: list-eq-different-lengths
   stratum: tail
@@ -880,7 +882,7 @@
   case: worst
   time: {key: "O(1)"}
   space: {key: "O(1)"}
-  source: {page: docs/builtins/list.md, row: "| `l1 == l2` | O(n) | O(1) | O(1) when the lengths differ"}
+  source: {page: docs/builtins/list.md, row: "| `l1 == l2`, `l1 != l2`, `list.__eq__(l2)`, `list.__ne__(l2)` | O(n) | O(1) | O(1) when the lengths differ"}
 
 - id: heapq-nlargest
   stratum: tail
@@ -911,7 +913,7 @@
   case: worst
   time: {key: "O(p + q)", accept: ["O(q + p)"]}
   space: {key: "O(p + q)", accept: ["O(q + p)"]}
-  source: {page: docs/stdlib/itertools.md, row: "| `product(iter1, iter2, ...)` | O(k + Σnᵢ + k×n₁×n₂×...×nₖ) total | O(k + Σnᵢ) init + O(k) per item |"}
+  source: {page: docs/stdlib/itertools.md, row: "| `product(iter1, iter2, ...)`, `product.__next__()` | O(k + Σnᵢ + k×n₁×n₂×...×nₖ) total | O(k + Σnᵢ) init + O(k) per item |"}
 
 - id: sequencematcher-create
   stratum: tail
@@ -1031,7 +1033,7 @@
   case: worst
   time: {key: "O(1)"}
   space: {key: "O(1)"}
-  source: {page: docs/builtins/range.md, row: "| `x in r` | O(1) | O(1) |"}
+  source: {page: docs/builtins/range.md, row: "| `x in r`, `range.__contains__(x)` | O(1) | O(1) |"}
 
 - id: range-contains-float
   stratum: tail
@@ -1051,7 +1053,7 @@
   case: average
   time: {key: "O(n + m)", accept: ["O(m + n)"]}
   space: {key: "O(n + m)", accept: ["O(m + n)"]}
-  source: {page: docs/builtins/dict.md, row: '| `d \| other` | O(n + m) | O(n + m) |'}
+  source: {page: docs/builtins/dict.md, row: '| `d \| other`, `dict.__or__(other)` | O(n + m) | O(n + m) |'}
 
 - id: chainmap-getitem
   stratum: tail
@@ -1062,7 +1064,7 @@
   case: worst
   time: {key: "O(i)", accept: ["O(i + 1)", "O(1 + i)"]}
   space: {key: "O(1)"}
-  source: {page: docs/stdlib/collections.md, row: "| `cm[key]` | O(i) | O(1) |"}
+  source: {page: docs/stdlib/collections.md, row: "| `cm[key]`, `ChainMap.__getitem__(key)` | O(i) | O(1) |"}
 
 - id: chainmap-to-dict
   stratum: tail

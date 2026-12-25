@@ -1,16 +1,17 @@
 """Tests for docs/stdlib/codeop.md.
 
-The page prices every compiling call at O(n) in the length of the source it is
-given, and the two constructors at O(1). Space is settled by traced
-allocation, time by a ratio over a sixteen-fold step in the source, and the
-behavioural claims - what each call returns, which flags survive between
-calls, what a constructor does - by observation.
+The page prices every compiling call - `compile_command()`, and calling an
+instance, `Compile.__call__()` and `CommandCompiler.__call__()` - at O(n) in
+the length of the source it is given, and the two constructors at O(1).
+Space is settled by traced allocation, time by a ratio over a sixteen-fold
+step in the source, and the behavioural claims - what each call returns,
+which flags survive between calls, what a constructor does - by observation.
 
 Measurement scope:
 
 * `compile_command()`, a `Compile` instance and a `CommandCompiler` instance
-  each compile a list display of 2,000 and of 20,000 elements (about 10 KB and
-  100 KB of source). The traced peak grows more than 5x and less than 30x over
+  each compile a list display of 2,000 and of 20,000 elements (about 6 KB and
+  60 KB of source). The traced peak grows more than 5x and less than 30x over
   that tenfold step: a constant-space call would stay flat and a quadratic one
   would grow about 100x. In a timing test, 16x the source (5,000 to 80,000
   elements) costs between 4x and 64x, which excludes both O(1) and O(n^2).
@@ -52,6 +53,7 @@ Not settled here:
 from __future__ import annotations
 import __future__
 
+import ast
 import code
 import codeop
 import pathlib
@@ -195,6 +197,37 @@ class TestCompileTakesThreeOfCompilesArguments:
         compiler: Any = codeop.Compile()
         with pytest.raises(TypeError):
             compiler("x = 1", "<input>", "exec", 0, True)
+
+
+class TestFlagsArguments:
+    """`Compile` takes `flags` from 3.13.1, `compile_command()` from 3.14, where
+    they reach the check for complete input and not the code object."""
+
+    @pytest.mark.skipif(sys.version_info < (3, 13, 1), reason="version: flags are 3.13.1+")
+    def test_compile_applies_them_to_one_call_but_remembers_a_future_feature(self) -> None:
+        compiler: Any = codeop.Compile()
+
+        assert isinstance(compiler("x = 1", "<input>", "exec", ast.PyCF_ONLY_AST), ast.Module)
+        assert not future_flags(compiler("x = 1", "<input>", "exec")) & ANNOTATIONS
+
+        assert future_flags(compiler("x = 1", "<input>", "exec", ANNOTATIONS)) & ANNOTATIONS
+        assert future_flags(compiler("x = 1", "<input>", "exec")) & ANNOTATIONS
+
+    @pytest.mark.skipif(sys.version_info < (3, 14), reason="version: flags are 3.14+")
+    def test_compile_command_passes_them_to_the_check_only(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        seen: list[bool] = []
+
+        def recording(source: Any, filename: Any, symbol: Any, flags: int) -> Any:
+            seen.append(bool(flags & ANNOTATIONS))
+            return compile(source, filename, symbol, flags, dont_inherit=True)
+
+        monkeypatch.setattr(codeop, "compile", recording, raising=False)
+        check: Any = codeop.compile_command
+
+        assert not future_flags(check("x = 1", flags=ANNOTATIONS)) & ANNOTATIONS
+        assert seen == [True, False]
 
 
 class TestFutureStatementsAreRemembered:

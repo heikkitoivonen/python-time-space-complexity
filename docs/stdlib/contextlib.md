@@ -6,7 +6,9 @@ redirecting output. What it adds is a constant amount of work per entry, exit an
 callback; the work of setup and cleanup is whatever the code you hand it does.
 
 `k` is the callbacks registered on an `ExitStack` or `AsyncExitStack`, and `g` is the exceptions
-in an exception group, nested groups included. The work a callback, an `__enter__` or `__exit__`
+in an exception group, nested groups included. `u` is the entries in a decorated function's
+`__dict__`, which decorating copies as `functools.wraps` does, and `L` is the classes in the MRO of
+a class checked against the abstract base classes. The work a callback, an `__enter__` or `__exit__`
 method, or a generator's code before and after its `yield` does of its own is priced O(1), and so
 is matching an exception against the few types given to `suppress()` and each `os.getcwd()` or
 `os.chdir()` call `chdir()` makes: the rows price what `contextlib` adds around that work.
@@ -17,22 +19,23 @@ is matching an exception against the few types given to `suppress()` and each `o
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `@contextlib.contextmanager`, `@contextlib.asynccontextmanager` | O(1) | O(1) | Wraps the generator function; nothing runs yet |
-| Calling the decorated function | O(1) | O(1) | Builds a new generator and its wrapper; the function body does not start |
-| Entering the `with` or `async with` | O(1) | O(1) | Runs the generator to its `yield` |
-| Leaving the `with` or `async with` | O(1) | O(1) | Resumes the generator, throwing in the exception if there is one. Each object is single use: a second `with` on it raises |
-| Using the returned object as a decorator | O(1) per call | O(1) | Builds a fresh generator for every call of the decorated function |
+| `@contextlib.contextmanager`, `@contextlib.asynccontextmanager` | O(u) | O(u) | Wraps the generator function, copying its metadata; nothing runs yet |
+| Calling the decorated function | O(1) | O(1) | Builds a new generator and its wrapper, a `_GeneratorContextManager` or `_AsyncGeneratorContextManager`; the function body does not start |
+| Entering the `with` or `async with`: `_GeneratorContextManager.__enter__()`, `_AsyncGeneratorContextManager.__aenter__()` | O(1) | O(1) | Runs the generator to its `yield` and returns what it yielded |
+| Leaving the `with` or `async with`: `_GeneratorContextManager.__exit__(typ, value, traceback)`, `_AsyncGeneratorContextManager.__aexit__(typ, value, traceback)` | O(1) | O(1) | Resumes the generator, throwing in the exception if there is one. Each object is single use: a second `with` on it raises |
+| Using the returned object as a decorator, `_GeneratorContextManager.__call__(func)`, `_AsyncGeneratorContextManager.__call__(func)` | O(u) to decorate, O(1) per call | O(u) | Builds a fresh generator each time a call of the decorated function runs |
 
 ### ExitStack
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `contextlib.ExitStack()` | O(1) | O(1) | An empty stack of callbacks |
+| `with ExitStack() as stack`, `ExitStack.__enter__()` | O(1) | O(1) | Returns the stack itself |
 | `ExitStack.enter_context(cm)` | O(1) | O(1) | Calls `cm.__enter__()`, then pushes its `__exit__`; returns what `__enter__` returned |
 | `ExitStack.push(exit)` | O(1) | O(1) | Pushes an `__exit__`-style callable, or the `__exit__` of an object that has one; either can suppress the exception |
 | `ExitStack.callback(callback, /, *args, **kwds)` | O(1) | O(1) | Pushes a call that ignores the exception and cannot suppress it |
 | `ExitStack.pop_all()` | O(1) | O(1) | Moves the whole stack to a new `ExitStack` without copying it and leaves this one empty |
-| `ExitStack.close()`, leaving the `with` | O(k) | O(1) | Calls every callback once, last pushed first, and empties the stack; a callback that suppresses hides the exception from the ones below it. Space excludes exceptions the callbacks raise |
+| `ExitStack.close()`, leaving the `with`, `ExitStack.__exit__(*exc_details)` | O(k) | O(1) | Calls every callback once, last pushed first, and empties the stack; a callback that suppresses hides the exception from the ones below it. Space excludes exceptions the callbacks raise |
 | Unwinding when every exit raises while handling the exception before it | O(k²) | O(k) | A `@contextmanager` whose cleanup raises does this: each raise walks the context chain of the exception it is handling, which grows by one per exit |
 
 ### AsyncExitStack
@@ -40,34 +43,40 @@ is matching an exception against the few types given to `suppress()` and each `o
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
 | `contextlib.AsyncExitStack()` | O(1) | O(1) | Takes synchronous and asynchronous callbacks on one stack |
+| `async with AsyncExitStack() as stack`, `AsyncExitStack.__aenter__()` | O(1) | O(1) | Returns the stack itself |
 | `AsyncExitStack.enter_async_context(cm)` | O(1) | O(1) | Awaits `cm.__aenter__()`, then pushes its `__aexit__` |
 | `AsyncExitStack.push_async_exit(exit)` | O(1) | O(1) | As `push()`, for an `__aexit__`-style coroutine function or an object with `__aexit__` |
 | `AsyncExitStack.push_async_callback(callback, /, *args, **kwds)` | O(1) | O(1) | As `callback()`, awaiting the coroutine it returns |
 | `AsyncExitStack.enter_context(cm)`, `push(exit)`, `callback(...)`, `pop_all()` | O(1) | O(1) | The synchronous forms, as on `ExitStack` |
-| `AsyncExitStack.aclose()`, leaving the `async with` | O(k) | O(1) | As `ExitStack.close()`, awaiting the asynchronous callbacks; the same O(k²) when every exit raises while handling the exception before it |
+| `AsyncExitStack.aclose()`, leaving the `async with`, `AsyncExitStack.__aexit__(*exc_details)` | O(k) | O(1) | As `ExitStack.close()`, awaiting the asynchronous callbacks; the same O(k²) when every exit raises while handling the exception before it |
 
 ### Single-purpose context managers
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `contextlib.closing(thing)` | O(1) | O(1) | Calls `thing.close()` once on the way out, whether or not the block raised |
-| `contextlib.aclosing(thing)` | O(1) | O(1) | Python 3.10+; awaits `thing.aclose()` once on the way out |
-| `contextlib.nullcontext(enter_result=None)` | O(1) | O(1) | Returns `enter_result` and does nothing else; usable with `async with` from Python 3.10 |
-| `contextlib.suppress(*exceptions)` | O(1) | O(1) | An exception matching one of the types ends the block and execution continues after it |
-| Leaving `suppress` with an exception group | O(g) | O(g) | Python 3.12+: the group is split, the matching exceptions are dropped and the rest re-raised as a new group |
-| `contextlib.redirect_stdout(new_target)`, `contextlib.redirect_stderr(new_target)` | O(1) | O(1) | Replaces `sys.stdout` or `sys.stderr` for the block, for every thread in the process; the same object can be nested in itself |
-| `contextlib.chdir(path)` | O(1) | O(1) | Python 3.11+; changes the working directory of the whole process for the block; the same object can be nested in itself |
+| `contextlib.closing(thing)`, `closing.__enter__()`, `closing.__exit__(*exc_info)` | O(1) | O(1) | Entering returns `thing`; leaving calls `thing.close()` once, whether or not the block raised |
+| `contextlib.aclosing(thing)`, `aclosing.__aenter__()`, `aclosing.__aexit__(*exc_info)` | O(1) | O(1) | Python 3.10+; entering returns `thing`; leaving awaits `thing.aclose()` once |
+| `contextlib.nullcontext(enter_result=None)`, `nullcontext.__enter__()`, `nullcontext.__exit__(*excinfo)`, `nullcontext.__aenter__()`, `nullcontext.__aexit__(*excinfo)` | O(1) | O(1) | Entering returns `enter_result` and leaving does nothing; usable with `async with` from Python 3.10 |
+| `contextlib.suppress(*exceptions)`, `suppress.__enter__()`, `suppress.__exit__(exctype, excinst, exctb)` | O(1) | O(1) | An exception matching one of the types ends the block and execution continues after it |
+| Leaving `suppress` with an exception group, `suppress.__exit__(exctype, excinst, exctb)` | O(g) | O(g) | Python 3.12+: the group is split, the matching exceptions are dropped and the rest re-raised as a new group |
+| `contextlib.redirect_stdout(new_target)`, `contextlib.redirect_stderr(new_target)`, `redirect_stdout.__enter__()`, `redirect_stdout.__exit__(exctype, excinst, exctb)`, `redirect_stderr.__enter__()`, `redirect_stderr.__exit__(exctype, excinst, exctb)` | O(1) | O(1) | Entering saves the current stream and returns `new_target`, which replaces `sys.stdout` or `sys.stderr` for the block, for every thread; leaving restores the saved stream. The same object can be nested in itself |
+| `contextlib.chdir(path)`, `chdir.__enter__()`, `chdir.__exit__(*excinfo)` | O(1) | O(1) | Python 3.11+; entering saves `os.getcwd()` and changes the working directory of the whole process for the block; leaving changes back to the saved one. The same object can be nested in itself |
 
 ### Base classes
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `contextlib.ContextDecorator`, `contextlib.AsyncContextDecorator` | O(1) per call | O(1) | A subclass instance used as a decorator wraps each call in `with` on that same instance; from Python 3.15 a decorated generator, coroutine or async generator function is wrapped across its iteration or await instead. `AsyncContextDecorator` is Python 3.10+ |
-| `contextlib.AbstractContextManager`, `contextlib.AbstractAsyncContextManager` | O(1) | O(1) | `__enter__` and `__aenter__` return `self`; an `isinstance()` check looks for the methods through the class's MRO the first time and is cached per class after that |
+| `contextlib.ContextDecorator`, `contextlib.AsyncContextDecorator` | O(1) | O(1) | Mixins for a class that defines `__enter__` and `__exit__`, or `__aenter__` and `__aexit__`; `AsyncContextDecorator` is Python 3.10+ |
+| Decorating with an instance, `ContextDecorator.__call__(func)`, `AsyncContextDecorator.__call__(func)` | O(u) to decorate, O(1) per call | O(u) | The wrapper runs each call in `with`, or `async with`, on that same instance. `ContextDecorator` closes the context when the call returns, so a generator or coroutine runs outside it, until Python 3.15, which wraps a generator, coroutine or async generator function across its iteration or await. `AsyncContextDecorator` wraps a coroutine function across its await on every version, and from Python 3.15 also wraps a generator or async generator function across its iteration |
+| `contextlib.AbstractContextManager`, `contextlib.AbstractAsyncContextManager` | O(1) | O(1) | Base classes; a subclass whose `__exit__`, or `__aexit__`, is still the abstract one cannot be instantiated |
+| `AbstractContextManager.__enter__()`, `AbstractAsyncContextManager.__aenter__()` | O(1) | O(1) | Return `self` |
+| `AbstractContextManager.__exit__(exc_type, exc_value, traceback)`, `AbstractAsyncContextManager.__aexit__(exc_type, exc_value, traceback)` | O(1) | O(1) | Abstract; the inherited body returns `None`, so a `super()` call never suppresses |
+| The structural hook a first `isinstance()` or `issubclass()` check of a class calls, `AbstractContextManager.__subclasshook__(C)`, `AbstractAsyncContextManager.__subclasshook__(C)` | O(L) | O(1) | Looks for `__enter__` and `__exit__`, or `__aenter__` and `__aexit__`, through the MRO of `C`; the check's answer is cached per class after that. For a class lacking one the hook returns `NotImplemented` and the check goes on to the registry and subclass walk that [abc](abc.md) prices. The hook answers only for the ABC that defines it: a subclass of either inherits one that returns `NotImplemented` |
+| `AbstractContextManager[T]`, `AbstractContextManager.__class_getitem__(T)`, `AbstractAsyncContextManager.__class_getitem__(T)` | O(1) | O(1) | A `types.GenericAlias` for type annotations |
 
 ## Generator-Based Context Managers
 
-`@contextmanager` turns a generator into a context manager. The decorator itself does no work.
+`@contextmanager` turns a generator into a context manager. The decorator itself runs nothing.
 Every call of the decorated function builds a new generator, which runs to its `yield` on entry
 and past it on exit, so a generator-based context manager is single use: build a new one for each
 `with`.
@@ -132,7 +141,7 @@ else:
 ### As a Decorator
 
 The object a `@contextmanager` function returns can also decorate a function. Each call of the
-decorated function then builds a fresh generator, so the setup runs once per call.
+decorated function then builds a fresh generator when it runs, so the setup runs once per call.
 
 ```python
 from contextlib import contextmanager
@@ -346,9 +355,9 @@ if sys.version_info >= (3, 12):
 
 ## Redirecting Output and the Working Directory
 
-`redirect_stdout()`, `redirect_stderr()` and `chdir()` each swap one piece of process-wide state
-for the block and restore it after, in O(1). Process-wide means every thread sees the change, so
-none of them is a way to capture one thread's output or give one thread its own directory.
+`redirect_stdout()`, `redirect_stderr()` and `chdir()` each swap one piece of global state for
+the block and restore it after, in O(1). Every thread sees the change, so none of them is a way to
+capture one thread's output or give one thread its own directory.
 
 ```python
 import io
@@ -446,9 +455,10 @@ assert counter == {"n": 2}
   `async with`
 - **Python 3.11+**: Added `chdir()`
 - **Python 3.12+**: `suppress()` handles exception groups
-- **Python 3.15+**: `ContextDecorator` and `AsyncContextDecorator`, and so `@contextmanager` and
-  `@asynccontextmanager` objects used as decorators, keep the context open while a decorated
-  generator is iterated or a coroutine awaited, rather than closing it when the call returns
+- **Python 3.15+**: `ContextDecorator`, and so a `@contextmanager` object used as a decorator,
+  keeps the context open while a decorated generator is iterated or a coroutine awaited, rather
+  than closing it when the call returns; `AsyncContextDecorator`, and so an `@asynccontextmanager`
+  object, also decorates generator and async generator functions
 
 ## Related Modules
 

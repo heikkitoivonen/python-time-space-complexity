@@ -6,13 +6,13 @@ The `gzip` module reads and writes the gzip file format: DEFLATE-compressed data
 DEFLATE works through a fixed 32 KiB window, so a stream is decoded as its bytes arrive and
 nothing in the module holds a whole file unless you ask it to.
 
-`m` is uncompressed bytes and `n` is compressed bytes. `c` is the bytes passed to one write,
-`r` the larger of the bytes a read asks for and the bytes it returns, `k` the uncompressed bytes a
-seek passes over, and `s` the gzip members concatenated in one input. The DEFLATE window, zlib's
-working memory and `GzipFile`'s read and write buffers are fixed sizes that do not grow with the
-input, so the bounds price them at O(1). The bounds assume compressed bytes produce output: input
-that produces none, such as empty members or long zero padding, is passed over in a read or seek
-at a cost outside them.
+`m` is uncompressed bytes and `n` is compressed bytes. `c` is the bytes passed to one write, `r` the
+larger of the bytes a read asks for and the bytes it returns, `k` the uncompressed bytes a seek
+passes over, and `s` the gzip members concatenated in one input. The DEFLATE window, zlib's working
+memory and `GzipFile`'s read and write buffers are fixed sizes that do not grow with the input, and
+the file name a header stores is short, so the bounds price them at O(1). The bounds assume
+compressed bytes produce output: input that produces none, such as empty members or long zero
+padding, is passed over in a read or seek at a cost outside them.
 
 ## Complexity Reference
 
@@ -20,7 +20,7 @@ at a cost outside them.
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `gzip.compress(data, compresslevel=9, *, mtime=0)` | O(m) | O(n) | Linear at every level; the level changes the constant, not the growth. Memory follows the output, not the input |
+| `gzip.compress(data, compresslevel=6, *, mtime=0)` | O(m) | O(n) | Linear at every level; the level changes the constant, not the growth. Memory follows the output, not the input |
 | `gzip.decompress(data)` | O(n + m) | O(n + m) | One member. m can be far larger than n |
 | `gzip.decompress(data)` over s concatenated members | O(n + m) from 3.14.11 and 3.15.3; O(s·n + m) before | O(n + m) | Earlier releases copy the rest of the input again for each member after the first. A `GzipFile` over the same bytes recopies at most one read buffer per member |
 
@@ -28,10 +28,11 @@ at a cost outside them.
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
-| `gzip.open(filename, mode='rb', compresslevel=9, encoding=None, errors=None, newline=None)` | O(1) | O(1) | Reads nothing yet; text modes wrap the `GzipFile` in `io.TextIOWrapper` |
-| `gzip.GzipFile(filename=None, mode=None, compresslevel=9, fileobj=None, mtime=None)` | O(1) | O(1) | Binary only. Write modes write the header at once; `close()` closes the underlying file only if the `GzipFile` opened it |
+| `gzip.open(filename, mode='rb', compresslevel=6, encoding=None, errors=None, newline=None)` | O(1) | O(1) | Reads nothing yet; text modes wrap the `GzipFile` in `io.TextIOWrapper` |
+| `gzip.GzipFile(filename=None, mode=None, compresslevel=6, fileobj=None, mtime=None)` | O(1) | O(1) | Binary only. Write modes write the header at once; `close()` closes the underlying file only if the `GzipFile` opened it |
 | `GzipFile.read(size=-1)`, `GzipFile.read1(size=-1)`, `GzipFile.readinto(b)`, `GzipFile.readinto1(b)` | O(r) | O(r) | `read()` with no size is O(m); `read1()` with no size returns at most one buffer. Concatenated members are read in turn |
-| `GzipFile.readline(size=-1)`, `GzipFile.readlines(size=-1)`, iterating a `GzipFile` | O(r) | O(r) | |
+| `iter(f)`, `GzipFile.__iter__()` | O(1) | O(1) | Returns the file itself; raises `ValueError` once it is closed |
+| `GzipFile.readline(size=-1)`, `GzipFile.readlines(size=-1)`, `next(f)`, `GzipFile.__next__()`, iterating a `GzipFile` | O(r) | O(r) | `next()` returns one line, so r is that line's length. In write mode these raise `io.UnsupportedOperation`, or `AttributeError` on 3.11 |
 | `GzipFile.peek(n)` | O(1) | O(1) | Returns what is buffered, decompressing one buffer only when nothing is; `n` does not bound the result |
 | `GzipFile.seek(offset, whence=io.SEEK_SET)` in read mode | O(k) | O(1) | Emulated by decompressing: forward from the current position, or from the start of the file for a backward seek past the read buffer. The first `SEEK_END` decompresses to the end to learn the size, which is then kept |
 | `GzipFile.seek(offset, whence=io.SEEK_SET)` in write mode | O(k) | O(1) | Forward only: writes k zero bytes. A backward seek raises `OSError`, `SEEK_END` raises `ValueError` |
@@ -39,9 +40,12 @@ at a cost outside them.
 | `GzipFile.tell()` | O(1) | O(1) | Uncompressed position |
 | `GzipFile.write(data)`, `GzipFile.writelines(seq)` | O(c) | O(c) | c counts every item of `seq`. Compressed output reaches the file as zlib's buffers fill |
 | `GzipFile.flush(zlib_mode=zlib.Z_SYNC_FLUSH)` | O(1) | O(1) | With the default `zlib_mode`, everything written so far reaches the file and can be decompressed from it |
-| `GzipFile.close()` | O(1) | O(1) | In write mode ends the member with its CRC and length |
+| `with gzip.GzipFile(...) as f`, `GzipFile.__enter__()` | O(1) | O(1) | Returns the file itself; raises `ValueError` once it is closed |
+| `GzipFile.close()`, `GzipFile.__exit__(exc_type, exc_value, traceback)` | O(1) | O(1) | In write mode writes what is still buffered and ends the member with its CRC and length. Leaving a `with` block calls `close()` and does not suppress an exception |
+| `GzipFile.__del__()` | O(1) | O(1) | A file collected while still open calls `close()`; an error from that `close()` is not raised. On 3.12 to 3.14, a writer held only by a reference cycle can lose its buffered data and trailer this way; on every version it can if the cycle also holds the only reference to a `fileobj` passed to it, which can be closed first. From 3.14 an unclosed writer first emits a `ResourceWarning`, and is not closed if a warning filter turns that into an error |
 | `GzipFile.mtime` | O(1) | O(1) | The timestamp in the last member header read; `None` until a read has passed the first header |
 | `GzipFile.mode`, `GzipFile.name`, `GzipFile.closed`, `GzipFile.fileno()`, `GzipFile.readable()`, `GzipFile.writable()`, `GzipFile.seekable()` | O(1) | O(1) | `mode` is `'rb'` or `'wb'` from Python 3.13; `seekable()` is `True` in both modes |
+| `repr(f)`, `GzipFile.__repr__()` | O(u) | O(u) | u is the length of the underlying file object's `repr()`, from which the result is built |
 
 ### Exceptions
 
@@ -210,6 +214,7 @@ assert size == 4_000_000
 - **Python 3.14+**: `compress()` writes an mtime of 0 by default, so equal input gives equal
   output; before, it writes the current time
 - **Python 3.14+**: The module is also available as `compression.gzip`
+- **Python 3.15+**: `compresslevel` defaults to 6; before, it defaults to 9
 - **Python 3.14.11+ and 3.15.3+**: `decompress()` no longer recopies the rest of the input per
   member, so s members cost O(n + m)
 

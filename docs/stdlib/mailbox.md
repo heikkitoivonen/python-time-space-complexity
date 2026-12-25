@@ -24,7 +24,7 @@ sequences in the set being read or written, and `q` is the keys those sequences 
 ranges are expanded - which a compact `1-100000` makes much the larger of the three. One filesystem call - open, stat, rename, unlink, link - is
 treated as O(1), and a directory listing as O(e). A sequence name is treated as O(1) to carry,
 compare and write, the way a folder's own names are: `K` counts them, and nothing here is
-expressed in their bytes. A space cell marked *retained* is what the call still holds when it
+expressed in their bytes. A label is treated the same way, and `L` counts them. A space cell marked *retained* is what the call still holds when it
 returns; every line-oriented scan here - the single-file tables of contents and `.mh_sequences` -
 peaks a line higher than that.
 
@@ -39,16 +39,21 @@ the subclass's plus what the base adds.
 |-----------|------|-------|-------|
 | `mailbox.Mailbox(path, factory=None, create=True)` | O(1) | O(1) | Records the absolute path and the factory; subclasses do the format-specific setup |
 | `Mailbox.add(message)` | O(1) | O(1) | Abstract: raises `NotImplementedError`. See each format |
-| `Mailbox.remove(key)` | O(1) | O(1) | Abstract. `del mailbox[key]` calls it |
+| `Mailbox.remove(key)` | O(1) | O(1) | Abstract |
+| `del mailbox[key]`, `Mailbox.__delitem__(key)` | Same as `remove()` | Same as `remove()` | Calls it; a missing key raises `KeyError` |
+| `mailbox[key] = message`, `Mailbox.__setitem__(key, message)` | O(1) | O(1) | Abstract. Every format replaces and never adds: a missing key raises `KeyError` and leaves the mailbox as it was |
+| `key in mailbox`, `Mailbox.__contains__(key)`, `len(mailbox)`, `Mailbox.__len__()` | O(1) | O(1) | Abstract |
+| `mailbox[key]`, `Mailbox.__getitem__(key)` | Same as `get_message()`, or `get_file()` plus the factory | Same | Calls `get_message(key)`, or passes `get_file(key)` to `factory` when one was given |
 | `Mailbox.discard(key)` | Same as `remove()` | Same as `remove()` | `remove()` with `KeyError` swallowed |
 | `Mailbox.get(key, default=None)` | Same as `mailbox[key]` | Same as `mailbox[key]` | `mailbox[key]` with `KeyError` swallowed |
-| `Mailbox.get_message(key)` | O(1) | O(1) | Abstract. `mailbox[key]` calls it, or passes `get_file(key)` to `factory` when one was given |
+| `Mailbox.get_message(key)` | O(1) | O(1) | Abstract |
 | `Mailbox.get_bytes(key)` | O(1) | O(1) | Abstract |
 | `Mailbox.get_file(key)` | O(1) | O(1) | Abstract |
 | `Mailbox.get_string(key)` | O(m) | O(m) | Parses the bytes and renders them again, so the message is walked twice |
 | `Mailbox.iterkeys()` | O(1) | O(1) | Abstract |
 | `Mailbox.keys()` | O(`iterkeys` + n) | O(`iterkeys` + n) | Materializes the iterator |
-| `Mailbox.itervalues()`, iterating a mailbox | O(`iterkeys` + n·`mailbox[key]`) | O(`iterkeys` + `mailbox[key]`) | One message at a time; a key the format can no longer resolve is skipped. With the default factory that is O(n·m) plus the key walk on every format but `MH`, where each message re-reads the sequences |
+| `iter(mailbox)`, `Mailbox.__iter__()`, `Mailbox.itervalues()` | O(1) | O(1) | A generator over the messages, not the keys; it reads nothing until the first is asked for |
+| Iterating a mailbox | O(`iterkeys` + n·`mailbox[key]`) | O(`iterkeys` + `mailbox[key]`) | Each message is read as the loop reaches it. On a directory format one deleted before then is skipped; on a single-file one, a change in the number of messages makes the next step raise `RuntimeError`. With the default factory that is O(n·m) plus the key walk, plus each message's labels on `Babyl`; on `MH` each message re-reads the sequences instead |
 | `Mailbox.values()` | Same as iterating | O(`iterkeys` + n·`mailbox[key]`) | Holds every message at once |
 | `Mailbox.iteritems()` | Same as iterating | Same as iterating | `itervalues()` paired with its key |
 | `Mailbox.items()` | Same as iterating | O(`iterkeys` + n·`mailbox[key]`) | Holds every message at once |
@@ -57,6 +62,9 @@ the subclass's plus what the base adds.
 | `Mailbox.clear()` | O(`keys` + n·`remove`) | O(`keys`) | One `discard()` per key; on a single-file format the rewrite lands in the next `flush()` |
 | `Mailbox.update(arg)` | O(u·`__setitem__`) | O(`__setitem__`) | u = pairs supplied; a missing key is collected and raises `KeyError` at the end, after the rest are written |
 | `Mailbox.flush()`, `Mailbox.lock()`, `Mailbox.unlock()`, `Mailbox.close()` | O(1) | O(1) | Abstract |
+| `with mailbox:`, `Mailbox.__enter__()` | Same as `lock()` | Same as `lock()` | Python 3.15+; locks, then returns the mailbox itself |
+| Leaving the `with` block, `Mailbox.__exit__()` | Same as `close()` | Same as `close()` | Python 3.15+; closes also when the block raised, so a single-file format flushes its pending removals then too |
+| `mailbox.Mailbox[mailbox.mboxMessage]`, `Mailbox.__class_getitem__()` | O(1) | O(1) | A `types.GenericAlias` for type annotations; every format inherits it |
 
 ### Maildir
 
@@ -71,12 +79,12 @@ rows below are the work after that lookup.
 | `mailbox.Maildir(dirname, factory=None, create=True)` | O(1) | O(1) | Creates `tmp`, `new` and `cur` when absent; lists nothing. `create=False` on a missing directory raises `NoSuchMailboxError` |
 | `Maildir.add(message)` | O(m) | O(m) | Writes `tmp`, then links into `new` or the message's own subdirectory; no directory scan |
 | `Maildir.remove(key)`, `Maildir.discard(key)` | O(1) on a cached key, O(e) otherwise | O(e) | One unlink; a key the table of contents has lost costs a re-list |
-| `Maildir.__setitem__(key, message)` | O(e + m) | O(e + m) | Adds under a temporary name, then renames over the old one; finding the temporary name costs a listing |
+| `maildir[key] = message`, `Maildir.__setitem__(key, message)` | O(e + m) | O(e + m) | Adds under a temporary name, then renames over the old one; finding the temporary name costs a listing |
 | `Maildir.get_message(key)` | O(m) | O(m) | Parses the file and restores the subdirectory, info and delivery date |
 | `Maildir.get_bytes(key)` | O(m) | O(m) | |
 | `Maildir.get_file(key)` | O(1) | O(1) | Opens the file and wraps it; nothing is read until you read it |
 | `Maildir.iterkeys()` | O(e) | O(e) | Lists both directories, then stats each key |
-| `Maildir.__contains__(key)`, `len(maildir)` | O(e) | O(e) | Both re-list; see *Counting Re-Lists the Directories* |
+| `key in maildir`, `Maildir.__contains__(key)`, `len(maildir)`, `Maildir.__len__()` | O(e) | O(e) | Both re-list; see *Counting Re-Lists the Directories* |
 | `Maildir.get_info(key)` | O(f) | O(f) | Python 3.13+. Read out of the filename, not the message |
 | `Maildir.set_info(key, info)` | O(f) | O(f) | Python 3.13+. One rename; identical info is not renamed |
 | `Maildir.get_flags(key)` | O(f) | O(f) | Python 3.13+ |
@@ -101,13 +109,13 @@ Every message in one file, each introduced by a `From ` line.
 | First keyed operation on an open mailbox | O(F) | O(n) retained | Reads the file once to find the message boundaries, then keeps two offsets per message |
 | `mbox.add(message)` | O(m) after the table of contents | O(m) | Appends; the file is not rewritten, so the pending work is a sync |
 | `mbox.remove(key)` | O(1) after the table of contents | O(1) | Drops the offsets and marks the mailbox pending; the file is untouched until `flush()` |
-| `mbox.__setitem__(key, message)` | O(m) after the table of contents | O(m) | Appends the replacement and points the key at it; the superseded copy goes at the next `flush()` |
+| `mbox[key] = message`, `mbox.__setitem__(key, message)` | O(m) after the table of contents | O(m) | Appends the replacement and points the key at it; the superseded copy goes at the next `flush()` |
 | `mbox.get_message(key)` | O(m) after the table of contents | O(m) | Seeks to the offset and parses that range |
 | `mbox.get_bytes(key, from_=False)` | O(m) after the table of contents | O(m) | `from_=True` keeps the `From ` line |
 | `mbox.get_string(key, from_=False)` | O(m) after the table of contents | O(m) | `get_bytes()` parsed and rendered again, so the message is walked twice |
 | `mbox.get_file(key, from_=False)` | O(1) after the table of contents | O(1) | A window on the mailbox file, not a copy; reading it is what costs, and it stops being readable when the mailbox closes |
 | `mbox.iterkeys()` | O(n) after the table of contents | O(1) | Integer keys in insertion order, from the table of contents |
-| `mbox.__contains__(key)`, `len(mbox)` | O(1) after the table of contents | O(1) | Dictionary operations on the offsets |
+| `key in mbox`, `mbox.__contains__(key)`, `len(mbox)`, `mbox.__len__()` | O(1) after the table of contents | O(1) | Dictionary operations on the offsets |
 | `mbox.flush()` | O(B + n log n) after a removal or replacement, O(1) otherwise | O(n) held and O(B) on disk | Copies the surviving messages into a fresh file in key order and renames it over the old one, leaving removed and superseded bytes behind; after only `add()` calls it syncs and returns. A mailbox whose size changed underneath is rejected before anything is copied, with `ExternalClashError` |
 | `mbox.lock()`, `mbox.unlock()` | O(1) | O(1) | An `lockf` range lock plus a `.lock` file beside the mailbox; a lock another process holds raises `ExternalClashError` |
 | `mbox.close()` | Same as `flush()` | Same as `flush()` | Flushes, unlocks, then closes |
@@ -132,13 +140,13 @@ One file per message, named by its integer key, in a single directory.
 | `mailbox.MH(path, factory=None, create=True)` | O(1) | O(1) | Creates the directory and an empty `.mh_sequences` when absent; lists nothing |
 | `MH.add(message)` | O(e + n log n + m) | O(e + m) | The new key is one past the highest, so every add lists and sorts the folder first. An `MHMessage` adds a sequence rewrite, O(e + n log n + S + K·L + q log q) in time and O(e + q) retained in space |
 | `MH.remove(key)` | O(1) | O(1) | Opens the numbered file to prove it exists, then unlinks it |
-| `MH.__setitem__(key, message)` | O(m) | O(m) | Truncates the numbered file and writes. An `MHMessage` adds a sequence rewrite, O(e + n log n + S + K·L + q log q) in time and O(e + q) retained in space; each folder sequence is looked for in the message's list, which is the K·L |
+| `mh[key] = message`, `MH.__setitem__(key, message)` | O(m) | O(m) | Truncates the numbered file and writes. An `MHMessage` adds a sequence rewrite, O(e + n log n + S + K·L + q log q) in time and O(e + q) retained in space; each folder sequence is looked for in the message's list, which is the K·L |
 | `MH.get_message(key)` | O(m + e + n log n + S + q log q + L²) | O(m + e + q) retained | Parses the file, then reads every sequence to label it; each label is checked against the ones already attached, so a message in many sequences pays for it |
 | `MH.get_bytes(key)` | O(m) | O(m) | No sequence lookup, so it is the cheap way to read the text, and the one to use in a loop |
 | `MH.get_file(key)` | O(1) | O(1) | Opens the file and wraps it; nothing is read until you read it |
 | `MH.iterkeys()` | O(e + n log n) | O(e) | Lists the folder, keeps the numeric names and sorts them |
-| `MH.__contains__(key)` | O(1) | O(1) | One stat on the numbered path |
-| `len(mh)` | O(e + n log n) | O(e) | Counts what `iterkeys()` yields |
+| `key in mh`, `MH.__contains__(key)` | O(1) | O(1) | One stat on the numbered path |
+| `len(mh)`, `MH.__len__()` | O(e + n log n) | O(e) | Counts what `iterkeys()` yields |
 | `MH.get_sequences()` | O(e + n log n + S + q log q) | O(e + q) retained | Lists the folder to drop keys with no message, then parses the file; a `1-9` range expands to its members |
 | `MH.set_sequences(sequences)` | O(K + q log q) | O(q) | `K` and `q` are the supplied mapping's names and keys. Rewrites the file, sorting each sequence and collapsing runs back into ranges; an empty sequence is visited and dropped, so K stands on its own |
 | `MH.pack()` | O(e + n log n + S + q log q + c·q) | O(e + q) retained | Moves messages down to close numbering gaps; c = messages moved, each looked up in every sequence. A contiguous run at the front keeps its keys, and a mailbox with no gaps is left alone |
@@ -158,17 +166,23 @@ One file, like `mbox`, plus a label list per message and a second copy of each m
 |-----------|------|-------|-------|
 | `mailbox.Babyl(path, factory=None, create=True)` | O(1) | O(1) | As `mbox` |
 | First keyed operation on an open mailbox | O(F) | O(n + n·L) retained | The scan collects each message's labels along with its offsets |
-| `Babyl.add(message)` | O(m + h) after the table of contents | O(m) | The headers are written twice, as received and again as the visible set. For a `BabylMessage` the second copy is its own visible set, which before 3.14.10 and 3.15.2 is written empty - see the warning below |
-| `Babyl.get_message(key)` | O(m) | O(m) | Reassembles the original headers and body and attaches the labels. Before 3.14.10 and 3.15.2, on a message stored from a `BabylMessage` it raises `AssertionError`, or silently loses the body up to its first blank line - see the warning below |
+| `Babyl.add(message)`, `babyl[key] = message`, `Babyl.__setitem__(key, message)` | O(m + h + L) after the table of contents | O(m + L) | Appends, as `mbox` does. The headers are written twice, as received and again as the visible set. For a `BabylMessage` the second copy is its own visible set, which before 3.14.10 and 3.15.2 is written empty - see the warning below |
+| `Babyl.get_message(key)` | O(m + L) | O(m + L) | Reassembles the original headers and body and attaches the labels. Before 3.14.10 and 3.15.2, on a message stored from a `BabylMessage` it raises `AssertionError`, or silently loses the body up to its first blank line - see the warning below |
 | `Babyl.get_bytes(key)` | O(m) | O(m) | Skips the visible headers |
 | `Babyl.get_file(key)` | O(m) | O(m) | A copy in memory, unlike the window `mbox` and `MMDF` return |
+| `key in babyl`, `Babyl.__contains__(key)`, `len(babyl)`, `Babyl.__len__()` | O(1) after the table of contents | O(1) | As `mbox` |
 | `Babyl.get_labels()` | O(n·L) after the table of contents | O(distinct labels) | Unions every message's labels, then drops the seven Babyl reserves |
+| `Babyl.flush()`, `Babyl.close()` | O(B + n log n + n·L) after a removal or replacement, O(1) otherwise | O(n + distinct labels) held and O(B + distinct labels) on disk | A rewrite collects every label for the file's header. While the table of contents holds labels read from the file it raises `AttributeError` instead, so removed and superseded messages stay on disk |
 | `Babyl.lock()`, `Babyl.unlock()` | O(1) | O(1) | As `mbox` |
 
 ### Message
 
 `mailbox.Message` is an `email.message.Message` with a format's own state attached. The
-subclasses differ only in that state, so they share these construction costs.
+subclasses differ only in that state, so they share these construction costs. `message[name]`,
+`name in message`, `len(message)`, `del message[name]`, iteration over header names,
+`str(message)` and `bytes(message)` are inherited unchanged and priced in [email](email.md); a
+message read from a mailbox that was given no `factory` carries the `compat32` policy, so those
+are the bounds it takes.
 
 | Operation | Time | Space | Notes |
 |-----------|------|-------|-------|
@@ -933,7 +947,8 @@ with tempfile.TemporaryDirectory() as directory:
   `get_message()` has to parse, and only `MH.get_message()` also lists the folder
 - Prefer `Maildir` over `MH` for a mailbox that grows: `MH` lists and sorts the folder on every
   add
-- Iterate a mailbox instead of calling `values()` or `items()` on it
+- Iterate a mailbox instead of calling `values()` or `items()` on it, but loop over `keys()` when
+  the loop adds or deletes: a single-file format raises `RuntimeError` otherwise
 
 ❌ **Avoid**:
 
@@ -950,6 +965,7 @@ with tempfile.TemporaryDirectory() as directory:
 
 ## Version Notes
 
+- **Python 3.15+**: a mailbox is a context manager; `with` locks it and closes it on the way out
 - **Python 3.14.10+ and 3.15.2+**: `Babyl.add()` writes a `BabylMessage`'s visible set, so the
   message reads back whole; earlier releases, 3.13.18 and the older lines included, write it
   empty and the stored message reads back raising `AssertionError` or missing the start of its

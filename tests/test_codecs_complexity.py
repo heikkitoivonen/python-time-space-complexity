@@ -72,6 +72,34 @@ Measurement scope:
   Lib/codecs.py and not measured.
 * `StreamWriter.write()` and `writelines()` are observed through a recording
   stream: one `write()` each, `writelines()` with the joined text.
+* `repr()` of a `CodecInfo` is asserted as a whole string. From 3.13
+  `__getnewargs__()` is asserted to return the four fields as a plain tuple;
+  `copy.copy()` of the `CodecInfo` of every module in the `encodings` package
+  that `lookup()` finds keeps all seven attributes by identity, and the
+  utf-8 one unpickles at every protocol. Before 3.13, `copy.copy()` and
+  unpickling at protocols 2 and up are asserted to raise `TypeError`, and
+  protocols 0 and 1 to round-trip.
+* The four stream classes are observed over a `BytesIO` subclass that counts
+  attribute lookups: reading `tell` from the wrapper looks it up once on the
+  stream and returns the stream's bound method; reading `reset`, which the
+  wrapper defines, looks up nothing there, and neither does `iter()`; the
+  lookups are asserted as a whole, so no other name is looked up. After
+  `read(chars=1)` of six
+  bytes, `tell()` is 6. `with` returns the wrapper and closes the stream,
+  also when the body raises, and the same exception object propagates.
+  `pickle.dumps()`, `copy.copy()` and `copy.deepcopy()` of a wrapper over a
+  `BytesIO` raise `TypeError` naming the class,
+  `__reduce_ex__()` raises at every protocol from 0 to
+  `pickle.HIGHEST_PROTOCOL`, and the stream reader and writer classes of
+  every codec in the `encodings` package refuse `pickle.dumps()`. `iter()`
+  returns the wrapper. Iterating a `StreamReaderWriter` or a `StreamRecoder`
+  over three lines calls the wrapped reader's `__next__()` and `readline()`
+  four times each, alternately, and the recoder's encode once per line.
+* A UTF-7 `readline()` of a one-character line followed by a run of 2,000
+  CJK characters is observed to take the whole run from the stream and to
+  hold all 2,000 decoded characters in its buffer afterwards, and
+  timed against a 16,000-character run: 8x the run costs over 25x (linear
+  would be 8x, quadratic 64x).
 * `codecs.open()` is asserted to open the file in binary mode and return
   `'\\r\\n'` untranslated; its `DeprecationWarning` is asserted on 3.14+ and
   asserted absent before.
@@ -108,6 +136,11 @@ Not settled here:
   `unregister()` is read from Python/codecs.c, which clears the cache dict;
   it is not timed.
 * `namereplace_errors` is not varied in the slice's length.
+* What a method reached through a stream class's `__getattr__`, or the
+  `close()` its `__exit__` calls, costs is the wrapped stream's; the page
+  prices only the forwarding. `copy.deepcopy()` looks `__deepcopy__` up on
+  the instance, so `__getattr__` hands it a wrapped stream's hook when there
+  is one; the page claims only that pickling and `copy.copy()` raise.
 * `StreamRecoder` is observed to round-trip, not timed; its bounds follow
   from the reader, writer and codec it wraps, read from Lib/codecs.py.
 * The Windows-only `mbcs_*`, `oem_*` and `code_page_*` functions are
@@ -119,10 +152,14 @@ Not settled here:
 from __future__ import annotations
 
 import codecs
+import copy
+import encodings
 import encodings.cp1252
 import encodings.punycode
 import io
 import pathlib
+import pickle
+import pkgutil
 import re
 import subprocess
 import sys
@@ -137,7 +174,7 @@ from typing import Any
 import pytest
 
 PAGE = pathlib.Path(__file__).parent.parent / "docs" / "stdlib" / "codecs.md"
-EXPECTED_BLOCKS = 12
+EXPECTED_BLOCKS = 13
 
 
 def best_ns(func: Callable[[], Any], repeats: int = 5, inner: int = 1) -> float:
@@ -420,6 +457,38 @@ class TestLookupIsCached:
             codecs.unregister(search)
 
 
+CODECINFO_ATTRIBUTES = (
+    "name",
+    "encode",
+    "decode",
+    "incrementalencoder",
+    "incrementaldecoder",
+    "streamreader",
+    "streamwriter",
+)
+
+
+def assert_same_codecinfo(restored: Any, info: codecs.CodecInfo) -> None:
+    """A rebuilt `CodecInfo`: same type, tuple fields and attributes."""
+    assert type(restored) is codecs.CodecInfo
+    assert tuple(restored) == tuple(info)
+    assert restored.name == info.name
+    for attribute in CODECINFO_ATTRIBUTES[1:]:
+        assert getattr(restored, attribute) is getattr(info, attribute), attribute
+
+
+def standard_codec_names() -> list[str]:
+    """Every module in the encodings package that `lookup()` finds as a codec."""
+    names = []
+    for module in pkgutil.iter_modules(encodings.__path__):
+        try:
+            codecs.lookup(module.name)
+        except LookupError:
+            continue
+        names.append(module.name)
+    return names
+
+
 class TestCodecInfo:
     """`CodecInfo` unpacks as `(encode, decode, streamreader, streamwriter)`
     and carries the rest as attributes."""
@@ -451,6 +520,48 @@ class TestCodecInfo:
         assert info.incrementalencoder is codecs.IncrementalEncoder
         assert info.incrementaldecoder is codecs.IncrementalDecoder
         assert info.streamreader is None and info.streamwriter is None
+
+    def test_repr_names_the_class_codec_and_address(self) -> None:
+        info = codecs.lookup("utf-8")
+        assert repr(info) == f"<codecs.CodecInfo object for encoding utf-8 at {id(info):#x}>"
+
+    @pytest.mark.skipif(sys.version_info < (3, 13), reason="__getnewargs__ added in 3.13")
+    def test_getnewargs_returns_the_four_fields(self) -> None:
+        info = codecs.lookup("utf-8")
+        args = info.__getnewargs__()  # pyright: ignore[reportAttributeAccessIssue] - not in typeshed
+        assert type(args) is tuple
+        assert args == (info.encode, info.decode, info.streamreader, info.streamwriter)
+
+    @pytest.mark.skipif(sys.version_info < (3, 13), reason="__getnewargs__ added in 3.13")
+    def test_copy_rebuilds_every_standard_codecinfo(self) -> None:
+        checked = 0
+        for name in standard_codec_names():
+            info = codecs.lookup(name)
+            copied = copy.copy(info)
+            assert type(copied) is codecs.CodecInfo and copied is not info
+            assert tuple(copied) == tuple(info)
+            for attribute in CODECINFO_ATTRIBUTES:
+                assert getattr(copied, attribute) is getattr(info, attribute), (name, attribute)
+            checked += 1
+        assert checked > 100
+
+    @pytest.mark.skipif(sys.version_info < (3, 13), reason="__getnewargs__ added in 3.13")
+    def test_unpickling_works_at_every_protocol(self) -> None:
+        info = codecs.lookup("utf-8")
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            assert_same_codecinfo(pickle.loads(pickle.dumps(info, protocol)), info)
+
+    @pytest.mark.skipif(sys.version_info >= (3, 13), reason="__getnewargs__ added in 3.13")
+    def test_copy_and_unpickling_at_protocol_2_raise_before_313(self) -> None:
+        info = codecs.lookup("utf-8")
+        with pytest.raises(TypeError, match="__new__"):
+            copy.copy(info)
+        for protocol in (0, 1):
+            assert_same_codecinfo(pickle.loads(pickle.dumps(info, protocol)), info)
+        for protocol in range(2, pickle.HIGHEST_PROTOCOL + 1):
+            pickled = pickle.dumps(info, protocol)
+            with pytest.raises(TypeError, match="__new__"):
+                pickle.loads(pickled)
 
 
 class TestCodecBase:
@@ -533,6 +644,27 @@ class TestIncrementalTails:
         ratio = best_ns(read(large), 3) / best_ns(read(small), 3, inner=5)
 
         assert ratio > 25, f"8x a UTF-7 run read 64 bytes at a time cost x{ratio:.1f}"
+
+    def test_a_utf7_readline_reads_to_the_end_of_the_run(self) -> None:
+        data = b"\n" + codecs.encode("世" * 2_000, "utf-7")
+        raw = io.BytesIO(data)
+
+        reader = codecs.getreader("utf-7")(raw)
+
+        assert reader.readline() == "\n"
+        assert raw.tell() == len(data)
+        assert reader.charbuffer == "世" * 2_000  # O(n) held after a one-character line
+
+    @pytest.mark.timing
+    def test_a_short_utf7_line_before_a_long_run_is_quadratic(self) -> None:
+        small, large = (b"\n" + codecs.encode("世" * size, "utf-7") for size in (2_000, 16_000))
+
+        def first_line(data: bytes) -> Callable[[], str]:
+            return lambda: codecs.getreader("utf-7")(io.BytesIO(data)).readline()
+
+        ratio = best_ns(first_line(large), 3) / best_ns(first_line(small), 3)
+
+        assert ratio > 25, f"8x the run after a one-character line cost x{ratio:.1f}"
 
     def test_the_final_flag_rejects_an_unfinished_character(self) -> None:
         decoder = codecs.getincrementaldecoder("utf-8")()
@@ -942,6 +1074,194 @@ class TestFileWrappers:
         recoder.seek(0)
         recoder.reset()
         assert recoder.readlines() == ["é\n".encode(), b"a\n", b"b\n"]
+
+
+class CountingBytesIO(io.BytesIO):
+    """A byte stream that counts how often each attribute is looked up on it."""
+
+    def __init__(self, data: bytes = b"") -> None:
+        super().__init__(data)
+        self.lookups: dict[str, int] = {}
+
+    def __getattribute__(self, name: str) -> Any:
+        if name != "lookups":
+            counts = object.__getattribute__(self, "lookups")
+            counts[name] = counts.get(name, 0) + 1
+        return super().__getattribute__(name)
+
+
+def stream_writer(raw: io.BytesIO) -> Any:
+    return codecs.getwriter("utf-8")(raw)
+
+
+def stream_reader(raw: io.BytesIO) -> Any:
+    return codecs.getreader("utf-8")(raw)
+
+
+def reader_writer(raw: io.BytesIO) -> Any:
+    return codecs.StreamReaderWriter(raw, codecs.getreader("utf-8"), codecs.getwriter("utf-8"))
+
+
+def recoder(raw: io.BytesIO) -> Any:
+    return codecs.EncodedFile(raw, "utf-16-le", "utf-8")
+
+
+WRAPPERS = {
+    "StreamWriter": stream_writer,
+    "StreamReader": stream_reader,
+    "StreamReaderWriter": reader_writer,
+    "StreamRecoder": recoder,
+}
+READING_WRAPPERS = {name: build for name, build in WRAPPERS.items() if name != "StreamWriter"}
+
+
+class TestStreamWrapperProtocols:
+    """The four stream classes' `__getattr__`, `__enter__`/`__exit__`,
+    `__reduce_ex__` and, on the reading ones, `__iter__`: each O(1). A missing
+    name costs one lookup on the wrapped stream; a name the wrapper defines
+    costs none there. `with` returns the wrapper and closes the wrapped stream;
+    pickling and `copy.copy()` raise. Over a `BytesIO`, so does
+    `copy.deepcopy()`."""
+
+    @pytest.mark.parametrize("build", WRAPPERS.values(), ids=WRAPPERS.keys())
+    def test_a_missing_name_is_one_lookup_on_the_stream(self, build: Callable[..., Any]) -> None:
+        raw = CountingBytesIO(b"abc")
+        wrapper = build(raw)
+        raw.lookups.clear()
+
+        method = wrapper.tell
+
+        assert raw.lookups == {"tell": 1}
+        assert method.__self__ is raw
+        assert method() == 0
+
+    @pytest.mark.parametrize("build", WRAPPERS.values(), ids=WRAPPERS.keys())
+    def test_a_name_the_wrapper_defines_skips_the_stream(self, build: Callable[..., Any]) -> None:
+        raw = CountingBytesIO(b"abc")
+        wrapper = build(raw)
+        raw.lookups.clear()
+
+        wrapper.reset  # noqa: B018 - the lookup is the subject
+
+        assert raw.lookups == {}
+
+    def test_tell_counts_bytes_the_reader_has_buffered(self) -> None:
+        raw = io.BytesIO(b"abcdef")
+        reader = stream_reader(raw)
+
+        assert reader.read(chars=1) == "a"
+        assert reader.tell() == 6
+
+    @pytest.mark.parametrize("build", WRAPPERS.values(), ids=WRAPPERS.keys())
+    def test_with_returns_the_wrapper_and_closes_the_stream(
+        self, build: Callable[..., Any]
+    ) -> None:
+        raw = io.BytesIO(b"abc")
+        wrapper = build(raw)
+
+        with wrapper as entered:
+            assert entered is wrapper
+            assert not raw.closed
+        assert raw.closed
+
+    @pytest.mark.parametrize("build", WRAPPERS.values(), ids=WRAPPERS.keys())
+    def test_exit_closes_the_stream_and_lets_the_exception_through(
+        self, build: Callable[..., Any]
+    ) -> None:
+        raw = io.BytesIO(b"abc")
+        original = KeyError("x")
+
+        with pytest.raises(KeyError) as raised, build(raw):
+            raise original
+        assert raised.value is original
+        assert raw.closed
+
+    @pytest.mark.parametrize("attempt", [pickle.dumps, copy.copy, copy.deepcopy])
+    @pytest.mark.parametrize("name", WRAPPERS.keys())
+    def test_pickling_and_copying_raise(self, name: str, attempt: Callable[[Any], Any]) -> None:
+        wrapper = WRAPPERS[name](io.BytesIO(b"abc"))
+        with pytest.raises(TypeError, match=f"can't serialize {name}$"):
+            attempt(wrapper)
+
+    @pytest.mark.parametrize("name", WRAPPERS.keys())
+    def test_reduce_ex_raises_at_every_protocol(self, name: str) -> None:
+        wrapper = WRAPPERS[name](io.BytesIO(b"abc"))
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            with pytest.raises(TypeError, match="can't serialize"):
+                wrapper.__reduce_ex__(protocol)
+
+    def test_no_standard_codecs_stream_classes_pickle(self) -> None:
+        checked = 0
+        for name in standard_codec_names():
+            info = codecs.lookup(name)
+            for cls in (info.streamreader, info.streamwriter):
+                if cls is None:
+                    continue
+                with pytest.raises(TypeError, match="can't serialize"):
+                    pickle.dumps(cls(io.BytesIO()))
+                checked += 1
+        assert checked > 200
+
+    @pytest.mark.parametrize("build", READING_WRAPPERS.values(), ids=READING_WRAPPERS.keys())
+    def test_iter_returns_the_wrapper_and_reads_nothing(self, build: Callable[..., Any]) -> None:
+        raw = CountingBytesIO(b"a\nb\n")
+        wrapper = build(raw)
+        raw.lookups.clear()
+
+        assert iter(wrapper) is wrapper
+        assert raw.lookups == {}
+
+
+class TestWrapperIterationIsOneReadlinePerLine:
+    """`next(reader_writer)` and `next(recoder)`: `next()` on the wrapped
+    `StreamReader`, so one `readline()` per line, and for the recoder one
+    encode per line; the readline that returns `''` ends iteration."""
+
+    @staticmethod
+    def counting_reader(calls: list[str]) -> type:
+        base = codecs.getreader("utf-8")
+
+        class Counting(base):  # type: ignore[misc, valid-type]
+            def readline(self, size: Any = None, keepends: bool = True) -> str:
+                calls.append("readline")
+                return super().readline(size, keepends)
+
+            def __next__(self) -> str:
+                calls.append("next")
+                return super().__next__()
+
+        return Counting
+
+    def test_stream_reader_writer(self) -> None:
+        calls: list[str] = []
+        wrapper = codecs.StreamReaderWriter(
+            io.BytesIO(b"a\nb\nc\n"), self.counting_reader(calls), codecs.getwriter("utf-8")
+        )
+
+        assert list(wrapper) == ["a\n", "b\n", "c\n"]
+        assert calls == ["next", "readline"] * 4
+        with pytest.raises(StopIteration):
+            next(wrapper)
+
+    def test_stream_recoder(self) -> None:
+        calls: list[str] = []
+        encodes: list[str] = []
+
+        def encode(text: str, errors: str = "strict") -> tuple[bytes, int]:
+            encodes.append(text)
+            return codecs.utf_16_le_encode(text, errors)
+
+        wrapper = codecs.StreamRecoder(
+            io.BytesIO(b"a\nb\nc\n"),
+            encode,
+            codecs.utf_16_le_decode,
+            self.counting_reader(calls),
+            codecs.getwriter("utf-8"),
+        )
+
+        assert list(wrapper) == [line.encode("utf-16-le") for line in ("a\n", "b\n", "c\n")]
+        assert calls == ["next", "readline"] * 4
+        assert encodes == ["a\n", "b\n", "c\n"]
 
 
 class TestErrorHandlers:

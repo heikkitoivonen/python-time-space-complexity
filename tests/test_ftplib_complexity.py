@@ -55,8 +55,14 @@ Measurement scope:
   `ntransfercmd()` returns the size from a `150 ... (n bytes)` reply and
   `None` for a listing; a data connection closed after one `recv()` leaves a
   `226` or `426` reply for `voidresp()`, after which commands are in step.
-* Leaving a `with` block sends `QUIT`, and succeeds after the server has
-  closed; `quit()` raises on a `500` and leaves the socket open, while
+* Entering a `with` block returns the client and sends nothing. Leaving it
+  sends `QUIT`, reads the `221` before closing and lets the block's own
+  exception out; it sends nothing once `quit()` has closed the connection. A
+  peer on a socket pair that never answers makes `quit()` raise
+  `TimeoutError` and one that has shut down its side `EOFError`, and leaving
+  swallows both and closes the socket. A `500` to `QUIT` raises
+  `error_perm` with the socket closed and the block's exception as its
+  `__context__`. `FTP_TLS` inherits both methods. `quit()` raises on a `500` and leaves the socket open, while
   `close()` sends nothing and can be called twice; debug level 1 prints
   commands and replies with the password masked, and level 2 the raw lines.
 * `FTP_TLS` runs with a context whose `wrap_socket()` records each socket
@@ -1096,12 +1102,103 @@ class TestConnections:
         ftp.login("dave", "pw", "acct")
         assert server.commands[5:] == ["USER dave"]
 
-    def test_leaving_a_with_block_quits(self, server: FakeFTPServer) -> None:
+    def test_entering_a_with_block_returns_the_client_and_sends_nothing(
+        self, server: FakeFTPServer
+    ) -> None:
+        client = ftplib.FTP()
+        client.connect(*server.address)
+
+        with client as entered:
+            assert entered is client
+            client.sendcmd("NOOP")  # the first command the server sees
+
+        assert server.commands == ["NOOP", "QUIT"]
+
+    def test_leaving_a_with_block_reads_the_quit_reply_then_closes(
+        self, server: FakeFTPServer
+    ) -> None:
+        events: list[str] = []
+
+        class Recording(ftplib.FTP):
+            def getresp(self) -> str:
+                reply = super().getresp()
+                events.append(reply)
+                return reply
+
+            def close(self) -> None:
+                events.append("close")
+                super().close()
+
+        with Recording() as client:
+            client.connect(*server.address)
+            events.clear()
+
+        assert server.commands == ["QUIT"]
+        assert events == ["221 Goodbye", "close"]
+        assert client.sock is None
+
+    def test_leaving_after_quit_sends_nothing(self, server: FakeFTPServer) -> None:
         with ftplib.FTP() as client:
             client.connect(*server.address)
+            client.quit()
+
+        assert server.commands == ["QUIT"]
+
+    def test_leaving_lets_the_blocks_exception_out(self, server: FakeFTPServer) -> None:
+        with pytest.raises(KeyError), ftplib.FTP() as client:
+            client.connect(*server.address)
+            raise KeyError("from the block")
 
         assert server.commands == ["QUIT"]
         assert client.sock is None
+
+    @pytest.mark.parametrize("failure", [TimeoutError, EOFError])
+    def test_leaving_swallows_a_quit_that_gets_no_reply(self, failure: type[Exception]) -> None:
+        """The peer never answers, or has shut down its side. `quit()` records
+        what it raised, so the test shows the error was there to swallow."""
+        raised: list[Exception] = []
+
+        class Recording(ftplib.FTP):
+            def quit(self) -> str:
+                try:
+                    return super().quit()
+                except Exception as error:
+                    raised.append(error)
+                    raise
+
+        ours, peer = socket.socketpair()
+        with peer:
+            ours.settimeout(0.1)
+            if failure is EOFError:
+                peer.shutdown(socket.SHUT_WR)
+            with Recording() as client:
+                client.sock = ours
+                client.file = ours.makefile("r", encoding=client.encoding)
+
+            assert peer.recv(100) == b"QUIT\r\n"
+        assert [type(error) for error in raised] == [failure]
+        assert client.sock is None
+        assert ours.fileno() == -1, "the socket was left open"
+
+    def test_an_error_reply_to_quit_closes_and_replaces_the_blocks_exception(
+        self, server: FakeFTPServer
+    ) -> None:
+        server.replies["QUIT"] = "500 No"
+
+        with pytest.raises(ftplib.error_perm) as alone, ftplib.FTP() as client:
+            client.connect(*server.address)
+        assert alone.value.__context__ is None
+        assert client.sock is None
+
+        with pytest.raises(ftplib.error_perm) as replaced, ftplib.FTP() as client:
+            client.connect(*server.address)
+            raise KeyError("from the block")
+        assert isinstance(replaced.value.__context__, KeyError)
+        assert client.sock is None
+
+    def test_ftp_tls_inherits_the_context_manager(self) -> None:
+        assert ftplib.FTP_TLS.__enter__ is ftplib.FTP.__enter__
+        assert ftplib.FTP_TLS.__exit__ is ftplib.FTP.__exit__
 
     def test_leaving_ignores_a_connection_already_gone(self, server: FakeFTPServer) -> None:
         with ftplib.FTP() as client:

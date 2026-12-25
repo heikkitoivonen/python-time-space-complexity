@@ -1,5 +1,5 @@
 ---
-source_sha: a15a59a2e896d04888dafc57e64dd677615bec4310ef7fc6de1e8eb9c35a355e
+source_sha: 33313e4092bdbafc7955e397773601b1ae86f234aaef155c4997d8ff606348bf
 translated: machine
 ---
 
@@ -21,20 +21,23 @@ jokainen avain saa saman tiivisteen, kukin niistä vie sen sijaan O(n).
 
 | Operaatio | Aika | Tila | Huomiot |
 |-----------|------|-------|-------|
-| `len(d)` | O(1) | O(1) | Lukumäärä on tallennettu |
-| `d[key]`, `d.get(key, default=None)` | O(1) keskim., O(n) pahin | O(1) | `d[key]` nostaa `KeyError`-poikkeuksen puuttuvalle avaimelle |
-| `key in d` | O(1) keskim., O(n) pahin | O(1) | |
-| `d[key] = value` | O(1) tasoitettu | O(1) | Kutsu, joka kasvattaa taulua, rakentaa sen uudelleen ajassa O(n) |
-| `del d[key]`, `d.pop(key[, default])` | O(1) keskim., O(n) pahin | O(1) | Puuttuva avain nostaa `KeyError`-poikkeuksen, ellei `pop()`-metodille anneta oletusarvoa; taulua ei pienennetä |
+| `len(d)`, `dict.__len__()` | O(1) | O(1) | Lukumäärä on tallennettu |
+| `d[key]`, `d.get(key, default=None)`, `dict.__getitem__(key)` | O(1) keskim., O(n) pahin | O(1) | `d[key]` nostaa `KeyError`-poikkeuksen puuttuvalle avaimelle |
+| `key in d`, `dict.__contains__(key)` | O(1) keskim., O(n) pahin | O(1) | |
+| `d[key] = value`, `dict.__setitem__(key, value)` | O(1) tasoitettu | O(1) | Kutsu, joka kasvattaa taulua, rakentaa sen uudelleen ajassa O(n) |
+| `del d[key]`, `d.pop(key[, default])`, `dict.__delitem__(key)` | O(1) keskim., O(n) pahin | O(1) | Puuttuva avain nostaa `KeyError`-poikkeuksen, ellei `pop()`-metodille anneta oletusarvoa; taulua ei pienennetä |
 | `d.setdefault(key, default=None)` | O(1) tasoitettu | O(1) | Yksi haku sekä lisäys, kun avain puuttuu |
 | `d.popitem()` | O(1) tasoitettu | O(1) | Poistaa viimeksi lisätyn parin; nostaa `KeyError`-poikkeuksen, kun sanakirja on tyhjä |
 | `d.clear()` | O(n) | O(1) | Vapauttaa jokaisen avaimen ja arvon |
 | `d.copy()` | O(n) | O(n) | Pinnallinen: avaimet ja arvot jaetaan, niitä ei kopioida |
 | `dict.fromkeys(iterable, value=None)` | O(m) | O(m) | Jokainen avain osoittaa samaan `value`-olioon |
-| `d.update(other)`, `d \|= other` | O(m) tasoitettu | O(m) | Paikallaan, lisäksi `other`-olion iteroinnin kustannus: kuvaus tai parien iteroitava |
-| `d \| other` | O(n + m) | O(n + m) | Uusi sanakirja: kopio `d`:stä päivitettynä `other`-oliosta. `dict` käsittelee vain `dict`- tai `frozendict`-tyyppisen `other`-olion; muut jätetään `other.__ror__`-metodille |
-| `d`:n iterointi, `reversed(d)` | O(n) | O(1) | Lisäysjärjestyksessä tai sen käänteisessä järjestyksessä |
-| `d == other`, `d != other` | O(n) | O(1) | Järjestyksellä ei ole väliä; O(1), kun pituudet eroavat |
+| `d.update(other)`, `d \|= other`, `dict.__ior__(other)` | O(m) tasoitettu | O(m) | Paikallaan, lisäksi `other`-olion iteroinnin kustannus: kuvaus tai parien iteroitava |
+| `d \| other`, `dict.__or__(other)` | O(n + m) | O(n + m) | Uusi sanakirja: kopio `d`:stä päivitettynä `other`-oliosta. `dict` käsittelee vain `dict`- tai `frozendict`-tyyppisen `other`-olion; muut jätetään `other.__ror__`-metodille |
+| `dict.__ror__(other)` | O(1), O(n + m), kun `other` on `dict` tai `frozendict` | O(1), O(n + m), kun `other` on `dict` tai `frozendict` | Palauttaa `NotImplemented` kaikille muille `other`-olioille, joten `[] \| d` nostaa `TypeError`-poikkeuksen; kun `other` on sanakirja, se kopioidaan ja kopio päivitetään `d`:stä |
+| `iter(d)`, `reversed(d)`, `dict.__iter__()`, `dict.__reversed__()` | O(1) | O(1) | |
+| `d`:n tai `reversed(d)`:n iterointi | O(n) | O(1) | Lisäysjärjestyksessä tai sen käänteisessä järjestyksessä |
+| `d == other`, `d != other`, `dict.__eq__(other)`, `dict.__ne__(other)` | O(n) | O(1) | Järjestyksellä ei ole väliä; O(1), kun pituudet eroavat |
+| `d < other`, `d <= other`, `d > other`, `d >= other`, `dict.__lt__(other)`, `dict.__le__(other)`, `dict.__gt__(other)`, `dict.__ge__(other)` | O(1) | O(1) | Palauttavat `NotImplemented`, joten `<` kahden sanakirjan välillä nostaa `TypeError`-poikkeuksen |
 
 ### Näkymät
 
@@ -56,6 +59,15 @@ Alkioiden poistaminen ei pienennä taulua. Kun suurin osa alkioista on poistettu
 käyvät operaatiot - `d`:n tai näkymän iterointi, `copy()`, `d | other`, `other.update(d)`,
 `d == other` ja `dict(d)` - vievät yhä aikaa suhteessa sanakirjan aiempaan kokoon, kunnes
 myöhemmät lisäykset laukaisevat koon muuttamisen. `len()` ja haut eivät muutu.
+
+### Olioprotokolla
+
+| Operaatio | Aika | Tila | Huomiot |
+|-----------|------|-------|-------|
+| `d.name`, `dict.__getattribute__(name)` | O(1) | O(1) | |
+| `repr(d)`, `str(d)`, `dict.__repr__()` | O(w) | O(w) | w = tuloksen pituus; lisäksi jokaisen avaimen ja arvon `repr()` |
+| `sys.getsizeof(d)`, `dict.__sizeof__()` | O(1) | O(1) | Laskee taulun, ei avaimia ja arvoja, joihin se viittaa |
+| `dict[str, int]`, `dict.__class_getitem__(item)` | O(1) | O(1) | `types.GenericAlias` tyyppiannotaatioita varten |
 
 ## Haut ja törmäykset
 

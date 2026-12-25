@@ -18,9 +18,9 @@ is the `DocTest` objects produced, `d` the total characters of their docstrings,
 entries in the globals dictionary each one copies - the module's `__dict__` by default, plus any
 `extraglobs`. `c` is the classes that have a docstring, and `n` the lines of the module's source
 file, each line priced at O(1) when it is scanned. `e` is the examples in one `DocTest`; `w` is
-one example's text - its source and expected output - and `a` its actual output, both in
-characters; and `x` is the examples' own work - running their code, plus `O(w + a)` each to check
-and report what they printed, or difflib's cost instead when a `REPORT_*DIFF` flag diffs a failure. `r` is the distinct `DocTest` names a runner has run. Dictionary operations and
+one example's text - its source, expected output and exception message - and `a` its actual
+output, both in characters; and `x` is the examples' own work - running their code, plus
+`O(w + a)` each to check and report what they printed, or difflib's cost instead when a `REPORT_*DIFF` flag diffs a failure. `r` is the distinct `DocTest` names a runner has run. Dictionary operations and
 name comparisons are O(1).
 
 ## Complexity Reference
@@ -64,8 +64,14 @@ name comparisons are O(1).
 |-----------|------|-------|-------|
 | `doctest.DocTest(examples, globs, name, filename, lineno, docstring)` | O(g) | O(g) | Keeps the examples list it is given and a copy of `globs` |
 | `DocTest.examples`, `DocTest.globs`, `DocTest.name`, `DocTest.filename`, `DocTest.lineno`, `DocTest.docstring` | O(1) | O(1) | `globs` is emptied by `run()` unless `clear_globs=False` |
+| `test1 == test2`, `DocTest.__eq__()` | O(s + g) | O(1) | s = characters in the docstring and the examples; excludes `==` on `globs` values that are not the same object |
+| `hash(test)`, `DocTest.__hash__()` | O(s) | O(1) | Hashes the docstring but not the examples or `globs`; O(1) once the docstring string has cached its hash |
+| `test1 < test2`, `DocTest.__lt__()` | O(1) | O(1) | By name, then filename and line number: the order `find()` returns |
+| `repr(test)`, `DocTest.__repr__()` | O(1) | O(1) | Name, filename, line number and the number of examples |
 | `doctest.Example(source, want, exc_msg=None, lineno=0, indent=0, options=None)` | O(1) | O(1) | Stores its arguments when each string already ends in a newline; adding a missing one copies that string, O(w) |
 | `Example.source`, `Example.want`, `Example.exc_msg`, `Example.lineno`, `Example.indent`, `Example.options` | O(1) | O(1) | `options` maps flags set by a `# doctest:` directive to `True` or `False` |
+| `example1 == example2`, `Example.__eq__()` | O(w) | O(1) | |
+| `hash(example)`, `Example.__hash__()` | O(w) | O(1) | O(1) once the example's strings have cached their hashes |
 
 ### DocTestRunner
 
@@ -81,6 +87,9 @@ name comparisons are O(1).
 | `DocTestRunner.report_unexpected_exception(out, test, example, exc_info)` | O(w + traceback) | O(w + traceback) | A header quoting the example's source, then the full traceback |
 | `DocTestRunner.tries`, `DocTestRunner.failures`, `DocTestRunner.skips` | O(1) | O(1) | Running totals over every `run()`; `skips` is Python 3.13+ |
 | `doctest.TestResults(failed, attempted, *, skipped=0)`, `TestResults.failed`, `TestResults.attempted`, `TestResults.skipped` | O(1) | O(1) | A named tuple of `(failed, attempted)`; `skipped` is Python 3.13+ |
+| `repr(results)`, `TestResults.__repr__()` | O(1) | O(1) | Shows `skipped` only when it is not zero |
+| `copy.copy(results)`, `TestResults.__getnewargs__()` | O(1) | O(1) | `__getnewargs__()` returns `(failed, attempted)`; a copied or unpickled result still has its `skipped` |
+| `copy.replace(results, **changes)`, `TestResults.__replace__()` | O(1) | O(1) | Python 3.13+. The new result has no `skipped` attribute, so its `repr()` raises `AttributeError` |
 
 ### OutputChecker
 
@@ -96,7 +105,9 @@ name comparisons are O(1).
 |-----------|------|-------|-------|
 | `doctest.DebugRunner(checker=None, verbose=None, optionflags=0)` | O(1) | O(1) | `run()` raises at the first failing example, leaving the globals intact |
 | `doctest.DocTestFailure(test, example, got)`, `DocTestFailure.test`, `DocTestFailure.example`, `DocTestFailure.got` | O(1) | O(1) | Raised by `DebugRunner` for output that does not match |
+| `str(failure)`, `DocTestFailure.__str__()` | O(1) | O(1) | The `DocTest`'s `repr()`, without the example or its output |
 | `doctest.UnexpectedException(test, example, exc_info)`, `UnexpectedException.test`, `UnexpectedException.example`, `UnexpectedException.exc_info` | O(1) | O(1) | Raised by `DebugRunner` for an exception the example did not expect |
+| `str(error)`, `UnexpectedException.__str__()` | O(1) | O(1) | The `DocTest`'s `repr()`, without the example or the exception it raised |
 | `doctest.script_from_examples(s)` | O(s) | O(s) | Examples become code; expected output and prose become comments |
 | `doctest.testsource(module, name)` | O(o + d + (t + 1)·g + t log t + n·(c + 1)) | O(o + d + (t + 1)·g + n) | Runs a full `find()` over the module to pick out one docstring |
 | `doctest.debug(module, name, pm=False)` | O(o + d + (t + 1)·g + t log t + n·(c + 1) + x) | O(o + d + (t + 1)·g + n) | `testsource()`, then `debug_script()` on the result; time in the debugger is not priced |

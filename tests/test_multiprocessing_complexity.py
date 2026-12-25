@@ -42,26 +42,32 @@ Measurement scope:
   That the default falls back to ``spawn`` when no temporary file can be
   created is read from Lib/multiprocessing/context.py and util.py; no test
   makes every candidate temporary directory unwritable.
-* ``Pool``: ``Pool(2)`` adds two children and ``close()`` + ``join()``
-  removes them, a default ``Pool()`` adds the CPU count. ``map()`` returns
-  results in order and exhausts a generator; ``map_async()`` has exhausted
-  one, in the calling thread, by the time it returns, with its tasks held
-  behind a file gate. Over 1000 items on two workers the function's
-  ``__getstate__`` runs 1000 times with ``chunksize=1``, 8 with the default
-  and once with ``chunksize=1000``; ``imap`` pickles it 100 times over 100
-  items and 10 with ``chunksize=10``. ``imap()`` yields its first item while
-  its input generator is still gated, and with nothing consumed it reads a
-  100-item generator to the end and buffers all six results of another
-  call. Over a gated first task and a free second, ``imap`` parks the free
-  result where ``imap_unordered`` yields it. Results of ``apply_async`` and
-  ``imap`` are unpickled once, in a thread that is not the main one, before
-  ``get()`` or ``next()``, which do not unpickle them again. A callback runs
-  in the pool's result-handler thread and sees ``ready()`` false, and while one is held, a result
-  submitted after it does not become ready. ``get(timeout=0.05)`` raises
-  ``multiprocessing.TimeoutError``, which is not the builtin. ``join()``
-  before ``close()`` and ``apply_async()`` after it raise ValueError; a task
-  that has started when a ``with`` block ends never finishes, and its worker
-  is gone by then. A ``ThreadPool`` starts no children, pickles nothing and
+* ``Pool``: ``Pool(2)`` adds two children and ``close()`` + ``join()`` removes
+  them, a default ``Pool()`` adds the CPU count. ``map()`` returns results in
+  order and exhausts a generator; ``map_async()`` has exhausted one, in the
+  calling thread, by the time it returns, with its tasks held behind a file
+  gate. Over 1000 items on two workers the function's ``__getstate__`` runs
+  1000 times with ``chunksize=1``, 8 with the default and once with
+  ``chunksize=1000``; ``imap`` pickles it 100 times over 100 items and 10 with
+  ``chunksize=10``. ``imap()`` yields its first item while its input generator
+  is still gated, and with nothing consumed it reads a 100-item generator to
+  the end and buffers all six results of another call. Over a gated first task
+  and a free second, ``imap`` parks the free result where ``imap_unordered``
+  yields it. Results of ``apply_async`` and ``imap`` are unpickled once, in a
+  thread that is not the main one, before ``get()`` or ``next()``, which do not
+  unpickle them again. A callback runs in the pool's result-handler thread and
+  sees ``ready()`` false, and while one is held, a result submitted after it
+  does not become ready. ``get(timeout=0.05)`` raises
+  ``multiprocessing.TimeoutError``, which is not the builtin. ``join()`` before
+  ``close()`` and ``apply_async()`` after it raise ValueError; a task that has
+  started when a ``with`` block ends never finishes, and its worker is gone by
+  then. Dropping an idle ``Pool(1)`` returns with the worker dead and one
+  ResourceWarning, none after ``close()``; dropped with a task held behind a
+  file gate, it has not warned while the gate is shut, and by the time the
+  worker is gone the task has finished and one warning has come. Pickling a
+  pool raises NotImplementedError at every protocol, and so does mapping a
+  bound method of an object that holds it. Entering a closed or terminated pool
+  raises ValueError. A ``ThreadPool`` starts no children, pickles nothing and
   returns the function's own objects; its ``terminate()`` returns while a
   running task is still blocked, and that task then finishes.
 * ``Queue``: with the feeder held inside one object's ``__getstate__``, a
@@ -78,20 +84,22 @@ Measurement scope:
   pickles once, in the calling thread, before returning. On macOS
   ``qsize()`` raises NotImplementedError.
 * ``Connection``: ``send`` pickles once, in the calling thread; a one-way
-  pipe's ends refuse the other direction; ``recv_bytes(maxlength)`` raises
+  pipe's ends refuse the other direction; an exception leaving a ``with``
+  block closes the connection, and dropping an open one gives the other end
+  EOFError with no ResourceWarning; ``recv_bytes(maxlength)`` raises
   OSError for a longer message and ``recv_bytes_into`` a short buffer raises
   BufferTooShort carrying it; ``poll()`` is false at once, false after a
   50 ms timeout and true after a send; a 4 MiB ``send_bytes`` is still
   blocked after 300 ms with no reader and finishes once one reads; a closed
   connection refuses ``recv`` and ``fileno``.
 * ``Listener`` and ``Client``: ``last_accepted`` is None before a client and
-  set after, a connection round-trips a message, and a closed listener
-  refuses ``accept()``. A mismatched ``authkey`` raises AuthenticationError
-  on both ends. ``deliver_challenge()`` sends two messages and
-  ``answer_challenge()`` one, of the same lengths for a 1-byte and a
-  100,000-byte key. ``wait()`` asks each of five objects for its descriptor
-  on every call, returns only the ready one in a new list, and returns an
-  empty one after its 50 ms timeout.
+  set after, a connection round-trips a message, and a closed listener refuses
+  ``accept()`` while a connection it accepted still works. A mismatched
+  ``authkey`` raises AuthenticationError on both ends. ``deliver_challenge()``
+  sends two messages and ``answer_challenge()`` one, of the same lengths for a
+  1-byte and a 100,000-byte key. ``wait()`` asks each of five objects for its
+  descriptor on every call, returns only the ready one in a new list, and
+  returns an empty one after its 50 ms timeout.
 * Locks and conditions: a held Lock refuses a non-blocking acquire and gives
   up a 50 ms one after at least 45 ms; an unheld Lock raises ValueError on
   release and an unheld RLock AssertionError; an RLock held three times is
@@ -108,6 +116,36 @@ Measurement scope:
   The third of three barrier parties releases the others and runs the action
   once; ``abort()`` and ``reset()`` raise BrokenBarrierError in both waiters,
   ``abort()`` leaving the barrier broken; an expired 50 ms timeout breaks it.
+* ``with`` on a Lock, RLock, Semaphore, BoundedSemaphore and Condition does
+  not enter while the lock is held, enters once it is released, and releases
+  it on leaving. Pickling any of them, an Event, a Barrier or one of the three
+  queues raises RuntimeError outside a process start, as passing a Queue to
+  ``Pool.apply()`` does, while a ``spawn`` pool's worker puts into a Queue it
+  got through ``initargs``. A Queue, SimpleQueue or Lock from the ``fork``
+  context raises it while a ``spawn`` child is being started too. Called
+  directly, ``__getstate__()`` raises it for each of them but an Event, which
+  has none of its own, and a Barrier, whose action has been pickled once by the
+  time its Condition refuses and which a lambda action fails before that.
+  Leaving a Condition's block twice entered releases one hold, with an
+  exception in flight too.
+* ``__setstate__``, in one ``spawn`` child given every primitive while the
+  parent holds the Lock and the RLock: the Lock and the RLock read
+  ``SomeOtherProcess`` and the RLock refuses the child; the Queue arrives with
+  an empty buffer and no feeder while the parent has one item in its feeder and
+  one buffered, and the child's own item overtakes both. The child's
+  ``release()``, ``acquire()`` and ``task_done()`` take effect in the parent, its
+  ``notify()`` wakes the parent's sleeper and its ``Barrier.wait()`` releases the
+  parent's waiter. A Lock this thread took still names it in ``repr()`` once the
+  child has released it, since that reads this process's own count.
+* ``repr()``: a Lock and an RLock held by another thread, by the caller in a
+  named thread and by the caller in one named ``MainThread``; a Semaphore at 0
+  and a BoundedSemaphore at 2 of 3; a Condition with one sleeper and with one
+  timed-out wait; a Barrier with one of two waiting and a broken one. Each but
+  the Event's returns while another thread holds the primitive, and the Event's
+  is still blocked after 50 ms with the event's lock held.
+* ``multiprocessing.queues.SimpleQueue[int]`` is a GenericAlias, as are
+  ``Queue[int]`` and ``JoinableQueue[int]`` from 3.12 and not before;
+  ``multiprocessing.Queue[int]`` raises TypeError.
 * Shared ctypes: ``Value(lock=False)`` is the bare ctypes object; a counting
   lock passed to ``Value`` is taken once per read or write of ``value`` -
   twice for ``+=`` - and by ``Array`` once per item, once per slice and never
@@ -118,7 +156,29 @@ Measurement scope:
   ``synchronized()`` returns a wrapper whose ``get_obj()`` is the object
   passed in, and two calls on one Structure type share a wrapper class with
   a property per field. A Value, an Array, a RawValue and a RawArray passed to
-  ``Pool.apply()`` each raise RuntimeError.
+  ``Pool.apply()`` each raise RuntimeError. ``sharedctypes.copy()`` gives a
+  separate object of the same type and refuses a wrapper with TypeError.
+  A ``'c'`` array's ``value`` and ``raw`` take the lock once each; an ``'i'`` or
+  ``'u'`` array's wrapper has neither. A Structure's wrapper takes it once per
+  field read or written, and one with no ``value`` field has no ``value``.
+* The dunders of the shared-ctypes wrappers, with the counting lock: iterating
+  5 and 50 items takes it 6 and 51 times, ``in`` 3 for the third item and 6 for
+  an absent one, ``list()`` 6, and a slice read, slice assignment,
+  ``__getslice__()`` or ``__setslice__()`` once, a refused assignment included,
+  while assigning a five-item wrapper with that lock to a slice takes it six,
+  a count that does not show the reads nesting inside the assignment's hold;
+  ``repr()`` of a Value, an Array and a Structure takes none, and an
+  Array's is the same after its items change. A write from another
+  thread between two items shows in the rest of an iteration. ``with`` on a
+  Value and an Array binds True, does not enter while another thread holds the
+  lock and releases it after an exception; inside the block a wrapper made with
+  ``Lock()`` is still blocked after 50 ms where one with the default RLock
+  answers. Pickling at every protocol, ``copy.copy()``, ``copy.deepcopy()`` and
+  ``__reduce__()`` raise RuntimeError; pickled as for a ``spawn`` child, arrays of
+  10 and 100,000 items come to the same length within 16 bytes, and a real
+  ``spawn`` child gets a Synchronized and a SynchronizedArray whose lock the
+  parent holds and whose writes the parent sees. SynchronizedString and the
+  wrapper of a Structure define no dunder method of their own.
 * ``SharedMemory``, in a timing test: creating a 16 MiB block costs under
   50 times a 4 KiB one, fastest of seven, against the 4096x a linear cost
   would give. ``buf`` is the same object on every access, a slice of it
@@ -127,7 +187,12 @@ Measurement scope:
   block a child interpreter creates and does not unlink is gone
   from /dev/shm once the child exits; so is one this process created and
   unregistered that a child merely attached to; one created with
-  ``track=False`` (3.13+) is still there. ``ShareableList`` keeps its length,
+  ``track=False`` (3.13+) is still there. Dropping the object leaves the
+  block in /dev/shm; a ``buf`` kept from it still reads on 3.14.11+ and
+  3.15.3+ and raises ValueError before. Unpickling, ``copy.copy()`` and
+  ``copy.deepcopy()`` give an object whose writes show in the original, raise
+  FileNotFoundError once the block is gone, and register a block created with
+  ``track=False``. ``ShareableList`` keeps its length,
   takes a 7-byte str in the 8-byte slot of a 4-byte one and refuses 9 bytes
   with ValueError. On 3.14.11+ and 3.15.3+ it gives an 8-byte value an 8-byte
   slot, an empty one none and five two-byte characters 16 bytes, which read
@@ -135,7 +200,14 @@ Measurement scope:
   one character short. It shares writes with a
   list attached by name, grows by at least 9,000 bytes for a 10,000-character
   str, reads every one of 100 items for ``count()`` and at most seven for
-  ``index(5)``, and returns a new ``format`` string per access.
+  ``index(5)``, and returns a new ``format`` string per access. Reading and
+  writing one item makes the same struct calls and offset lookups at four
+  positions of a 10-item and a 5,000-item list, and a one-character str in a
+  slot built for 100,000 moves all 100,000 bytes, 100,008 on the earlier
+  releases. A 10,000-character str refused
+  by an 8-byte slot has been encoded once. ``repr()`` reads all of 100
+  items and ``5 in items`` six. Pickles of 10 and 5,000 items are equally
+  long and read none, and the unpickled and copied lists share writes.
 * Managers: ``Manager()`` adds one child and its ``with`` block removes it; a
   ``SyncManager()`` adds none until ``start()``, has no ``shutdown`` before
   it, and refuses a second ``start()`` with ProcessError. On the thread's
@@ -149,7 +221,24 @@ Measurement scope:
   inherited registry on its first call and not on a second.
   ``SharedMemoryManager.SharedMemory()`` and ``.ShareableList()`` each make
   one ``track_segment`` call, and both blocks are gone once the ``with``
-  block ends.
+  block ends. Dropping a started ``SharedMemoryManager`` ends its server and
+  unlinks the block it made, which is still referenced; its ``__del__``
+  method only logs, a finalizer doing the rest. Entering an unstarted manager
+  starts it, entering a running one starts nothing, and entering one that has
+  shut down raises ProcessError; leaving the block of a manager that only
+  called ``connect()`` raises AttributeError with the server still serving.
+* Proxies: ``str()``, ``copy.deepcopy()``, indexing, ``len()``, ``in`` and
+  ``+=`` on a list proxy send one message each, ``repr()``, ``==`` and pickling
+  none; deep-copying a Lock or Queue proxy raises RemoteError. Pickles of
+  proxies to 1 and 10,000 items differ by under 16 bytes, and unpickling or
+  ``copy.copy()`` makes one ``incref`` request. A pickle of a proxy whose
+  manager has its own authkey does not hold the key, raises AuthenticationError
+  where ``current_process().authkey`` differs and works where it matches, while
+  a ``fork`` or ``spawn`` child given the proxy can use it. Deep-copying a list
+  of three list proxies, one held twice, makes three ``incref`` requests beside
+  the call, and a pickle loaded after the last proxy is gone raises
+  RemoteError. In that child, and once unpickled, iterating a dict proxy raises
+  AttributeError and ``keys()`` works.
 * ``multiprocessing.dummy``: ``Pipe()`` delivers the sent object itself
   without pickling it, ``Process`` is a Thread subclass, ``Queue`` is
   ``queue.Queue``, ``Manager()`` is the module and ``Pool()`` a ThreadPool.
@@ -172,6 +261,11 @@ Not settled here:
   ``SharedMemoryManager.shutdown()``: ``_SharedMemoryTracker.unlink()`` in
   Lib/multiprocessing/managers.py removes each name from the front of a
   list, and blocks enough to show it do not fit in a container's /dev/shm.
+* The O(h log h) of ``Namespace.__repr__()``, a sort of one string per
+  attribute, is read from Lib/multiprocessing/managers.py; the tests see the
+  order.
+* The typeid and method names a proxy's pickle carries are fixed when its
+  type is registered, so the page takes them as O(1).
 * The cost of the HMAC over the key itself is not priced: the page treats
   the challenge as a round trip of fixed-size messages.
 * ``freeze_support()`` inside a frozen executable, and ``set_executable()``
@@ -180,21 +274,27 @@ Not settled here:
 * The deadlock of two peers that both send a large message before receiving
   is inferred from the one-way block, not staged.
 * macOS, where ``Queue.qsize()`` and ``Semaphore.get_value()`` raise
-  NotImplementedError and a ``BoundedSemaphore`` checks over-release only
-  for an initial value of 1: the tests skip those assertions or guard them
-  on ``sys.platform``, so no run here verifies them. The SharedMemory and
-  ShareableList tests look blocks up in /dev/shm and run on Linux only,
-  except the ShareableList slot sizes, which run everywhere.
+  NotImplementedError, a semaphore's or condition's ``repr()`` shows ``unknown``
+  for the count, as a lock's does before 3.12 unless the caller holds it, and a
+  ``BoundedSemaphore`` checks over-release only for an initial value of 1: the
+  tests skip those assertions or guard them on ``sys.platform``, so no run on
+  Linux verifies them. The SharedMemory and ShareableList tests look blocks up
+  in /dev/shm and run on Linux only, except the ShareableList slot sizes and the
+  tests of indexing, ``repr()`` and copying, which run everywhere.
 * Windows, where ``Pipe()`` returns a PipeConnection, ``Listener`` uses a
   named pipe whose ``last_accepted`` stays None, the signals are
   TerminateProcess, ``interrupt()`` is missing, there is no resource
   tracker, ``SharedMemory.unlink()`` does nothing, and
   ``multiprocessing.popen_spawn_win32`` imports ``msvcrt``, which is also why
-  the page-scoped audit reports that module as an inspection error here.
+  the page-scoped audit reports that module as an import error here.
+* The number of sleepers in a Condition's ``repr()`` is the difference of two
+  counts read one after the other without the lock, so while a ``notify()`` is
+  in flight it can be off by the sleepers being woken; the test reads it at rest.
 
 Not varied: pool workers beyond two except for the default count, pickled
 sizes beyond a few kilobytes except for the 4 MiB blocking send, manager
-serializers other than pickle, ``initializer`` and ``maxtasksperchild``,
+serializers other than pickle, an ``initializer`` that does any work,
+``maxtasksperchild``,
 contention between more than one child process on a primitive, and
 assigning a multibyte str to a ``ShareableList`` slot, whose capacity is only
 checked with ASCII and bytes values.
@@ -208,14 +308,20 @@ test shows what that does to the next ``set()``.
 from __future__ import annotations
 
 import builtins
+import contextlib
+import copy
 import ctypes
+import errno
+import gc
 import math
 import multiprocessing
 import multiprocessing.connection
+import multiprocessing.context
 import multiprocessing.dummy
 import multiprocessing.managers
 import multiprocessing.pool
 import multiprocessing.queues
+import multiprocessing.reduction
 import multiprocessing.shared_memory
 import multiprocessing.sharedctypes
 import multiprocessing.synchronize
@@ -225,13 +331,16 @@ import pickle
 import queue
 import re
 import signal
+import struct
 import subprocess
 import sys
 import textwrap
 import threading
 import time
+import types
 import warnings
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any, cast
 
 import pytest
@@ -243,6 +352,8 @@ SHORT = 0.05
 POSIX = sys.platform != "win32"
 # ShareableList sizes a str or bytes slot from its encoded length from these releases.
 ENCODED_SLOTS = sys.version_info >= (3, 15, 3) or (3, 14, 11) <= sys.version_info < (3, 15)
+# Dropping a SharedMemory leaves a buf kept from it mapped from the same releases.
+BUF_OUTLIVES_BLOCK = ENCODED_SLOTS
 
 
 def wait_until(predicate: Callable[[], bool], timeout: float = WAIT) -> bool:
@@ -361,6 +472,15 @@ class Blocking:
         return {}
 
 
+class Held(Blocking):
+    """Holds it for as long as the gate stays shut, which the test must open in any case."""
+
+    def __getstate__(self) -> dict[str, int]:
+        FEEDER_ENTERED.set()
+        FEEDER_GATE.wait()
+        return {}
+
+
 def identity(value: Any) -> Any:
     return value
 
@@ -436,6 +556,14 @@ def write_shared(value: Any, array: Any, raw: Any) -> None:
         raw[index] = index + 1
 
 
+def report_shared_then_write(conn: Any, value: Any, array: Any) -> None:
+    """Report the wrappers' types and whether their locks are free, then write to both."""
+    conn.send([(type(item).__name__, item.acquire(False)) for item in (value, array)])
+    value.get_obj().value = 42
+    array.get_obj()[1] = 7
+    conn.close()
+
+
 def produce(target: Any, items: Any) -> None:
     for item in items:
         target.put(item)
@@ -451,6 +579,108 @@ def drain_queue(source: Any, count: int, conn: Any) -> None:
 def echo(conn: Any) -> None:
     conn.send(conn.recv())
     conn.close()
+
+
+def iterate_dict_proxy(conn: Any, proxy: Any) -> None:
+    try:
+        iterated: object = list(proxy)
+    except Exception as error:
+        iterated = type(error).__name__
+    conn.send((iterated, proxy.keys()))
+    conn.close()
+
+
+KEPT: dict[str, Any] = {}
+
+
+def keep(target: Any) -> None:
+    """A pool initializer that keeps what it was given for the worker's tasks."""
+    KEPT["queue"] = target
+
+
+def put_into_kept(item: int) -> None:
+    KEPT["queue"].put(item)
+
+
+def use_primitives_the_parent_holds(conn: Any, shared: dict[str, Any]) -> None:
+    """Report what the primitives look like on arrival, then act on each for the parent to see."""
+    lock, rlock, condition = shared["lock"], shared["rlock"], shared["condition"]
+    conn.send(
+        {
+            "lock": repr(lock),
+            "rlock": repr(rlock),
+            "rlock taken": rlock.acquire(False),
+            "condition": repr(condition),
+            "barrier": repr(shared["barrier"]).partition(": ")[2],
+            "buffered": len(shared["queue"]._buffer),
+            "feeder": shared["queue"]._thread,
+        }
+    )
+    lock.release()
+    shared["semaphore"].acquire()
+    shared["simple"].put("child")
+    shared["queue"].put("child")
+    shared["joinable"].get(timeout=WAIT)
+    shared["joinable"].task_done()
+    with condition:
+        condition.notify()
+    shared["barrier"].wait(WAIT)
+    conn.close()
+
+
+class HoldsAPool:
+    """An object whose bound method cannot be a task of the pool it holds."""
+
+    def __init__(self, pool: Any) -> None:
+        self.pool = pool
+
+    def method(self, value: int) -> int:
+        return value
+
+
+def repickle(value: Any) -> Any:
+    return pickle.loads(pickle.dumps(value))
+
+
+class CountingEncodes(str):
+    """Counts how often it is encoded."""
+
+    encodes = 0
+
+    def encode(self, *args: Any, **kwargs: Any) -> bytes:
+        CountingEncodes.encodes += 1
+        return super().encode(*args, **kwargs)
+
+
+@contextmanager
+def resource_warnings() -> Iterator[list[str]]:
+    """Collect ResourceWarning messages without keeping the objects they name alive."""
+    messages: list[str] = []
+
+    def show(message: Any, category: type[Warning], *args: object, **kwargs: object) -> None:
+        if issubclass(category, ResourceWarning):
+            messages.append(str(message))
+
+    gc.collect()  # so that an earlier test's garbage does not warn in here
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        warnings.showwarning = show
+        yield messages
+
+
+def record_sends(proxy: Any) -> list[object]:
+    """Record every message this thread sends the proxy's server from here on."""
+    messages: list[object] = []
+    proxy._getvalue()  # a thread's first call opens its connection
+    connection = proxy._tls.connection
+    original_send = connection.send
+
+    def recording_send(message: object) -> None:
+        messages.append(message)
+        original_send(message)
+
+    connection.send = recording_send
+    return messages
 
 
 def drain(iterable: Any) -> None:
@@ -698,6 +928,24 @@ class TestProcessRows:
                 join_process(child)
 
         assert not set(children) & set(multiprocessing.active_children())
+
+    def test_repr_follows_the_status_and_leaves_the_arguments_out(self) -> None:
+        class Unreadable:
+            def __repr__(self) -> str:
+                raise AssertionError("repr(process) read an argument")
+
+        inert = multiprocessing.Process(target=identity, args=(Unreadable(),), name="inert")
+        assert repr(inert) == f"<{type(inert).__name__} name='inert' parent={os.getpid()} initial>"
+
+        process = multiprocessing.Process(target=identity, args=(1,), name="ran")
+        process.start()
+        assert wait_until(lambda: "stopped exitcode=0" in repr(process)), repr(process)
+        assert f"pid={process.pid}" in repr(process)
+        join_process(process)
+        process.close()
+        assert repr(process).endswith(" closed>")
+        with pytest.raises(ValueError):
+            _ = process.exitcode
 
     def test_the_main_process_has_no_parent(self) -> None:
         assert multiprocessing.current_process().name == "MainProcess"
@@ -1040,6 +1288,81 @@ class TestPoolRows:
         assert not marker.exists()
 
 
+class TestPoolDunders:
+    """with pool:, dropping a pool, repr(pool) and pickling one."""
+
+    def test_entering_returns_the_pool_and_refuses_a_finished_one(self) -> None:
+        pool = multiprocessing.Pool(1)
+        with pool as entered:
+            assert entered is pool
+            assert "state=RUN pool_size=1" in repr(pool)
+            pool.close()
+            with pytest.raises(ValueError):
+                pool.__enter__()
+
+        with pytest.raises(ValueError):
+            pool.__enter__()
+        assert "state=TERMINATE pool_size=1" in repr(pool)
+
+    @pytest.mark.parametrize("closed", [False, True])
+    def test_dropping_an_idle_pool_kills_its_workers_and_warns_unless_closed(
+        self, closed: bool
+    ) -> None:
+        with resource_warnings() as messages:
+            pool = multiprocessing.Pool(1)
+            (worker,) = cast("Any", pool)._pool
+            result: Any = pool.apply_async(double, (2,))
+            assert result.get(WAIT) == 4
+            # get() returns before the handler thread has let go of the pool.
+            assert wait_until(lambda: result._pool is None)
+            if closed:
+                pool.close()
+            else:
+                assert worker.is_alive()
+            del pool
+            alive = worker.is_alive()
+
+        assert not alive, "the drop returned before the worker was gone"
+        if closed:
+            assert messages == []
+        else:
+            (message,) = messages
+            assert message.startswith("unclosed running multiprocessing pool")
+
+    def test_an_unfinished_task_keeps_a_dropped_pool_alive(self, tmp_path: pathlib.Path) -> None:
+        started, gate_path, done = (tmp_path / name for name in ("started", "gate", "done"))
+
+        with resource_warnings() as messages:
+            pool = multiprocessing.Pool(1)
+            (worker,) = cast("Any", pool)._pool
+            pool.apply_async(signal_then_wait_then_write, (str(started), str(gate_path), str(done)))
+            assert wait_until(started.exists)
+            del pool
+            held = (worker.is_alive(), list(messages))
+            gate_path.touch()
+            assert wait_until(lambda: not worker.is_alive())
+
+        assert held == (True, []), "the pool went away with its task running"
+        assert done.exists(), "the task was killed"
+        assert len(messages) == 1
+
+    def test_a_pool_refuses_to_pickle_and_so_does_a_method_of_its_holder(
+        self, pool: multiprocessing.pool.Pool
+    ) -> None:
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            with pytest.raises(NotImplementedError, match="cannot be passed between processes"):
+                pickle.dumps(pool, protocol)
+        with pytest.raises(NotImplementedError, match="cannot be passed between processes"):
+            pool.map(HoldsAPool(pool).method, [1])
+        assert pool.apply(double, (2,)) == 4, "the refusal broke the pool"
+
+    def test_async_result_subscription_is_a_generic_alias(self) -> None:
+        alias = multiprocessing.pool.AsyncResult[int]
+
+        assert isinstance(alias, types.GenericAlias)
+        assert alias.__origin__ is multiprocessing.pool.AsyncResult
+
+
 class TestQueueRows:
     """Queue(), JoinableQueue() and SimpleQueue()."""
 
@@ -1236,6 +1559,213 @@ class TestQueueRows:
         shared.close()
 
 
+class TestPicklingPrimitives:
+    """Queues and synchronization primitives cross only while a process is being started."""
+
+    @pytest.mark.parametrize(
+        "factory",
+        [
+            "Queue",
+            "JoinableQueue",
+            "SimpleQueue",
+            "Lock",
+            "RLock",
+            "Semaphore",
+            "BoundedSemaphore",
+            "Condition",
+            "Event",
+        ],
+    )
+    def test_pickling_outside_a_process_start_is_refused(self, factory: str) -> None:
+        primitive = getattr(multiprocessing, factory)()
+
+        for protocol in range(2, pickle.HIGHEST_PROTOCOL + 1):
+            with pytest.raises(RuntimeError, match="through inheritance"):
+                pickle.dumps(primitive, protocol)
+
+    @pytest.mark.parametrize("factory", ["Queue", "SimpleQueue", "Lock"])
+    def test_one_from_the_fork_context_is_refused_by_another_start_method(
+        self, factory: str
+    ) -> None:
+        if "fork" not in multiprocessing.get_all_start_methods():
+            pytest.skip("platform: Windows has no fork start method")
+        primitive = getattr(multiprocessing.get_context("fork"), factory)()
+        process = multiprocessing.get_context("spawn").Process(target=identity, args=(primitive,))
+
+        with pytest.raises(RuntimeError, match="fork context"):
+            process.start()
+
+    def test_a_barrier_is_refused_too(self) -> None:
+        with pytest.raises(RuntimeError, match="through inheritance"):
+            pickle.dumps(multiprocessing.Barrier(1))
+
+    def test_a_queue_reaches_a_worker_through_initargs_but_not_as_a_task_argument(self) -> None:
+        context = multiprocessing.get_context("spawn")
+        queue = context.Queue()
+
+        with context.Pool(1, keep, (queue,)) as pool:
+            with pytest.raises(RuntimeError, match="through inheritance"):
+                pool.apply(identity, (queue,))
+            pool.apply(put_into_kept, (5,))
+            assert queue.get(timeout=WAIT) == 5
+
+
+class TestPrimitivesInAChild:
+    """The ``__setstate__()`` rows: what a queue or primitive unpickled in a child is."""
+
+    def test_each_is_the_parents_with_no_hold_and_no_buffered_items(self) -> None:
+        FEEDER_ENTERED.clear()
+        FEEDER_GATE.clear()
+        context = multiprocessing.get_context("spawn")
+        shared: dict[str, Any] = {
+            "lock": context.Lock(),
+            "rlock": context.RLock(),
+            "semaphore": context.BoundedSemaphore(3),
+            "condition": context.Condition(),
+            "barrier": context.Barrier(2, action=os.getpid),
+            "queue": context.Queue(),
+            "joinable": context.JoinableQueue(),
+            "simple": context.SimpleQueue(),
+        }
+        woken: list[bool] = []
+        arrivals: list[int] = []
+
+        def sleep() -> None:
+            with shared["condition"]:
+                woken.append(shared["condition"].wait(WAIT * 3))
+
+        helpers = [
+            spawn_thread(sleep),
+            spawn_thread(lambda: arrivals.append(shared["barrier"].wait(WAIT * 3))),
+        ]
+        parent_end, child_end = context.Pipe()
+        child: Any = context.Process(
+            target=use_primitives_the_parent_holds, args=(child_end, shared)
+        )
+        try:
+            assert wait_until(lambda: shared["barrier"].n_waiting == 1)
+            assert wait_until(lambda: not shared["condition"]._sleeping_count._semlock._is_zero())
+            with shared["condition"]:  # taken once the sleeper has let go of it
+                pass
+            shared["joinable"].put("task")
+            # The feeder holds the first item and the second is still buffered.
+            shared["queue"].put(Held())
+            assert FEEDER_ENTERED.wait(WAIT)
+            shared["queue"].put("parent")
+            shared["lock"].acquire()
+            shared["rlock"].acquire()
+            child.start()
+            child_end.close()
+
+            assert parent_end.poll(WAIT * 3)
+            sleepers = "unknown" if sys.platform == "darwin" else 1
+            unknown = LOCK_REPR_READS_THE_COUNT
+            other = "unknown, unknown" if unknown else "SomeOtherProcess, nonzero"
+            free = "unknown, unknown" if unknown else "None, 0"
+            assert parent_end.recv() == {
+                "lock": f"<Lock(owner={other.partition(',')[0]})>",
+                "rlock": f"<RLock({other})>",
+                "rlock taken": False,
+                "condition": f"<Condition(<RLock({free})>, {sleepers})>",
+                "barrier": "waiters=1/2>",
+                "buffered": 0,
+                "feeder": None,
+            }
+            assert wait_until(lambda: not shared["simple"].empty())
+            assert shared["simple"].get() == "child"
+            process = multiprocessing.current_process().name
+            assert repr(shared["lock"]).startswith(f"<Lock(owner={process}")
+            assert shared["lock"].acquire(False), "the child's release() had no effect"
+            assert shared["queue"].get(timeout=WAIT) == "child"
+            join_threads(helpers)
+            unfinished = shared["joinable"]._unfinished_tasks._semlock
+            assert wait_until(unfinished._is_zero), "the child's task_done() had no effect"
+            shared["joinable"].join()
+            assert woken == [True]
+            assert arrivals == [0]
+            join_process(child)
+            assert child.exitcode == 0
+            taken = [shared["semaphore"].acquire(False) for _ in range(3)]
+            assert taken == [True, True, False], "the child's acquire() had no effect"
+
+            assert shared["queue"].empty(), "the parent's items arrived with the feeder held"
+            FEEDER_GATE.set()
+            assert isinstance(shared["queue"].get(timeout=WAIT), Held)
+            assert shared["queue"].get(timeout=WAIT) == "parent"
+        finally:
+            FEEDER_GATE.set()
+            killed = False
+            if child.pid is not None:
+                child.join(WAIT)
+                if child.is_alive():
+                    child.kill()
+                    child.join(WAIT)
+                    killed = True
+            parent_end.close()
+            for name in ("queue", "joinable"):
+                shared[name].close()
+                if killed:  # it may have died holding the writer lock the feeder needs
+                    shared[name].cancel_join_thread()
+                else:
+                    shared[name].join_thread()
+            shared["simple"].close()
+
+    @pytest.mark.parametrize(
+        "factory",
+        [
+            "Queue",
+            "JoinableQueue",
+            "SimpleQueue",
+            "Lock",
+            "RLock",
+            "Semaphore",
+            "BoundedSemaphore",
+            "Condition",
+        ],
+    )
+    def test_getstate_itself_refuses_outside_a_process_start(self, factory: str) -> None:
+        primitive = getattr(multiprocessing, factory)()
+
+        with pytest.raises(RuntimeError, match=f"^{factory} objects .* through inheritance"):
+            primitive.__getstate__()
+
+    def test_a_barrier_pickles_its_action_and_its_condition_refuses(self) -> None:
+        barrier: Any = multiprocessing.Barrier(1, action=cast("Any", Counting("action")))
+        PICKLES.clear()
+
+        with pytest.raises(RuntimeError, match="^Condition objects .* through inheritance"):
+            pickle.dumps(barrier)
+
+        assert PICKLES == ["action"]
+        assert barrier.__getstate__()[:3] == (1, barrier._action, None)
+
+    def test_a_barrier_action_that_cannot_be_pickled_fails_first(self) -> None:
+        with pytest.raises((pickle.PicklingError, AttributeError)):
+            pickle.dumps(multiprocessing.Barrier(1, action=lambda: None))
+
+
+class TestQueueSubscription:
+    """``Queue.__class_getitem__()`` and ``SimpleQueue.__class_getitem__()``."""
+
+    def test_the_classes_are_subscriptable_and_the_factories_are_not(self) -> None:
+        classes: list[Any] = [multiprocessing.queues.SimpleQueue]
+        if sys.version_info >= (3, 12):
+            classes += [multiprocessing.queues.Queue, multiprocessing.queues.JoinableQueue]
+        else:
+            for cls in (multiprocessing.queues.Queue, multiprocessing.queues.JoinableQueue):
+                with pytest.raises(TypeError):
+                    cast("Any", cls)[int]
+
+        for cls in classes:
+            alias = cls[int]
+            assert isinstance(alias, types.GenericAlias)
+            assert alias.__origin__ is cls
+            assert alias.__args__ == (int,)
+        for factory in (multiprocessing.Queue, multiprocessing.SimpleQueue):
+            with pytest.raises(TypeError, match="not subscriptable"):
+                cast("Any", factory)[int]
+
+
 class TestConnectionRows:
     """Pipe() and the Connection objects it returns."""
 
@@ -1332,6 +1862,28 @@ class TestConnectionRows:
             left.fileno()
         right.close()
 
+    def test_leaving_the_block_closes_the_connection_it_returned(self) -> None:
+        left, right = multiprocessing.Pipe()
+
+        with pytest.raises(KeyError), left as entered:
+            assert entered is left
+            raise KeyError
+
+        assert left.closed
+        right.close()
+
+    def test_dropping_an_open_connection_closes_it_without_a_warning(self) -> None:
+        with resource_warnings() as messages:
+            left, right = multiprocessing.Pipe()
+            del left
+            if POSIX:  # polling a broken pipe raises on Windows, where recv() turns it into EOF
+                assert right.poll(WAIT), "the drop left the other end open"
+            with pytest.raises(EOFError):
+                right.recv()
+
+        assert messages == []
+        right.close()
+
 
 class TestListenerRows:
     """Listener(), Client(), wait() and the two challenge functions."""
@@ -1356,6 +1908,24 @@ class TestListenerRows:
         assert results == [3]
         with pytest.raises(OSError):
             listener.accept()
+
+    def test_leaving_the_block_keeps_the_accepted_connections_open(self) -> None:
+        def call(address: Any) -> None:
+            with multiprocessing.connection.Client(address) as client:
+                client.send(client.recv() + 1)
+
+        listener = multiprocessing.connection.Listener()
+        with listener as entered:
+            assert entered is listener
+            caller = spawn_thread(call, listener.address)
+            conn = listener.accept()
+
+        with pytest.raises(OSError):
+            listener.accept()
+        with conn:
+            conn.send(1)
+            assert conn.recv() == 2
+        join_threads([caller])
 
     def test_a_mismatched_authkey_is_refused_on_both_sides(self) -> None:
         errors: list[type] = []
@@ -1491,6 +2061,41 @@ class TestSynchronizationRows:
         bounded.release()
         with pytest.raises(ValueError):
             bounded.release()
+
+    @pytest.mark.parametrize(
+        "factory", ["Lock", "RLock", "Semaphore", "BoundedSemaphore", "Condition"]
+    )
+    def test_the_with_block_waits_for_the_lock_and_releases_it(self, factory: str) -> None:
+        primitive = getattr(multiprocessing, factory)()
+        entered = threading.Event()
+        leave = threading.Event()
+
+        def enter() -> None:
+            with primitive:
+                entered.set()
+                leave.wait(WAIT)
+
+        assert primitive.acquire(False)
+        waiter = spawn_thread(enter)
+        assert not entered.wait(SHORT), "entered while the lock was held"
+        primitive.release()
+        assert entered.wait(WAIT)
+        assert not primitive.acquire(False)
+        leave.set()
+        join_threads([waiter])
+        assert primitive.acquire(False), "leaving the block did not release it"
+        primitive.release()
+
+    def test_leaving_a_condition_block_releases_the_lock_once_even_on_an_error(self) -> None:
+        condition = multiprocessing.Condition()
+        semlock = cast("Any", condition)._lock._semlock
+
+        with condition:
+            with pytest.raises(KeyError), condition:
+                assert semlock._count() == 2
+                raise KeyError
+            assert semlock._count() == 1
+        assert semlock._count() == 0
 
     def test_notify_wakes_n_sleepers_and_notify_all_the_rest(self) -> None:
         condition = multiprocessing.Condition()
@@ -1732,6 +2337,113 @@ class TestSynchronizationRows:
         assert result.stdout.split() == ["True", str(method != "fork")]
 
 
+def in_thread(function: Callable[[], object], name: str = "helper") -> object:
+    """Call a function in a named thread and return its result, failing if it blocks."""
+    results: list[object] = []
+    thread = threading.Thread(target=lambda: results.append(function()), name=name, daemon=True)
+    thread.start()
+    join_threads([thread])
+    return results[0]
+
+
+# Before 3.12 a lock's repr() reads the count that macOS does not provide.
+LOCK_REPR_READS_THE_COUNT = sys.platform == "darwin" and sys.version_info < (3, 12)
+LOCK_REPR_REASON = "before Python 3.12 a lock's repr() calls sem_getvalue(), which macOS lacks"
+
+
+class TestSynchronizationReprs:
+    """What each ``__repr__()`` reads, and which one waits for a lock."""
+
+    @pytest.mark.skipif(LOCK_REPR_READS_THE_COUNT, reason=LOCK_REPR_REASON)
+    def test_a_lock_names_the_calling_thread_and_no_other_owner(self) -> None:
+        process = multiprocessing.current_process().name
+        lock = multiprocessing.Lock()
+        rlock = multiprocessing.RLock()
+        assert (repr(lock), repr(rlock)) == ("<Lock(owner=None)>", "<RLock(None, 0)>")
+
+        def held() -> tuple[str, str]:
+            with lock, rlock, rlock:
+                return repr(lock), repr(rlock)
+
+        assert in_thread(held, "a-name") == (
+            f"<Lock(owner={process}|a-name)>",
+            f"<RLock({process}|a-name, 2)>",
+        )
+        assert in_thread(held, "MainThread") == (
+            f"<Lock(owner={process})>",
+            f"<RLock({process}, 2)>",
+        )
+        with lock, rlock:
+            assert in_thread(lambda: (repr(lock), repr(rlock))) == (
+                "<Lock(owner=SomeOtherThread)>",
+                "<RLock(SomeOtherThread, nonzero)>",
+            )
+
+    def test_a_semaphore_shows_its_count_without_waiting(self) -> None:
+        semaphore = multiprocessing.Semaphore(1)
+        bounded = multiprocessing.BoundedSemaphore(3)
+
+        with semaphore, bounded:
+            counts = ("unknown", "unknown") if sys.platform == "darwin" else (0, 2)
+            assert in_thread(lambda: (repr(semaphore), repr(bounded))) == (
+                f"<Semaphore(value={counts[0]})>",
+                f"<BoundedSemaphore(value={counts[1]}, maxvalue=3)>",
+            )
+
+    @pytest.mark.skipif(LOCK_REPR_READS_THE_COUNT, reason=LOCK_REPR_REASON)
+    def test_a_condition_shows_its_lock_and_sleepers_without_waiting(self) -> None:
+        condition = multiprocessing.Condition(multiprocessing.Lock())
+        shown = (lambda count: "unknown") if sys.platform == "darwin" else str
+        waiting = threading.Event()
+
+        def sleep() -> None:
+            with condition:
+                waiting.set()
+                condition.wait(WAIT)
+
+        sleeper = spawn_thread(sleep)
+        assert waiting.wait(WAIT)
+        with condition:  # taken once the sleeper is asleep and has let go of it
+            assert in_thread(lambda: repr(condition)) == (
+                f"<Condition(<Lock(owner=SomeOtherThread)>, {shown(1)})>"
+            )
+            condition.notify()
+        join_threads([sleeper])
+        with condition:
+            condition.wait(0)
+        assert repr(condition) == f"<Condition(<Lock(owner=None)>, {shown(0)})>"
+
+    def test_an_event_repr_waits_for_the_events_lock(self) -> None:
+        event = multiprocessing.Event()
+        assert repr(event).endswith(" unset>")
+        event.set()
+        assert repr(event).endswith(" set>")
+        shown: list[str] = []
+
+        with cast("Any", event)._cond:
+            reader = spawn_thread(lambda: shown.append(repr(event)))
+            reader.join(SHORT)
+            assert reader.is_alive(), "repr() returned while the event's lock was held"
+        join_threads([reader])
+        assert shown[0].endswith(" set>")
+
+    def test_a_barrier_shows_its_waiters_without_waiting(self) -> None:
+        barrier = multiprocessing.Barrier(2)
+
+        def shown() -> str:
+            return repr(barrier).partition(": ")[2]
+
+        assert shown() == "waiters=0/2>"
+        waiter = spawn_thread(lambda: barrier.wait(WAIT))
+        assert wait_until(lambda: barrier.n_waiting == 1)
+        with cast("Any", barrier)._cond:
+            assert in_thread(shown) == "waiters=1/2>"
+        barrier.wait(WAIT)
+        join_threads([waiter])
+        barrier.abort()
+        assert shown() == "broken>"
+
+
 class TestSharedCtypesRows:
     """RawValue(), RawArray(), Value(), Array() and synchronized()."""
 
@@ -1855,6 +2567,281 @@ class TestSharedCtypesRows:
         first.x = 5
         assert first.get_obj().x == 5
 
+    def test_a_structure_wrapper_takes_the_lock_per_field_access(self) -> None:
+        lock = CountingLock()
+        pair: Any = multiprocessing.Value(SharedPair, 1, 2, lock=cast("Any", lock))
+
+        assert (pair.x, lock.acquires) == (1, 1)
+        assert (pair.y, lock.acquires) == (2, 2)
+        pair.x = 5
+        assert (lock.acquires, lock.releases) == (3, 3)
+        assert not hasattr(pair, "value")
+
+    def test_copy_takes_a_raw_object_and_shares_nothing_with_it(self) -> None:
+        array: Any = multiprocessing.Array("i", [1, 2, 3])
+
+        copied = multiprocessing.sharedctypes.copy(array.get_obj())
+        copied[0] = 9
+
+        assert type(copied) is type(array.get_obj())
+        assert (copied[:], array[:]) == ([9, 2, 3], [1, 2, 3])
+        with pytest.raises(TypeError):
+            multiprocessing.sharedctypes.copy(array)
+
+    def test_only_a_char_array_has_value_and_raw(self) -> None:
+        lock = CountingLock()
+        text: Any = multiprocessing.Array("c", 6, lock=cast("Any", lock))
+        text[:3] = b"a\0b"
+        lock.acquires = 0
+
+        assert (text.value, lock.acquires) == (b"a", 1)
+        assert (text.raw, lock.acquires) == (b"a\0b\0\0\0", 2)
+        assert text.raw is not text.raw
+        for typecode in ("i", "u"):
+            other = multiprocessing.Array(typecode, 3)
+            assert not hasattr(other, "value") and not hasattr(other, "raw")
+
+
+class SharedPair(ctypes.Structure):
+    """A Structure for the wrapper class ``synchronized()`` builds."""
+
+    _fields_ = [("x", ctypes.c_int), ("y", ctypes.c_int)]
+
+
+class SpawningPopen:
+    """Stands in for the child being started, handing over descriptors unduplicated."""
+
+    def duplicate_for_child(self, handle: int) -> int:
+        return handle
+
+    def DupFd(self, descriptor: int) -> int:
+        return descriptor
+
+
+class TestSharedCtypesDunders:
+    """The dunder methods of the wrappers Value(), Array() and synchronized() return."""
+
+    def counted_array(self, items: int) -> tuple[Any, CountingLock]:
+        lock = CountingLock()
+        return multiprocessing.Array("i", range(items), lock=cast("Any", lock)), lock
+
+    def test_only_two_classes_define_dunder_methods(self) -> None:
+        """What lets the audit's entries for Value and Array stand for every wrapper."""
+        shared = multiprocessing.sharedctypes
+        text: Any = multiprocessing.Array("c", 1)
+        pair: Any = multiprocessing.Value(SharedPair)
+        assert type(text) is cast("Any", shared).SynchronizedString
+        assert type(pair).__bases__ == (cast("Any", shared).SynchronizedBase,)
+
+        for wrapper in (text, pair, multiprocessing.Value("i")):
+            own = {
+                name
+                for name, value in vars(type(wrapper)).items()
+                if name.startswith("__")
+                and name.endswith("__")
+                and (callable(value) or isinstance(value, (classmethod, staticmethod)))
+            }
+            assert own == set()
+
+    @pytest.mark.parametrize("items", [5, 50])
+    def test_iterating_takes_the_lock_once_per_item_and_once_at_the_end(self, items: int) -> None:
+        array, lock = self.counted_array(items)
+
+        assert [item for item in array] == list(range(items))  # noqa: C416 - list() asks len()
+        assert (lock.acquires, lock.releases) == (items + 1, items + 1)
+        lock.acquires = 0
+        assert list(array) == list(range(items))
+        assert lock.acquires == items + 1
+        lock.acquires = 0
+        assert -1 not in array
+        assert lock.acquires == items + 1
+        lock.acquires = 0
+        assert 2 in array
+        assert lock.acquires == 3
+
+    def test_a_write_between_two_items_shows_in_the_rest(self) -> None:
+        array: Any = multiprocessing.Array("i", 3)
+
+        items = iter(array)
+        assert next(items) == 0
+        in_thread(lambda: array.__setitem__(2, 9))
+
+        assert list(items) == [0, 9]
+
+    def test_a_slice_is_read_or_assigned_under_one_hold(self) -> None:
+        array, lock = self.counted_array(5)
+
+        def acquires(function: Callable[[], object]) -> int:
+            lock.acquires = 0
+            function()
+            return lock.acquires
+
+        assert acquires(lambda: array[1:4]) == 1
+        assert acquires(lambda: array.__getslice__(1, 4)) == 1
+        assert array.__getslice__(1, 4) == array[1:4] == [1, 2, 3]
+        assert acquires(lambda: array.__setitem__(slice(1, 3), [8, 9])) == 1
+        assert array[:] == [0, 8, 9, 3, 4]
+        assert acquires(lambda: array.__setslice__(0, 2, [5, 6])) == 1
+        assert array[:] == [5, 6, 9, 3, 4]
+        assert acquires(lambda: array.__setitem__(slice(1, -1), [1, 2, 3])) == 1
+        assert acquires(lambda: array.__setitem__(slice(3, 100), [7, 8])) == 1
+        assert array[:] == [5, 1, 2, 7, 8]
+
+        other = multiprocessing.Array("i", 5, lock=cast("Any", lock))
+        for values in (array, other):
+            assert acquires(lambda v=values: array.__setitem__(slice(None), v)) == 6
+
+    def test_slicing_goes_through_getitem_and_setitem(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        array, _ = self.counted_array(3)
+
+        def refuse(*args: object) -> None:
+            raise AssertionError("slice syntax called a slice method")
+
+        for name in ("__getslice__", "__setslice__"):
+            monkeypatch.setattr(cast("Any", type(array)), name, refuse)
+        array[0:2] = [7, 8]
+
+        assert array[0:3] == [7, 8, 2]
+
+    def test_a_refused_slice_assignment_may_have_written_some_items(self) -> None:
+        array, lock = self.counted_array(4)
+
+        for values in ([1], [1, 2, 3]):
+            with pytest.raises(ValueError, match="same size"):
+                array[0:2] = values
+        # An iterator has no length: TypeError from 3.14.11 and 3.15.3, ValueError before
+        with pytest.raises((TypeError, ValueError), match="has no len|same size"):
+            array[0:2] = iter([1, 2])
+        assert (lock.acquires, lock.releases) == (3, 3)
+        assert array[:] == [0, 1, 2, 3]
+        assert (lock.acquires, lock.releases) == (4, 4)
+        with pytest.raises(TypeError):
+            array[0:3] = [8, "x", 9]
+        assert (lock.acquires, lock.releases) == (5, 5)
+
+        assert array[:] == [8, 1, 2, 3]
+
+    def test_with_holds_the_lock_and_binds_true(self) -> None:
+        for wrapper in (multiprocessing.Value("i", 5), multiprocessing.Array("i", 3)):
+            shared: Any = wrapper
+            entered: list[object] = []
+
+            def enter(target: Any = shared, seen: list[object] = entered) -> None:
+                with target as bound:
+                    seen.append(bound)
+
+            waiter = threading.Thread(target=enter, daemon=True)
+            with pytest.raises(KeyError), shared:
+                waiter.start()
+                waiter.join(SHORT)
+                assert waiter.is_alive() and not entered, "entered while the lock was held"
+                raise KeyError
+            join_threads([waiter])
+            assert len(entered) == 1 and entered[0] is True
+
+    def test_a_wrapper_with_a_plain_lock_deadlocks_inside_its_own_block(self) -> None:
+        plain: Any = multiprocessing.Array("i", 3, lock=cast("Any", multiprocessing.Lock()))
+        recursive: Any = multiprocessing.Array("i", 3)
+        entered = threading.Event()
+
+        def use() -> None:
+            # Leaving fails once the test has released the lock this block holds.
+            with contextlib.suppress(ValueError), plain:
+                entered.set()
+                _ = plain[0]
+
+        with recursive:
+            assert recursive[0] == 0
+
+        stuck = spawn_thread(use)
+        assert entered.wait(WAIT)
+        try:
+            stuck.join(SHORT)
+            assert stuck.is_alive(), "indexing took a plain lock its own block held"
+            assert in_thread(lambda: plain.get_obj()[0]) == 0
+        finally:
+            plain.release()  # any thread may release a Lock, so the access goes through
+            join_threads([stuck])
+
+    def test_repr_shows_a_number_or_an_address_without_the_lock(self) -> None:
+        c_int = ctypes.c_int.__name__  # c_long where the two are one size, as on Windows
+        value: Any = multiprocessing.Value("i", 5)
+        array: Any = multiprocessing.Array("i", 10)
+        pair: Any = multiprocessing.Value(SharedPair)
+
+        with value, array, pair:
+            assert in_thread(lambda: repr(value)) == f"<Synchronized wrapper for {c_int}(5)>"
+            shown = in_thread(lambda: repr(array))
+            shown_pair = in_thread(lambda: repr(pair))
+        assert isinstance(shown, str) and isinstance(shown_pair, str)
+        assert re.fullmatch(
+            rf"<SynchronizedArray wrapper for <\S*{c_int}_Array_10 object at 0x[0-9A-Fa-f]+>>",
+            shown,
+        )
+        assert re.fullmatch(
+            r"<SynchronizedSharedPair wrapper for <\S*SharedPair object at 0x[0-9A-Fa-f]+>>",
+            shown_pair,
+        )
+        array[:] = [10**9] * 10
+        assert repr(array) == shown
+
+    def test_pickling_and_copying_are_refused_outside_a_process_start(self) -> None:
+        wrappers: list[Any] = [
+            multiprocessing.Value("i"),
+            multiprocessing.Array("i", 3),
+            multiprocessing.Array("c", 3),
+            multiprocessing.Value(SharedPair),
+        ]
+        for wrapper in wrappers:
+            refused: list[Callable[[], object]] = [
+                wrapper.__reduce__,
+                lambda target=wrapper: copy.copy(target),
+                lambda target=wrapper: copy.deepcopy(target),
+            ]
+            for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+                refused.append(
+                    lambda target=wrapper, protocol=protocol: pickle.dumps(target, protocol)
+                )
+            for function in refused:
+                with pytest.raises(RuntimeError, match="^Synchronized.* through inheritance"):
+                    function()
+
+    def test_a_childs_pickle_is_the_same_size_for_any_array(self) -> None:
+        context = multiprocessing.get_context("spawn")
+        arrays: list[Any] = [context.Array("i", items) for items in (10, 100_000)]
+
+        multiprocessing.context.set_spawning_popen(cast("Any", SpawningPopen()))
+        try:
+            sizes = [len(multiprocessing.reduction.ForkingPickler.dumps(array)) for array in arrays]
+        finally:
+            multiprocessing.context.set_spawning_popen(None)
+
+        assert abs(sizes[1] - sizes[0]) < 16, sizes
+
+    def test_a_spawned_child_gets_the_same_memory_and_lock(self) -> None:
+        context = multiprocessing.get_context("spawn")
+        value: Any = context.Value("i", 1)
+        array: Any = context.Array("i", 3)
+        parent_end, child_end = context.Pipe()
+        child: Any = context.Process(
+            target=report_shared_then_write, args=(child_end, value, array)
+        )
+
+        with value, array:
+            child.start()
+            child_end.close()
+            try:
+                assert parent_end.poll(WAIT * 3)
+                assert parent_end.recv() == [("Synchronized", False), ("SynchronizedArray", False)]
+            finally:
+                join_process(child)
+                parent_end.close()
+
+        assert child.exitcode == 0
+        assert (value.value, array[:]) == (42, [0, 7, 0])
+
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="looks blocks up in /dev/shm")
 class TestSharedMemoryRows:
@@ -1944,6 +2931,30 @@ class TestSharedMemoryRows:
             if shm_exists(block.name):
                 block.unlink()
 
+    def test_dropping_a_block_closes_it_and_leaves_it_linked(self) -> None:
+        block = multiprocessing.shared_memory.SharedMemory(create=True, size=64)
+        name, buf = block.name, cast("Any", block).buf
+        descriptor = cast("Any", block)._fd
+        buf[0] = 7
+        os.fstat(descriptor)
+
+        del block
+
+        with pytest.raises(OSError) as caught:
+            os.fstat(descriptor)
+        assert caught.value.errno == errno.EBADF
+        assert shm_exists(name)
+        if BUF_OUTLIVES_BLOCK:
+            assert buf[0] == 7
+            del buf
+        else:
+            with pytest.raises(ValueError, match="released"):
+                buf[0]
+        again = multiprocessing.shared_memory.SharedMemory(name=name)
+        assert cast("Any", again).buf[0] == 7
+        again.close()
+        again.unlink()
+
     @pytest.mark.skipif(sys.version_info < (3, 13), reason="track= was added in Python 3.13")
     def test_track_false_leaves_the_block_for_the_caller(self) -> None:
         result = run_python(
@@ -1992,6 +3003,59 @@ class TestSharedMemoryRows:
         assert result.stdout.split() == ["True", "True"]
 
 
+class TestCopyingSharedMemory:
+    """repr() and pickling of a block, which need no /dev/shm lookup."""
+
+    def test_unpickling_or_copying_a_block_attaches_to_it(self) -> None:
+        block: Any = multiprocessing.shared_memory.SharedMemory(create=True, size=64)
+        duplicates = [copy.copy, copy.deepcopy, repickle]
+        try:
+            assert repr(block) == f"SharedMemory({block.name!r}, size={block.size})"
+            for index, duplicate in enumerate(duplicates, start=1):
+                other = duplicate(block)
+                assert other is not block and other.name == block.name
+                other.buf[0] = index
+                assert block.buf[0] == index, "the bytes were copied"
+                other.close()
+            pickled = pickle.dumps(block)
+        finally:
+            block.close()
+            block.unlink()
+
+        with pytest.raises(FileNotFoundError):
+            pickle.loads(pickled)
+        for duplicate in duplicates:
+            with pytest.raises(FileNotFoundError):
+                duplicate(block)
+
+    @pytest.mark.skipif(not POSIX, reason="Windows has no resource tracker")
+    @pytest.mark.skipif(sys.version_info < (3, 13), reason="track= was added in Python 3.13")
+    def test_unpickling_tracks_a_block_its_creator_did_not(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from multiprocessing import resource_tracker
+
+        registered: list[str] = []
+        original = resource_tracker.register
+
+        def recording(name: str, rtype: str) -> None:
+            registered.append(rtype)
+            original(name, rtype)
+
+        monkeypatch.setattr(resource_tracker, "register", recording)
+        block = cast("Any", multiprocessing.shared_memory.SharedMemory)(
+            create=True, size=64, track=False
+        )
+        try:
+            assert registered == []
+            for count, duplicate in enumerate([copy.copy, copy.deepcopy, repickle], start=1):
+                duplicate(block).close()
+                assert registered == ["shared_memory"] * count
+        finally:
+            block.close()
+            repickle(block).unlink()
+
+
 class CountingList(multiprocessing.shared_memory.ShareableList):
     """Counts item reads, to see how far count() and index() walk."""
 
@@ -2024,6 +3088,145 @@ class TestShareableListSlots:
         finally:
             items.shm.close()
             items.shm.unlink()
+
+
+class RecordingStruct:
+    """Stands in for the struct module and records the formats shared_memory packs and unpacks."""
+
+    def __init__(self) -> None:
+        self.unpacked: list[str] = []
+        self.packed: list[str] = []
+
+    def calcsize(self, fmt: str) -> int:
+        return struct.calcsize(fmt)
+
+    def unpack_from(self, fmt: str, *args: Any) -> tuple[Any, ...]:
+        self.unpacked.append(fmt)
+        return struct.unpack_from(fmt, *args)
+
+    def pack_into(self, fmt: str, *args: Any) -> None:
+        self.packed.append(fmt)
+        struct.pack_into(fmt, *args)
+
+
+class RecordingOffsets(list[int]):
+    """Counts the item offsets a ShareableList looks up, one at a time or all together."""
+
+    reads = 0
+
+    def __getitem__(self, index: Any) -> Any:
+        self.reads += 1
+        return super().__getitem__(index)
+
+    def __iter__(self) -> Iterator[int]:
+        self.reads += len(self)
+        return super().__iter__()
+
+
+class TestShareableListDunders:
+    """Indexing, repr(), pickling and subscripting, which need no /dev/shm lookup."""
+
+    def test_indexing_does_the_same_work_at_any_position_and_length(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        observed = []
+        for length in (10, 5_000):
+            items: Any = multiprocessing.shared_memory.ShareableList(range(length))
+            try:
+                items._allocated_offsets = RecordingOffsets(items._allocated_offsets)
+                for position in (0, length // 2, length - 2, -1):
+                    with monkeypatch.context() as patch:
+                        recorder = RecordingStruct()
+                        patch.setattr(multiprocessing.shared_memory, "struct", recorder)
+                        items._allocated_offsets.reads = 0
+                        assert items[position] == position % length
+                        items[position] = 7
+                        observed.append(
+                            (recorder.unpacked, recorder.packed, items._allocated_offsets.reads)
+                        )
+                    assert items[position] == 7
+            finally:
+                items.shm.close()
+                items.shm.unlink()
+
+        assert all(work == observed[0] for work in observed), observed
+        unpacked, packed, offsets = observed[0]
+        assert 1 <= len(unpacked) < 10 and 1 <= len(packed) < 10 and 2 <= offsets < 20
+
+    def test_a_str_slot_is_read_and_written_whole(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        items: Any = cast("Any", multiprocessing.shared_memory.ShareableList)(["x" * 100_000])
+        try:
+            recorder = RecordingStruct()
+            monkeypatch.setattr(multiprocessing.shared_memory, "struct", recorder)
+            items[0] = "a"
+            written = max(struct.calcsize(fmt) for fmt in recorder.packed)
+            recorder.unpacked.clear()
+            assert items[0] == "a"
+            read = max(struct.calcsize(fmt) for fmt in recorder.unpacked)
+        finally:
+            items.shm.close()
+            items.shm.unlink()
+
+        slot = 100_000 if ENCODED_SLOTS else 100_008
+        assert (written, read) == (slot, slot), "only the one character was moved"
+
+    def test_a_str_too_long_for_its_slot_is_encoded_before_it_is_refused(self) -> None:
+        items: Any = cast("Any", multiprocessing.shared_memory.ShareableList)(["x"])
+        try:
+            CountingEncodes.encodes = 0
+            with pytest.raises(ValueError, match="exceeds available storage"):
+                items[0] = CountingEncodes("x" * 10_000)
+            assert CountingEncodes.encodes == 1
+            assert items[0] == "x"
+        finally:
+            items.shm.close()
+            items.shm.unlink()
+
+    def test_repr_reads_every_item_and_in_stops_at_the_first_match(self) -> None:
+        items = CountingList(list(range(100)))
+        try:
+            CountingList.reads = 0
+            text = repr(items)
+            assert CountingList.reads >= 100
+            assert text == f"CountingList({list(range(100))}, name={items.shm.name!r})"
+
+            CountingList.reads = 0
+            assert 5 in items
+            assert CountingList.reads == 6
+        finally:
+            items.shm.close()
+            items.shm.unlink()
+
+    def test_a_pickle_holds_the_name_and_a_copy_shares_the_items(self) -> None:
+        sizes = []
+        for length in (10, 5_000):
+            items = CountingList(list(range(length)))
+            try:
+                CountingList.reads = 0
+                pickled = pickle.dumps(items)
+                sizes.append(len(pickled))
+                duplicates: list[Any] = [
+                    pickle.loads(pickled),
+                    copy.copy(items),
+                    copy.deepcopy(items),
+                ]
+                assert CountingList.reads == 0, "an item was read"
+                for value, duplicate in enumerate(duplicates, start=2_000):
+                    assert len(duplicate) == length
+                    duplicate[0] = value
+                    assert items[0] == value, "the items were copied"
+                    duplicate.shm.close()
+            finally:
+                items.shm.close()
+                items.shm.unlink()
+
+        assert max(sizes) < 300 and sizes[0] == sizes[1], sizes
+
+    def test_subscription_is_a_generic_alias(self) -> None:
+        alias = multiprocessing.shared_memory.ShareableList[int]
+
+        assert isinstance(alias, types.GenericAlias)
+        assert alias.__origin__ is multiprocessing.shared_memory.ShareableList
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="looks blocks up in /dev/shm")
@@ -2253,6 +3456,214 @@ class TestManagerRows:
             items.shm.close()
 
         assert not any(shm_exists(name) for name in names)
+
+
+class TestProxyDunders:
+    """What str(), repr(), ==, copying and pickling a proxy send to the server."""
+
+    def test_which_operations_are_round_trips(self) -> None:
+        with multiprocessing.Manager() as manager:
+            items: Any = manager.list([1, 2])
+            sent = record_sends(items)
+            observed: dict[str, int] = {}
+
+            def trips(label: str, probe: Callable[[], object]) -> Any:
+                sent.clear()
+                result = probe()
+                observed[label] = len(sent)
+                return result
+
+            def extend() -> object:
+                proxy = items
+                proxy += [3]
+                return proxy
+
+            shown = trips("repr", lambda: repr(items))
+            assert shown.startswith("<ListProxy object, typeid 'list' at ")
+            assert int(shown[:-1].rpartition(" ")[2], 16) == id(items)
+            assert trips("str", lambda: str(items)) == "[1, 2]"
+            copied = trips("deepcopy", lambda: copy.deepcopy(items))
+            assert type(copied) is list and copied == [1, 2]
+            assert trips("== list", lambda: items == [1, 2]) is False
+            assert trips("== itself", lambda: items == items) is True
+            assert trips("getitem", lambda: items[1]) == 2
+            assert trips("len", lambda: len(items)) == 2
+            assert trips("in", lambda: 2 in items) is True
+            assert trips("+=", extend) is items
+            assert items[:] == [1, 2, 3]
+            trips("pickle", lambda: pickle.dumps(items))
+            other = copy.copy(items)
+            assert trips("== another proxy", lambda: items == other) is False
+            for unpicklable in (manager.Lock(), manager.Queue()):
+                with pytest.raises(multiprocessing.managers.RemoteError):
+                    copy.deepcopy(unpicklable)
+
+        assert observed == {
+            "repr": 0,
+            "str": 1,
+            "deepcopy": 1,
+            "== list": 0,
+            "== itself": 0,
+            "== another proxy": 0,
+            "getitem": 1,
+            "len": 1,
+            "in": 1,
+            "+=": 1,
+            "pickle": 0,
+        }
+        assert "failed" in str(items), "str() after shutdown fell back rather than raising"
+
+    def test_a_pickle_holds_no_contents_and_gives_another_proxy(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        requests: list[str] = []
+        original = cast("Any", multiprocessing.managers).dispatch
+
+        def counting(conn: Any, ident: Any, methodname: str, *args: Any, **kwargs: Any) -> Any:
+            requests.append(methodname)
+            return original(conn, ident, methodname, *args, **kwargs)
+
+        with multiprocessing.Manager() as manager:
+            short: Any = manager.list([1])
+            long: Any = manager.list(range(2_000, 12_000))
+            assert abs(len(pickle.dumps(long)) - len(pickle.dumps(short))) < 16
+
+            monkeypatch.setattr(multiprocessing.managers, "dispatch", counting)
+            duplicates: list[Callable[[], Any]] = [
+                lambda: pickle.loads(pickle.dumps(short)),
+                lambda: copy.copy(short),
+            ]
+            for value, duplicate in enumerate(duplicates, start=2):
+                requests.clear()
+                other = duplicate()
+                assert requests == ["incref"], "one request, whatever the list holds"
+                other.append(value)
+                assert short[:][-1] == value, "the referent was copied"
+                del other
+
+    def test_each_proxy_in_a_result_is_one_more_request(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        requests: list[str] = []
+        original = cast("Any", multiprocessing.managers).dispatch
+
+        def counting(conn: Any, ident: Any, methodname: str, *args: Any, **kwargs: Any) -> Any:
+            requests.append(methodname)
+            return original(conn, ident, methodname, *args, **kwargs)
+
+        with multiprocessing.Manager() as manager:
+            inner = [manager.list([index]) for index in range(3)]
+            outer: Any = manager.list([*inner, inner[0]])
+            assert len(outer) == 4  # opens this thread's connection
+            monkeypatch.setattr(multiprocessing.managers, "dispatch", counting)
+            copied = copy.deepcopy(outer)
+            assert requests == ["incref"] * 3
+            assert type(copied) is list and copied[3] is copied[0]
+            copied[1].append(7)
+            assert inner[1][:] == [1, 7], "a nested proxy came back as a copy"
+
+    def test_a_pickle_does_not_keep_the_referent_alive(self) -> None:
+        with multiprocessing.Manager() as manager:
+            items: Any = manager.list([1])
+            pickled = pickle.dumps(items)
+            assert pickle.loads(pickled)[:] == [1]
+            del items
+            with pytest.raises(multiprocessing.managers.RemoteError):
+                pickle.loads(pickled)
+
+    @pytest.mark.parametrize("method", ["fork", "spawn"])
+    def test_a_child_has_the_authkey_but_cannot_iterate_a_dict_proxy(self, method: str) -> None:
+        if method not in multiprocessing.get_all_start_methods():
+            pytest.skip(f"platform: the {method} start method is not available here")
+        context: Any = multiprocessing.get_context(method)
+        parent_end, child_end = context.Pipe()
+
+        with multiprocessing.managers.SyncManager(authkey=b"another key") as manager:
+            mapping: Any = manager.dict(a=1)
+            assert list(mapping) == ["a"]
+            process = context.Process(target=iterate_dict_proxy, args=(child_end, mapping))
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)  # fork with threads, 3.12+
+                process.start()
+            child_end.close()
+            try:
+                assert parent_end.poll(WAIT * 3)
+                assert parent_end.recv() == ("AttributeError", ["a"])
+            finally:
+                join_process(process)
+                parent_end.close()
+
+    def test_unpickling_needs_the_managers_authkey_and_loses_dict_iteration(self) -> None:
+        current: Any = multiprocessing.current_process()
+        original = current.authkey
+
+        with multiprocessing.managers.SyncManager(authkey=b"another key") as manager:
+            mapping: Any = manager.dict(a=1)
+            pickled = pickle.dumps(mapping)
+            assert b"another key" not in pickled
+            with pytest.raises(multiprocessing.AuthenticationError):
+                pickle.loads(pickled)
+            try:
+                current.authkey = b"another key"
+                other = pickle.loads(pickled)
+            finally:
+                current.authkey = original
+            assert other.keys() == ["a"]
+            with pytest.raises(AttributeError):
+                list(other)
+
+    def test_a_namespace_repr_is_sorted_and_hides_private_names(self) -> None:
+        shown = "Namespace(a=2, b=1)"
+        local = cast("Any", multiprocessing.managers.Namespace)(b=1, a=2, _hidden=3)
+        assert repr(local) == shown
+
+        with multiprocessing.Manager() as manager:
+            namespace = cast("Any", manager).Namespace(b=1, a=2)
+            assert str(namespace) == shown
+            assert repr(namespace).startswith("<NamespaceProxy object")
+
+
+class TestManagerContext:
+    """with manager:, and dropping a SharedMemoryManager."""
+
+    def test_entering_starts_a_manager_once_and_never_again_after_shutdown(self) -> None:
+        children = len(multiprocessing.active_children())
+        manager = multiprocessing.managers.SyncManager()
+
+        with manager as entered:
+            assert entered is manager
+            assert len(multiprocessing.active_children()) == children + 1
+            assert manager.__enter__() is manager
+            assert len(multiprocessing.active_children()) == children + 1, "started twice"
+
+        assert len(multiprocessing.active_children()) == children
+        with pytest.raises(multiprocessing.ProcessError):
+            manager.__enter__()
+
+    def test_leaving_a_connected_managers_block_raises_and_keeps_the_server(self) -> None:
+        with multiprocessing.Manager() as owner:
+            shared = owner.list([1])
+            other = multiprocessing.managers.SyncManager(address=owner.address)
+            other.connect()
+
+            with pytest.raises(AttributeError, match="shutdown"), other:
+                pass
+
+            assert shared[:] == [1]
+
+    @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="looks blocks up in /dev/shm")
+    def test_dropping_a_shared_memory_manager_unlinks_the_blocks_it_made(self) -> None:
+        manager: Any = multiprocessing.managers.SharedMemoryManager()
+        manager.start()
+        server = manager._process
+        block = manager.SharedMemory(64)
+        assert shm_exists(block.name) and server.is_alive()
+
+        del manager
+
+        assert not server.is_alive()
+        assert not shm_exists(block.name)
+        block.close()
 
 
 class TestDummyRows:

@@ -40,7 +40,11 @@ Measurement scope:
 * `is_active()` and `bool()` hash nothing, and a timing test bounds
   `is_active()` under 5 times as costly with 1,000,000 ready nodes as with 100, where a
   scan would predict 10,000 times. They agree, and turn `False` once only
-  nodes blocked by a cycle are left.
+  nodes blocked by a cycle are left. Before `prepare()` both raise
+  `ValueError`, on an empty sorter and on one built from a graph.
+* `TopologicalSorter[str]` is a `types.GenericAlias` equal to what
+  `__class_getitem__(str)` returns, and `__class_getitem__` is
+  `types.GenericAlias` itself, bound as a class method.
 * `static_order()` hashes nothing and leaves `add()` usable until its first
   `next()`, which raises `CycleError` on a cyclic graph. A full traversal
   hashes 9 to 11 times as much on a 10,000-node chain as on a 1,000-node
@@ -71,8 +75,9 @@ Not settled here:
   calls measures the number of lookups, not their cost for a costly node.
 * The order within one ready group is not guaranteed by the documentation,
   so no test pins it; the examples assert groups as sets.
-* `TopologicalSorter[T]`, available from 3.11, is left out of the official
-  documentation and is not priced on the page.
+* That building a `types.GenericAlias` is O(1) follows from
+  Objects/genericaliasobject.c, which stores the origin and the argument;
+  it is not timed.
 * The space bounds count allocation during the call; the sorter's own
   O(v + e) is measured only through construction.
 """
@@ -91,6 +96,7 @@ from collections import deque
 from collections.abc import Callable
 from functools import partial
 from graphlib import CycleError, TopologicalSorter
+from types import GenericAlias
 from typing import Any
 
 import pytest
@@ -481,7 +487,8 @@ class TestDoneReleasesSuccessors:
 
 
 class TestIsActiveIsConstant:
-    """`is_active()`, `bool(sorter)` | O(1) | O(1)."""
+    """`is_active()`, `bool(sorter)`, `__bool__()` | O(1) | O(1), and a
+    `ValueError` before `prepare()`."""
 
     def test_it_hashes_nothing(self) -> None:
         sorter = all_ready(10_000)
@@ -506,9 +513,42 @@ class TestIsActiveIsConstant:
         sorter.prepare()
         while sorter.is_active():
             assert bool(sorter)
-            sorter.done(*sorter.get_ready())
+            group = sorter.get_ready()
+            assert bool(sorter) and sorter.is_active()  # handed out, not yet done
+            sorter.done(*group)
 
         assert not sorter
+
+    @pytest.mark.parametrize("graph", [None, {"b": ["a"]}])
+    def test_a_fresh_sorter_has_no_truth_value(self, graph: dict[str, list[str]] | None) -> None:
+        sorter: TopologicalSorter[str] = TopologicalSorter(graph)
+
+        with pytest.raises(ValueError, match="prepare"):
+            sorter.is_active()
+        with pytest.raises(ValueError, match="prepare"):
+            bool(sorter)
+
+        sorter.prepare()
+        assert bool(sorter) is (graph is not None)
+
+
+class TestSubscriptionBuildsAnAlias:
+    """`TopologicalSorter[str]`, `__class_getitem__()` | O(1) | O(1): a
+    `types.GenericAlias`."""
+
+    def test_the_alias_records_the_argument(self) -> None:
+        alias = TopologicalSorter[str]
+
+        assert isinstance(alias, GenericAlias)
+        assert alias.__origin__ is TopologicalSorter
+        assert alias.__args__ == (str,)
+        assert TopologicalSorter.__class_getitem__(str) == alias
+
+    def test_class_getitem_is_generic_alias_itself(self) -> None:
+        method = vars(TopologicalSorter)["__class_getitem__"]
+
+        assert isinstance(method, classmethod)
+        assert method.__func__ is GenericAlias
 
 
 class TestStaticOrderIsLazy:

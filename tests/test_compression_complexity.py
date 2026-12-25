@@ -73,21 +73,58 @@ Measurement scope:
   `mode`, `name`, `fileno()`, `closed`, `readable()`, `writable()` and
   `seekable()` are asserted by value; a text mode returns an
   `io.TextIOWrapper`.
+* `iter(f)` and `f.__enter__()` return the file and raise `ValueError` once
+  it is closed. `next()` returns one line per call, moving `tell()` past it,
+  and raises `StopIteration` at the end. `next()` on a file whose first line
+  is 6 bytes takes at most one read buffer of input; on one whose first line
+  is about 2,000,000 random bytes, followed by as many again, it takes
+  between 0.9x and 1.2x the line. The rest is a second line of other random
+  bytes, and the whole compressed input is asserted above 1.8x the first
+  line, so reading it all would show. A `with` block that raises a
+  `KeyError` propagates that same object, and the written frame decompresses;
+  `__exit__()` called on an open writer returns `None` and ends its frame. A
+  write-mode `ZstdFile` holding a short write, with nothing yet in its
+  `BytesIO`, still leaves one complete frame there when dropped without
+  `close()`, and the `BytesIO` stays open; when the finishing write raises
+  `OSError`, the sink sees that one attempt, nothing escapes, and the error
+  reaches `sys.unraisablehook` once.
 * `train_dict()` over 1,000 and 16,000 generated JSON samples at a fixed
   `dict_size` of 8 KiB, and `finalize_dict()` over 2,000 and 32,000, cost
   between 4x and 64x apart; over 8,000 samples both peak above the joined
   samples' length. `ZstdDict()` copies its content, `dict_content` is a new object on
   each access with a traced peak above d, `len()` is d, `dict_id` is zero for
-  raw content, and non-dictionary content raises `ValueError`.
+  raw content, and non-dictionary content raises `ValueError`. For raw
+  dictionaries of 8 KiB and 1 MiB, `len()` is the content's length and
+  `repr()` is `<ZstdDict dict_id=0 dict_size=d>`, each with a traced peak
+  under 1,000 bytes where `dict_content` peaks above d; a trained
+  dictionary has a nonzero id and its `repr()` carries it.
 * `get_frame_info()` on frames of 100 and 100,000 blocks costs under 3x
   apart, and `get_frame_size()` more than 50x apart; `get_frame_size()` stops
   at the end of the frame. `decompressed_size` is `None` for a streamed frame
   and for `compress()` with `content_size_flag` off, and `dictionary_id` is
-  the dictionary's id.
+  the dictionary's id. `FrameInfo` defines its own `__repr__`, compared
+  whole for a sized frame, a streamed one (`None`) and one made with a
+  trained dictionary; assigning either field or a new name raises `AttributeError` and
+  leaves both fields as they were, and `copy.copy()`, `copy.deepcopy()` and
+  `pickle.loads()` raise it too, while `pickle.dumps()` succeeds.
 * Parameter bounds, the level range and its `ValueError`, `ZstdError` for
   garbage and truncated input, `window_log_max` rejecting a frame with a
   larger window, the `Strategy` order, the default level and the version
   attributes are asserted directly.
+* `CompressionParameter`, `DecompressionParameter` and `Strategy` take
+  `__str__` and `__format__` from `int`, and `__repr__`, `__dir__`,
+  `__copy__`, `__deepcopy__` and `__reduce_ex__` from `enum.Enum`, all by
+  identity. For every member, `repr()` is `<Class.name: value>`, `str()`, an
+  f-string and `format(member, '05')` match the value's, and `format()` with
+  a width or an `f` precision of 10, 1,000 and 100,000 returns that many
+  characters, plus the digits and the point for a precision. For
+  `Strategy.fast`, a `g` precision of 1,000,000 returns under 10 characters
+  with a traced peak above 900,000 bytes, where a precision of 10 peaks under
+  10,000. `dir()` is a sorted list holding `name`, `value`, `bit_length`,
+  `to_bytes` and the member names, the same for every member of a class,
+  with `bounds` for a parameter. `copy.copy()` and `copy.deepcopy()` return the member, and at
+  every pickle protocol `__reduce_ex__` gives the class and the value as a
+  plain `int`, and loading returns the same member.
 * Every fenced Python block runs in its own subprocess, and a mutated
   assertion in one of them is asserted to fail.
 
@@ -105,9 +142,10 @@ Not settled here:
   at one `dict_size` and one sample shape; the trainer is libzstd's.
 * `nb_workers` and the other multi-threading parameters, and long distance
   matching, are not exercised.
-* Read, peek and seek bounds are in the uncompressed bytes they return or pass
-  over. Input carrying compressed bytes with no output, such as long runs of
-  empty or skippable frames, is not measured and is outside those bounds.
+* Read, readline, `next()`, peek and seek bounds are in the uncompressed
+  bytes they return or pass over. Input carrying compressed bytes with no
+  output, such as long runs of empty or skippable frames, is not measured and
+  is outside those bounds.
 * The one-block bound on `flush()` holds for the single-threaded compressor
   the page assumes; with `nb_workers` above 0 a flush can drain whole jobs.
 * That the multi-frame proxies' counts are copies, rather than views, is read
@@ -116,6 +154,24 @@ Not settled here:
   and 3.15.3 `decompress()` hands out `memoryview` slices of the input, and
   only what a decompressor leaves unconsumed is copied, into `unused_data`.
   The tests count bytes handed over.
+* `ZstdFile.__del__()` is priced as the `close()` it calls. When an
+  unreferenced file is collected is the interpreter's to decide; the tests
+  drop the last reference and call `gc.collect()`. Freeing the buffers is not
+  priced.
+* `FrameInfo.__setattr__` refuses assignment only: `del` on a field goes
+  through `object.__delattr__` and the slot, is not refused, and is not
+  documented on the page.
+* `ZstdCompressor` and `ZstdDecompressor` define no dunders beyond
+  construction, and `ZstdDict` none beyond `__len__` and `__repr__`; their
+  refusal to pickle or copy comes from `object` and is not documented on the
+  page.
+* A `format()` spec for a parameter or strategy member is priced as a
+  fixed-size string; its precision is a term of w, its length is not. An
+  attribute name given to `FrameInfo.__setattr__` is priced as fixed-size.
+  `dir()` is measured on the members as the module defines them.
+* `repr()` of a `ZstdDict` or `FrameInfo` renders machine-size integers
+  (a size and a 32-bit id) and is priced O(1); the cost of rendering their
+  digits is not measured.
 * `ZstdDict.as_prefix` exists at runtime but is not in the official
   reference, and `ZstdFile.raw` is reported by the audit's runtime
   inspection although instances do not have it; the page documents neither.
@@ -123,10 +179,14 @@ Not settled here:
 
 from __future__ import annotations
 
+import copy
+import enum
+import gc
 import importlib
 import io
 import json
 import pathlib
+import pickle
 import random
 import re
 import subprocess
@@ -797,6 +857,119 @@ class TestZstdFile:
         assert zstd.ZstdFile.FLUSH_FRAME == zstd.ZstdCompressor.FLUSH_FRAME
 
 
+class TestZstdFileProtocols:
+    """`iter(f)` and `ZstdFile.__enter__()` | O(1) | O(1): the file itself, or
+    `ValueError` once closed. `next(f)` | O(r) | O(r): one line, so a short
+    first line takes at most one read buffer of input and a long one about
+    its own length. `ZstdFile.__exit__()` and `ZstdFile.__del__()` | O(1) |
+    O(1): they call `close()`, which ends a written frame."""
+
+    LONG = 2_000_000
+
+    def long_line(self, seed: int) -> bytes:
+        return random_bytes(self.LONG, seed).replace(b"\n", b"")
+
+    def test_iter_and_enter_return_the_file(self) -> None:
+        f = zstd.ZstdFile(io.BytesIO(zstd.compress(b"a\n")))
+
+        assert iter(f) is f
+        assert f.__enter__() is f
+
+        f.close()
+        with pytest.raises(ValueError, match="closed file"):
+            iter(f)
+        with pytest.raises(ValueError, match="closed file"):
+            f.__enter__()
+
+    def test_next_returns_one_line_per_call(self) -> None:
+        with zstd.ZstdFile(io.BytesIO(zstd.compress(b"a\nbb\nccc"))) as f:
+            assert next(f) == b"a\n"
+            assert f.tell() == 2
+            assert next(f) == b"bb\n"
+            assert f.tell() == 5
+            assert next(f) == b"ccc"
+            with pytest.raises(StopIteration):
+                next(f)
+
+    def test_next_takes_the_input_its_line_spans(self) -> None:
+        first = self.long_line(seed=4)
+        rest = first + b"\n" + self.long_line(seed=5)
+        short = CountingBytesIO(zstd.compress(b"short\n" + rest))
+        long = CountingBytesIO(zstd.compress(rest))
+        assert len(long.getvalue()) > 1.8 * len(first), "the second line compressed away"
+
+        with zstd.ZstdFile(short) as f:
+            assert next(f) == b"short\n"
+        with zstd.ZstdFile(long) as f:
+            assert next(f) == first + b"\n"
+
+        assert short.taken <= io.DEFAULT_BUFFER_SIZE, f"took {short.taken} bytes"
+        assert long.taken > 0.9 * len(first), f"took {long.taken} bytes"
+        assert long.taken < 1.2 * len(first), f"took {long.taken} bytes"
+
+    def test_exit_closes_and_does_not_suppress(self) -> None:
+        target = io.BytesIO()
+        error = KeyError("raised in the block")
+
+        with pytest.raises(KeyError) as caught, zstd.ZstdFile(target, "wb") as f:
+            f.write(b"held in the block\n")
+            raise error
+
+        assert caught.value is error
+        assert f.closed
+        assert zstd.decompress(target.getvalue()) == b"held in the block\n"
+
+        other = io.BytesIO()
+        g = zstd.ZstdFile(other, "wb")
+        g.write(b"open")
+        assert g.__exit__(None, None, None) is None
+        assert g.closed
+        assert zstd.decompress(other.getvalue()) == b"open"
+
+    def test_collecting_an_open_writer_ends_its_frame(self) -> None:
+        target = io.BytesIO()
+
+        def write_and_drop() -> None:
+            f = zstd.ZstdFile(target, "wb")
+            f.write(b"held in the block\n")
+            assert target.getvalue() == b""
+
+        write_and_drop()
+        gc.collect()
+
+        assert zstd.decompress(target.getvalue()) == b"held in the block\n"
+        assert zstd.get_frame_size(target.getvalue()) == len(target.getvalue())
+        assert not target.closed
+
+    def test_an_error_from_the_finalizing_close_is_not_raised(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        attempts = 0
+
+        class FailingSink(io.BytesIO):
+            def write(self, data: Any) -> int:
+                nonlocal attempts
+                if data:
+                    attempts += 1
+                    raise OSError("disk full")
+                return 0
+
+        reported: list[BaseException | None] = []
+        gc.collect()  # earlier tests' finalizers stay out of the count
+        monkeypatch.setattr(sys, "unraisablehook", lambda u: reported.append(u.exc_value))
+
+        def write_and_drop() -> None:
+            f = zstd.ZstdFile(FailingSink(), "wb")
+            f.write(b"x")
+
+        write_and_drop()
+        gc.collect()
+
+        assert attempts == 1, "the finalizer did not try to end the frame"
+        assert len(reported) == 1, reported
+        assert isinstance(reported[0], OSError) and str(reported[0]) == "disk full"
+
+
 class TestDictionaries:
     """`train_dict` and `finalize_dict` | O(s) | O(s); `ZstdDict` | O(d) |
     O(d) copies its content; `dict_content` copies it again on every access."""
@@ -880,6 +1053,28 @@ class TestDictionaries:
         assert dictionary.as_digested_dict[1] != dictionary.as_undigested_dict[1]
 
 
+class TestZstdDictDunders:
+    """`len(zd)` and `repr(zd)` | O(1) | O(1): the content's length d, and a
+    text naming the id and d, neither of which copies the content."""
+
+    @pytest.mark.parametrize("size", [8 * 1024, 1024 * 1024])
+    def test_len_and_repr_read_the_size_without_copying(self, size: int) -> None:
+        raw = zstd.ZstdDict(random_bytes(size), is_raw=True)
+
+        assert len(raw) == size
+        assert repr(raw) == f"<ZstdDict dict_id=0 dict_size={size}>"
+        assert peak_bytes(lambda: len(raw)) < 1000
+        assert peak_bytes(lambda: repr(raw)) < 1000
+        assert peak_bytes(lambda: raw.dict_content) > size, "the control copies"
+
+    def test_a_trained_dictionary_reports_its_id(self) -> None:
+        trained = zstd.train_dict(json_samples(2000), 4096)
+
+        assert trained.dict_id != 0
+        assert len(trained) == len(trained.dict_content)
+        assert repr(trained) == f"<ZstdDict dict_id={trained.dict_id} dict_size={len(trained)}>"
+
+
 class TestFrames:
     """`get_frame_info` | O(1) reads the header; `get_frame_size` | O(b) walks
     the block headers."""
@@ -921,6 +1116,47 @@ class TestFrames:
         assert zstd.get_frame_info(zstd.compress(data, options=no_size)).decompressed_size is None
 
 
+class TestFrameInfoDunders:
+    """`repr(info)` | O(1) names both fields; `FrameInfo.__setattr__()`
+    refuses every assignment, which is why copying or unpickling one raises
+    too."""
+
+    @staticmethod
+    def info() -> Any:
+        return zstd.get_frame_info(zstd.compress(b"payload"))
+
+    def test_repr_names_both_fields(self) -> None:
+        assert "__repr__" in vars(zstd.FrameInfo)
+        assert repr(self.info()) == "FrameInfo(decompressed_size=7, dictionary_id=0)"
+
+        compressor = zstd.ZstdCompressor()
+        streamed = compressor.compress(b"payload") + compressor.flush()
+        dictionary = zstd.train_dict(json_samples(2000), 4096)
+        with_dict = zstd.compress(b"payload", zstd_dict=dictionary)
+        assert repr(zstd.get_frame_info(streamed)) == (
+            "FrameInfo(decompressed_size=None, dictionary_id=0)"
+        )
+        assert repr(zstd.get_frame_info(with_dict)) == (
+            f"FrameInfo(decompressed_size=7, dictionary_id={dictionary.dict_id})"
+        )
+
+    @pytest.mark.parametrize("name", ["decompressed_size", "dictionary_id", "extra"])
+    def test_every_assignment_is_refused(self, name: str) -> None:
+        info = self.info()
+
+        with pytest.raises(AttributeError, match=f"can't set attribute '{name}'"):
+            setattr(info, name, 1)
+        assert (info.decompressed_size, info.dictionary_id) == (7, 0)
+
+    def test_copying_and_unpickling_raise(self) -> None:
+        info = self.info()
+        pickled = pickle.dumps(info)
+
+        for restore in (copy.copy, copy.deepcopy, lambda _: pickle.loads(pickled)):
+            with pytest.raises(AttributeError, match="can't set attribute"):
+                restore(info)
+
+
 class TestParametersAndConstants:
     """Parameter enums, bounds, strategies, the default level, the version
     attributes and the error classes."""
@@ -960,6 +1196,66 @@ class TestParametersAndConstants:
         assert zstd.COMPRESSION_LEVEL_DEFAULT == 3
         assert zstd.zstd_version == ".".join(map(str, zstd.zstd_version_info))
         assert issubclass(zstd.ZstdError, Exception)
+
+
+class TestParameterEnumDunders:
+    """The `CompressionParameter`, `DecompressionParameter` and `Strategy`
+    dunder rows: where each comes from, what it returns, and that a copy or a
+    pickle gives back the member itself."""
+
+    @staticmethod
+    def classes() -> list[Any]:
+        return [zstd.CompressionParameter, zstd.DecompressionParameter, zstd.Strategy]
+
+    def test_where_each_dunder_comes_from(self) -> None:
+        for cls in self.classes():
+            assert cls.__str__ is int.__repr__
+            assert cls.__format__ is int.__format__
+            for name in ("__repr__", "__dir__", "__copy__", "__deepcopy__", "__reduce_ex__"):
+                assert getattr(cls, name) is getattr(enum.Enum, name), (cls, name)
+
+    def test_repr_names_the_member_and_str_the_number(self) -> None:
+        for cls in self.classes():
+            for member in cls:
+                assert repr(member) == f"<{cls.__name__}.{member.name}: {member.value}>"
+                assert str(member) == str(member.value)
+                assert f"{member}" == str(member.value)
+                assert format(member, "05") == format(member.value, "05")
+
+    @pytest.mark.parametrize("size", [10, 1_000, 100_000])
+    def test_format_output_follows_the_spec(self, size: int) -> None:
+        for cls in self.classes():
+            for member in cls:
+                assert len(format(member, f">{size}")) == size
+                assert len(format(member, f".{size}f")) == len(str(member.value)) + 1 + size
+
+    def test_a_large_precision_costs_space_for_a_short_result(self) -> None:
+        member = zstd.Strategy.fast
+
+        assert len(format(member, ".1000000g")) < 10
+        assert peak_bytes(lambda: format(member, ".1000000g")) > 900_000
+        assert peak_bytes(lambda: format(member, ".10g")) < 10_000
+
+    def test_dir_is_the_same_sorted_list_for_every_member(self) -> None:
+        for cls in self.classes():
+            listings = [dir(member) for member in cls]
+            first = listings[0]
+
+            assert all(member.__dir__() == sorted(member.__dir__()) for member in cls)
+            assert {"name", "value", "bit_length", "to_bytes", *cls.__members__} <= set(first)
+            assert all(listing == first for listing in listings)
+        assert "bounds" in dir(zstd.CompressionParameter.window_log)
+
+    def test_a_copy_is_the_member_and_a_pickle_loads_the_same_member(self) -> None:
+        for cls in self.classes():
+            for member in cls:
+                assert copy.copy(member) is member
+                assert copy.deepcopy(member) is member
+                for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+                    reduced = member.__reduce_ex__(protocol)
+                    assert reduced == (cls, (member.value,))
+                    assert type(reduced[1][0]) is int
+                    assert pickle.loads(pickle.dumps(member, protocol)) is member
 
 
 def _blocks() -> list[tuple[int, str]]:

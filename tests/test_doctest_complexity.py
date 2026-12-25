@@ -59,6 +59,26 @@ Measurement scope:
   From 3.15 `report_skip()` is called once per skipped example, not at all
   after a failure under `REPORT_ONLY_FIRST_FAILURE`, and writes nothing
   even for a verbose runner.
+* `DocTest ==` calls `Example.__eq__` once per example and `==` once per
+  global over 20, 200 and 2,000 of each, once on the docstring, and never on
+  a global both hold; `Example ==` compares `source`, `want` and `exc_msg` once
+  each. Comparing equal 3,000,000-character DocTests with 10,000 globals peaks
+  under 10,000 traced bytes, which rules out a copy of the text or the globals.
+* `hash()` of a DocTest hashes the docstring once and no example string, and is
+  unchanged when its examples and globals are emptied; `hash()` of an Example
+  hashes its three strings once each. The first hash of a DocTest and of an
+  Example grows between 3x and 40x per decade over 2,000 to 200,000
+  characters, and at the largest costs over 50x a repeat; a repeat costs
+  under 10x more at the largest size than the smallest.
+* `DocTest <` orders by name, filename and line number without touching the
+  text or globals, a full tie included, and `find()` calls it to sort.
+  `repr()` of a DocTest reads no example from a list that raises when read;
+  both debugging exceptions' `str()` equals it.
+* From 3.13 a copied or unpickled `TestResults`, at every protocol, keeps
+  `skipped`, and one made by `copy.replace()` has no such attribute and raises
+  from `repr()`; both are guarded on `sys.version_info`. `__repr__` and
+  `__getnewargs__` are the named tuple's own before 3.13 and run on every
+  version.
 * Every fenced Python block runs in its own subprocess and working directory,
   and a mutated assertion in one of them is asserted to fail.
 
@@ -79,6 +99,15 @@ Not settled here:
   debugger prompt.
 * Scanning a source line is priced at O(1), a cost-model assumption: a
   module with a few very long lines is outside the n terms.
+* `==` and the first `hash()` of a string are priced by the str page; here the
+  strings compared are counted, not timed. `Example ==` also compares
+  `options`, one entry per flag set, as an O(1) dictionary operation.
+* `DocTest <` breaks a full tie on `id()`, and raises `TypeError` when two
+  tests share a name and only one has a filename; neither is on the page.
+* The API inventories before 3.13 do not list `TestResults` as a class, so the
+  page-scoped audit checks its dunders on 3.13 and later only. Those
+  inventories also list `doctest.failureException`, which the audit reports as
+  unresolved: doctest binds no such name, and `unittest.TestCase` has it.
 * `DocTestCase` takes its saved copy of the globals in `setUp()`; only the
   restored result is asserted.
 * `DocTestCase`, `DocFileCase`, `DocFileTest`, `SkipDocTestCase`,
@@ -90,9 +119,12 @@ Not settled here:
 
 from __future__ import annotations
 
+import copy
 import doctest
+import itertools
 import linecache
 import pathlib
+import pickle
 import re
 import subprocess
 import sys
@@ -410,6 +442,323 @@ class TestDocTestAndExample:
         assert example.want == "1\n"
         assert example.exc_msg == "ValueError: x\n"
         assert doctest.Example("f()", "").want == ""
+
+
+class CountedText(str):
+    """A string that records each `==`, `<` and `hash()` made on it."""
+
+    compared: list[str] = []
+    hashed: list[str] = []
+
+    @classmethod
+    def reset(cls) -> None:
+        cls.compared.clear()
+        cls.hashed.clear()
+
+    def __eq__(self, other: object) -> bool:
+        CountedText.compared.append(str(self))
+        return str.__eq__(self, other)
+
+    def __lt__(self, other: str) -> bool:
+        CountedText.compared.append(str(self))
+        return str.__lt__(self, other)
+
+    def __hash__(self) -> int:
+        CountedText.hashed.append(str(self))
+        return str.__hash__(self)
+
+
+class CountedValue:
+    """A globals value that counts the `==` calls made on it."""
+
+    compared = 0
+
+    def __eq__(self, other: object) -> bool:
+        CountedValue.compared += 1
+        return isinstance(other, CountedValue)
+
+    __hash__ = None  # type: ignore[assignment]
+
+
+def doctest_of(
+    examples: list[doctest.Example],
+    globs: dict[str, Any] | None = None,
+    name: str = "t",
+    filename: str | None = "f.py",
+    lineno: int | None = 3,
+    docstring: str | None = None,
+) -> doctest.DocTest:
+    """A `DocTest` built directly, with defaults for what a test does not vary."""
+    return doctest.DocTest(examples, globs or {}, name, filename, lineno, docstring)
+
+
+COUNTED_TEXTS = ["source()\n", "want\n", "ValueError: message\n"]
+
+
+def counted_example() -> doctest.Example:
+    """An `Example` whose three strings record how they are used."""
+    source, want, exc_msg = (CountedText(text) for text in COUNTED_TEXTS)
+    return doctest.Example(source, want, exc_msg)
+
+
+class TestComparingDocTestsAndExamples:
+    """`DocTest.__eq__()` | O(s + g) | O(1); `Example.__eq__()` | O(w) | O(1):
+    each example, each string and each global is compared once."""
+
+    @staticmethod
+    def _examples(count: int) -> list[doctest.Example]:
+        return [doctest.Example(f"f({i})\n", f"{i}\n") for i in range(count)]
+
+    def test_each_example_is_compared_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls = 0
+        original = doctest.Example.__eq__
+
+        def counting(self: doctest.Example, other: object) -> bool:
+            nonlocal calls
+            calls += 1
+            return original(self, other)
+
+        monkeypatch.setattr(doctest.Example, "__eq__", counting)
+        for count in (20, 200, 2_000):
+            calls = 0
+            assert doctest_of(self._examples(count)) == doctest_of(self._examples(count))
+            assert calls == count
+
+    def test_the_docstring_and_each_distinct_global_are_compared_once(self) -> None:
+        for count in (20, 200, 2_000):
+            first, second = (
+                doctest_of(
+                    [],
+                    {f"v{i}": CountedValue() for i in range(count)},
+                    docstring=CountedText("text"),
+                )
+                for _ in range(2)
+            )
+            CountedText.reset()
+            CountedValue.compared = 0
+
+            assert first == second
+            assert (CountedText.compared, CountedValue.compared) == (["text"], count)
+
+    def test_a_global_both_hold_is_not_compared(self) -> None:
+        globs = {f"v{i}": CountedValue() for i in range(200)}
+        first, second = doctest_of([], globs), doctest_of([], globs)
+        CountedValue.compared = 0
+
+        assert first == second
+        assert CountedValue.compared == 0
+
+    def test_an_example_compares_each_of_its_strings_once(self) -> None:
+        first, second = (counted_example() for _ in range(2))
+        CountedText.reset()
+
+        assert first == second
+        assert sorted(CountedText.compared) == sorted(COUNTED_TEXTS)
+
+    def test_a_difference_in_the_text_or_globals_makes_them_unequal(self) -> None:
+        changed = self._examples(2)
+        changed[1] = doctest.Example("f(1)\n", "other\n")
+        base = doctest_of(self._examples(2), {"a": 1}, docstring="d")
+
+        assert base == doctest_of(self._examples(2), {"a": 1}, docstring="d")
+        assert base != doctest_of(changed, {"a": 1}, docstring="d")
+        assert base != doctest_of(self._examples(2), {"a": 2}, docstring="d")
+        assert base != doctest_of(self._examples(2), {"a": 1}, docstring="e")
+        example = doctest.Example("f()\n", "1\n", "E: x\n")
+        assert example == doctest.Example("f()\n", "1\n", "E: x\n")
+        assert example != doctest.Example("g()\n", "1\n", "E: x\n")
+        assert example != doctest.Example("f()\n", "2\n", "E: x\n")
+        assert example != doctest.Example("f()\n", "1\n", "E: y\n")
+
+    def test_comparing_copies_neither_the_text_nor_the_globals(self) -> None:
+        size = 1_000_000
+        first, second = (
+            doctest_of(
+                [doctest.Example("x" * size + "\n", "y" * size + "\n")],
+                {f"v{i}": i for i in range(10_000)},
+                docstring="z" * size,
+            )
+            for _ in range(2)
+        )
+        assert first == second  # warm the code objects before tracing
+
+        assert peak_bytes(lambda: first == second) < 10_000
+
+
+class TestHashingDocTestsAndExamples:
+    """`DocTest.__hash__()` | O(s) and `Example.__hash__()` | O(w), both O(1)
+    once the strings have cached their hashes."""
+
+    def test_a_doctest_hashes_its_docstring_and_not_its_examples_or_globals(self) -> None:
+        test = doctest_of([counted_example()], {"unhashable": []}, docstring=CountedText("text"))
+        CountedText.reset()
+
+        before = hash(test)
+
+        assert CountedText.hashed == ["text"]
+        test.examples = []
+        test.globs.clear()
+        assert hash(test) == before
+
+    def test_an_example_hashes_each_of_its_strings_once(self) -> None:
+        example = counted_example()
+        CountedText.reset()
+
+        hash(example)
+
+        assert sorted(CountedText.hashed) == sorted(COUNTED_TEXTS)
+
+    @staticmethod
+    def _first_and_repeat_ns(build: Callable[[], Any]) -> tuple[float, float]:
+        """Fastest first hash() of a fresh object, and fastest repeat on it."""
+        first: list[float] = []
+        repeat: list[float] = []
+        for _ in range(20):
+            target = build()
+            first.append(best_ns(lambda t=target: hash(t), repeats=1))
+            repeat.append(best_ns(lambda t=target: hash(t), repeats=3, inner=1_000))
+        return min(first), min(repeat)
+
+    @pytest.mark.timing
+    def test_only_the_first_hash_reads_the_text(self) -> None:
+        builders: list[Callable[[int], Any]] = [
+            lambda size: doctest_of([], docstring="d" * size),
+            lambda size: doctest.Example("s" * size + "\n", ""),
+        ]
+        for build in builders:
+            costs = {
+                size: self._first_and_repeat_ns(lambda s=size, b=build: b(s))
+                for size in (2_000, 20_000, 200_000)
+            }
+
+            for low, high in ((2_000, 20_000), (20_000, 200_000)):
+                ratio = costs[high][0] / costs[low][0]
+                assert 3 < ratio < 40, f"10x the text cost x{ratio:.1f}: {costs}"
+            first, repeat = costs[200_000]
+            assert first > repeat * 50, f"first hash {first:.0f}ns, repeat {repeat:.0f}ns"
+            assert repeat < costs[2_000][1] * 10, f"100x the text: {costs}"
+
+
+class TestOrderingDocTests:
+    """`DocTest.__lt__()` | O(1): name, then filename, then line number, which
+    is how `find()` orders its results."""
+
+    def test_the_key_is_name_then_filename_then_line(self) -> None:
+        expected = [
+            doctest_of([], name="a", filename="z.py", lineno=9),
+            doctest_of([], name="b", filename="a.py", lineno=9),
+            doctest_of([], name="b", filename="b.py", lineno=None),
+            doctest_of([], name="b", filename="b.py", lineno=0),
+            doctest_of([], name="b", filename="b.py", lineno=5),
+        ]
+
+        backwards = expected[::-1]
+        assert sorted(backwards) == expected
+        assert all(low < high for low, high in itertools.pairwise(expected))
+        assert not any(high < low for low, high in itertools.pairwise(expected))
+
+    def test_the_text_and_globals_are_not_compared(self) -> None:
+        by_name, by_line, tied, tied_too = (
+            doctest_of(
+                [counted_example()],
+                {"v": CountedValue()},
+                name=name,
+                lineno=lineno,
+                docstring=CountedText("text"),
+            )
+            for name, lineno in (("a", 9), ("b", 1), ("b", 2), ("b", 2))
+        )
+        CountedText.reset()
+        CountedValue.compared = 0
+
+        assert by_name < by_line < tied
+        assert (tied < tied_too) is not (tied_too < tied)
+        assert (CountedText.compared, CountedText.hashed) == ([], [])
+        assert CountedValue.compared == 0
+
+    def test_find_sorts_with_it(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls = 0
+        original = doctest.DocTest.__lt__
+
+        def counting(self: doctest.DocTest, other: doctest.DocTest) -> bool:
+            nonlocal calls
+            calls += 1
+            return original(self, other)
+
+        monkeypatch.setattr(doctest.DocTest, "__lt__", counting)
+        tests = doctest.DocTestFinder().find(make_module("ordered", globals_=0, documented=30))
+
+        assert len(tests) == 30
+        assert calls >= 29, f"{calls} comparisons to sort 30 tests"
+
+
+class ExamplesOnlyCounted(list[doctest.Example]):
+    """An examples list that can be counted but not read."""
+
+    def __iter__(self) -> Iterator[doctest.Example]:
+        raise AssertionError("the examples were iterated")
+
+    def __getitem__(self, index: Any) -> Any:
+        raise AssertionError("an example was read")
+
+
+class TestDocTestReprs:
+    """`DocTest.__repr__()`, `DocTestFailure.__str__()` and
+    `UnexpectedException.__str__()` | O(1): the examples are counted, not shown."""
+
+    def test_the_repr_counts_the_examples_without_reading_them(self) -> None:
+        example = doctest.Example("f()\n", "1\n")
+        for count, shown in ((0, "no examples"), (1, "1 example"), (5_000, "5000 examples")):
+            test = doctest_of(ExamplesOnlyCounted([example] * count), docstring="d" * 1_000_000)
+
+            assert repr(test) == f"<DocTest t from f.py:3 ({shown})>"
+            assert peak_bytes(lambda t=test: repr(t)) < 10_000
+
+    def test_both_exceptions_show_only_the_test(self) -> None:
+        example = doctest.Example("source()\n", "want\n")
+        test = doctest_of([example])
+        exc_info: Any = (ValueError, ValueError("raised"), None)
+
+        failure = doctest.DocTestFailure(test, example, "got\n")
+        unexpected = doctest.UnexpectedException(test, example, exc_info)
+
+        assert str(failure) == str(unexpected) == repr(test)
+        assert repr(test) == "<DocTest t from f.py:3 (1 example)>"
+
+
+class TestResultsDunders:
+    """`TestResults` is a two-field named tuple; `skipped`, from 3.13, is an
+    attribute beside the fields, which `copy.replace()` does not carry over."""
+
+    def test_repr_and_newargs_hold_the_two_fields(self) -> None:
+        results: Any = doctest.TestResults(1, 5)
+
+        assert repr(results) == "TestResults(failed=1, attempted=5)"
+        assert results.__getnewargs__() == (1, 5)
+        assert copy.copy(results) == results
+        assert type(copy.copy(results)) is doctest.TestResults
+
+    @pytest.mark.skipif(sys.version_info < (3, 13), reason="TestResults.skipped is 3.13+")
+    def test_copies_and_pickles_keep_skipped(self) -> None:
+        results: Any = doctest.TestResults(1, 5, skipped=3)  # type: ignore[call-arg]
+
+        assert repr(results) == "TestResults(failed=1, attempted=5, skipped=3)"
+        assert results.__getnewargs__() == (1, 5)
+        copies = [copy.copy(results)]
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            copies.append(pickle.loads(pickle.dumps(results, protocol)))
+        assert [(tuple(each), each.skipped) for each in copies] == [((1, 5), 3)] * len(copies)
+
+    @pytest.mark.skipif(sys.version_info < (3, 13), reason="copy.replace() is 3.13+")
+    def test_replace_drops_skipped(self) -> None:
+        results: Any = doctest.TestResults(1, 5, skipped=3)  # type: ignore[call-arg]
+
+        for replaced in (copy.replace(results, failed=0), results.__replace__(failed=0)):  # type: ignore[attr-defined]
+            assert type(replaced) is doctest.TestResults
+            assert tuple(replaced) == (0, 5)
+            assert not hasattr(replaced, "skipped")
+            with pytest.raises(AttributeError, match="skipped"):
+                repr(replaced)
 
 
 class TestRunnerHoldsOneExamplesOutput:

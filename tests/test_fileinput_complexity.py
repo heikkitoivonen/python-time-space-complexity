@@ -5,7 +5,7 @@ just read and a few counters, opens one file at a time, and pays a copy of the
 remaining file list at each move to the next file. Laziness and the per-file
 behaviour are settled by observation - a recording open hook and counting file
 objects - so they need no tolerance; per-line space is a traced allocation
-peak; the f² term is the one timing test.
+peak; the f² term and the generator that avoids it are timed.
 
 Measurement scope:
 
@@ -28,6 +28,19 @@ Measurement scope:
   cost more than 20x what 2,000 do, where a linear walk gives 8x (64x is the
   quadratic prediction). A generator that opens each name in turn, given the
   same opener, costs under 16x for the same 8x.
+  With every file empty the whole walk is one `next()` call, so the same
+  ratio settles the e·f term of a single step.
+* Files opened by one step, for `next()` and `readline()` alike, over a
+  two-line file, five empty files, a one-line file and two empty ones: 1,
+  then 0, then 6, then 2 for the step that reaches the end. The step that
+  opens a file allocates a copy of the remaining list: its traced peak is at
+  least one pointer per remaining name at 20,000 and at 200,000 names,
+  while a step inside a file peaks under 2,000 bytes at both.
+* `iter()` and `__enter__()` are asserted to return the same object and to
+  call the open hook zero times; a second loop picks up at the line after the
+  one the first broke on. `__exit__()` closes the current file with and
+  without an exception, returns nothing truthy, and leaves nothing to iterate.
+  `FileInput[str]` is a `types.GenericAlias` whose origin is the class.
 * `readline()` returns `''` at the end, `b''` in binary mode, instead of
   raising; `fileno()` is -1
   before the first line and after `close()`; `isstdin()` is true for `'-'`
@@ -36,7 +49,12 @@ Measurement scope:
 * In-place editing is asserted by file contents and directory listings: the
   backup is kept under the given extension and removed without one, an
   exception part way through leaves the written prefix and no backup, and an
-  open hook with `inplace=True` raises `ValueError`.
+  open hook with `inplace=True` raises `ValueError`. Stopping after one of
+  three lines, by leaving `with`, by `close()` or by dropping the last
+  reference, restores the same `sys.stdout` object, leaves the written line
+  and no backup, and leaves the second file as it was. An instance from
+  `input()` stays open when the caller's reference goes, and closes on
+  `fileinput.close()`.
 * `hook_encoded()` is asserted to open nothing when called; `hook_compressed()`
   reads `.gz` and `.bz2` files and plain ones, and `mode='rb'` yields bytes.
 * `mode='rU'` raises `ValueError` and `FileInput` has no `__getitem__`. Text
@@ -56,8 +74,13 @@ Not settled here:
   `tuple(files)`; only the copy's independence is observed.
 * Standard input as a real terminal or pipe is not exercised, nor is
   `inplace=True` over standard input, which the module reads without editing.
+* In-place editing in binary mode, where standard output takes bytes, and a
+  file list that names another entry's backup file are not exercised.
 * L is not varied here; tests/test_complexity_caveats.py shows a
   200,000-character line returned whole.
+* `__del__()` is observed through reference counting, which runs it as soon as
+  the last reference goes; an instance caught in a reference cycle waits for
+  the garbage collector, and interpreter shutdown is not exercised.
 * Closing with files still to come releases the remaining list: the reverse
   of the O(f) copy already paid at construction, and not priced.
 """
@@ -70,18 +93,20 @@ import gzip
 import io
 import pathlib
 import re
+import struct
 import subprocess
 import sys
 import textwrap
 import time
 import tracemalloc
+import types
 from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
 
 PAGE = pathlib.Path(__file__).parent.parent / "docs" / "stdlib" / "fileinput.md"
-EXPECTED_BLOCKS = 9
+EXPECTED_BLOCKS = 10
 
 
 def best_ns(func: Callable[[], Any], repeats: int = 5) -> float:
@@ -168,9 +193,10 @@ class TestConstructionOpensNothing:
         fileinput.input(["c"], openhook=hook)
         assert opened == ["a"]
 
-    def test_the_file_list_is_copied(self) -> None:
+    @pytest.mark.parametrize("build", [fileinput.input, fileinput.FileInput])
+    def test_the_file_list_is_copied(self, build: Callable[..., fileinput.FileInput[str]]) -> None:
         names = ["a"]
-        lines = fileinput.FileInput(names, openhook=lambda name, mode: CountingFile(["x\n"]))
+        lines = build(names, openhook=lambda name, mode: CountingFile(["x\n"]))
         names.append("b")
 
         assert list(lines) == ["x\n"]
@@ -290,6 +316,141 @@ class TestIterationHoldsOneLine:
         path.write_bytes(b"\xff\n\x00\n")
 
         assert list(fileinput.FileInput(path, mode="rb")) == [b"\xff\n", b"\x00\n"]
+
+
+class TestOneStep:
+    """`next(lines)`, `FileInput.readline()` | O(L + e·f) | O(L + f): e files
+    opened by the call, each copying the remaining list."""
+
+    @pytest.mark.parametrize("step", [next, fileinput.FileInput.readline])
+    def test_one_step_opens_the_next_file_and_skips_empty_ones(
+        self, step: Callable[[fileinput.FileInput[str]], str]
+    ) -> None:
+        contents = [["1\n", "2\n"], [], [], [], [], [], ["3\n"], [], []]
+        opened: list[CountingFile] = []
+
+        def hook(name: Any, mode: str) -> CountingFile:
+            opened.append(CountingFile(contents[int(name)]))
+            return opened[-1]
+
+        lines = fileinput.FileInput([str(n) for n in range(len(contents))], openhook=hook)
+        seen = []
+        for _ in range(3):
+            before = len(opened)
+            seen.append((step(lines), len(opened) - before))
+
+        assert seen == [("1\n", 1), ("2\n", 0), ("3\n", 6)]
+        assert [file.closed for file in opened] == [True] * 6 + [False]
+
+        if step is next:
+            with pytest.raises(StopIteration):
+                step(lines)
+        else:
+            assert step(lines) == ""
+        assert len(opened) == len(contents), "reaching the end skips the trailing empty files"
+        assert all(file.closed for file in opened)
+
+    @pytest.mark.parametrize("count", [20_000, 200_000])
+    def test_opening_a_file_copies_the_remaining_list(self, count: int) -> None:
+        files = [CountingFile(["1\n", "2\n"]) for _ in range(3)]
+        remaining = iter(files)
+        lines = fileinput.FileInput(["n"] * count, openhook=lambda name, mode: next(remaining))
+        next(lines)  # also warms every code path a step runs
+        next(lines)
+        next(lines)
+
+        inside = peak_bytes(lambda: next(lines))
+        boundary = peak_bytes(lambda: next(lines))
+
+        assert [file.reads for file in files] == [3, 3, 1]
+        assert inside < 2_000, f"a step inside a file peaked at {inside} bytes"
+        assert boundary >= struct.calcsize("P") * (count - 3), (
+            f"opening a file peaked at {boundary} bytes"
+        )
+
+
+class TestIteratorAndContextManager:
+    """`iter()` and `with` hand back the instance and open nothing; leaving
+    `with` closes it whether or not the body raised."""
+
+    @staticmethod
+    def _counting(contents: list[list[str]]) -> tuple[fileinput.FileInput[Any], list[CountingFile]]:
+        opened: list[CountingFile] = []
+
+        def hook(name: Any, mode: str) -> CountingFile:
+            opened.append(CountingFile(contents[int(name)]))
+            return opened[-1]
+
+        names = [str(n) for n in range(len(contents))]
+        return fileinput.FileInput(names, openhook=hook), opened
+
+    def test_both_return_the_instance_and_open_nothing(self) -> None:
+        lines, opened = self._counting([["1\n"]])
+
+        assert iter(lines) is lines
+        assert lines.__enter__() is lines
+        assert opened == []
+
+    def test_a_second_loop_resumes_where_the_first_stopped(self) -> None:
+        lines, _ = self._counting([["1\n", "2\n"], ["3\n"]])
+        for line in lines:
+            assert line == "1\n"
+            break
+
+        rest = []
+        for line in lines:
+            rest.append(line)
+
+        assert rest == ["2\n", "3\n"]
+
+    def test_leaving_with_closes_the_file_and_drops_the_rest(self) -> None:
+        lines, opened = self._counting([["1\n", "2\n"], ["3\n"]])
+        with lines:
+            next(lines)
+            assert opened[0].closed is False
+
+        assert opened[0].closed is True
+        assert list(lines) == []
+        assert len(opened) == 1, "the second file was opened"
+
+    def test_an_exception_closes_the_file_and_propagates(self) -> None:
+        lines, opened = self._counting([["1\n", "2\n"], ["3\n"]])
+        with pytest.raises(ValueError, match="stop"):
+            with lines:
+                next(lines)
+                raise ValueError("stop")
+
+        assert opened[0].closed is True
+        assert list(lines) == []
+        assert len(opened) == 1, "the second file was opened"
+
+    def test_dropping_the_last_reference_closes_the_file(self) -> None:
+        lines, opened = self._counting([["1\n", "2\n"]])
+        next(lines)
+        assert opened[0].closed is False
+
+        del lines
+
+        assert opened[0].closed is True
+
+    def test_the_module_keeps_the_instance_input_returns(self) -> None:
+        file = CountingFile(["1\n", "2\n"])
+        lines = fileinput.input(["n"], openhook=lambda name, mode: file)
+        next(lines)
+
+        del lines
+
+        assert file.closed is False
+        assert fileinput.lineno() == 1
+        fileinput.close()
+        assert file.closed is True
+
+    def test_subscripting_gives_a_generic_alias(self) -> None:
+        alias = fileinput.FileInput[str]
+
+        assert isinstance(alias, types.GenericAlias)
+        assert alias.__origin__ is fileinput.FileInput
+        assert alias.__args__ == (str,)
 
 
 class TestCountersAndNextfile:
@@ -417,6 +578,49 @@ class TestInPlaceEditing:
         assert during[0] == ["a.txt", "a.txt.bak"], "the edit reads from a .bak copy"
         assert path.read_text(encoding="utf-8") == "1\n"
         assert sorted(p.name for p in tmp_path.iterdir()) == ["a.txt"]
+
+    @pytest.mark.parametrize("how", ["with", "close", "drop"])
+    def test_closing_early_ends_the_edit_where_it_stands(
+        self, how: str, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(sys, "stdout", sys.stdout)
+        first = _write(tmp_path / "a.txt", "1\n2\n3\n")
+        second = _write(tmp_path / "b.txt", "4\n")
+        stdout = sys.stdout
+
+        lines = fileinput.FileInput([first, second], inplace=True, encoding="utf-8")
+        print(next(lines), end="")
+        assert sys.stdout is not stdout
+        assert (tmp_path / "a.txt.bak").exists()
+        if how == "with":
+            with lines:
+                pass
+        elif how == "close":
+            lines.close()
+        else:
+            del lines
+
+        assert sys.stdout is stdout
+        assert first.read_text(encoding="utf-8") == "1\n"
+        assert second.read_text(encoding="utf-8") == "4\n"
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["a.txt", "b.txt"]
+
+    def test_breaking_out_of_bare_input_leaves_the_edit_open(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(sys, "stdout", sys.stdout)
+        path = _write(tmp_path / "a.txt", "1\n2\n")
+        stdout = sys.stdout
+
+        for line in fileinput.input(path, inplace=True, encoding="utf-8"):
+            print(line, end="")
+            break
+        assert sys.stdout is not stdout
+        print("stray")
+        fileinput.close()
+
+        assert sys.stdout is stdout
+        assert path.read_text(encoding="utf-8") == "1\nstray\n"
 
     def test_an_open_hook_cannot_be_combined_with_inplace(self) -> None:
         with pytest.raises(ValueError, match="inplace"):
