@@ -193,7 +193,8 @@ Not settled here:
   are all outside what is measured.
 * `OSError.winerror` and the Windows `errno` values behind it. Only its
   absence is asserted on this platform; no run here reaches the attribute.
-  The `[WinError n]` text of `OSError.__str__()` is asserted on Windows
+  The `[WinError n]` text of `OSError.__str__()`, and `[WinError None]`
+  when that argument is `None`, are asserted on Windows
   alone, so it is checked by the Windows CI run and skipped here.
 * The O(r) of `str()` and `repr()` is not timed, apart from the nested
   group chain above. The tests count the payloads they format and compare
@@ -1877,8 +1878,10 @@ class TestFormattingAndPickling:
         assert str(OSError(enoent, "No such file or directory", "missing.txt")) == (
             f"[Errno {enoent}] No such file or directory: 'missing.txt'"
         )
+        # Windows shows the winerror slot, None included
+        code = "WinError None" if sys.platform == "win32" else f"Errno {errno.EXDEV}"
         assert str(OSError(errno.EXDEV, "cross-device", "a.txt", None, "b.txt")) == (
-            f"[Errno {errno.EXDEV}] cross-device: 'a.txt' -> 'b.txt'"
+            f"[{code}] cross-device: 'a.txt' -> 'b.txt'"
         )
         assert str(OSError(enoent, "No such file or directory")) == (
             f"[Errno {enoent}] No such file or directory"

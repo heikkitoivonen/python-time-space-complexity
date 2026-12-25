@@ -2708,9 +2708,12 @@ class TestSharedCtypesDunders:
     def test_a_refused_slice_assignment_may_have_written_some_items(self) -> None:
         array, lock = self.counted_array(4)
 
-        for values in ([1], [1, 2, 3], iter([1, 2])):  # an iterator has no length to match
+        for values in ([1], [1, 2, 3]):
             with pytest.raises(ValueError, match="same size"):
                 array[0:2] = values
+        # An iterator has no length: TypeError from 3.14.11 and 3.15.3, ValueError before
+        with pytest.raises((TypeError, ValueError), match="has no len|same size"):
+            array[0:2] = iter([1, 2])
         assert (lock.acquires, lock.releases) == (3, 3)
         assert array[:] == [0, 1, 2, 3]
         assert (lock.acquires, lock.releases) == (4, 4)

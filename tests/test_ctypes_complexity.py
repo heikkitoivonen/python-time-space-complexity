@@ -1195,9 +1195,10 @@ class TestSimpleTypeDunders:
         class Derived(ctypes.c_int):
             pass
 
-        assert repr(ctypes.c_int(42)) == "c_int(42)"
+        # c_int is c_long where the two are one size, as on Windows
+        assert repr(ctypes.c_int(42)) == f"{ctypes.c_int.__name__}(42)"
         assert repr(ctypes.c_double(1.5)) == "c_double(1.5)"
-        assert re.fullmatch(r"<.*Derived object at 0x[0-9a-f]+>", repr(Derived(42)))
+        assert re.fullmatch(r"<.*Derived object at 0x[0-9A-Fa-f]+>", repr(Derived(42)))
 
     @pytest.mark.parametrize("kind", [ctypes.c_char_p, ctypes.c_wchar_p])
     def test_a_string_pointer_repr_shows_the_address_not_the_string(self, kind: Any) -> None:

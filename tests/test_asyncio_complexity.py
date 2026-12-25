@@ -150,9 +150,9 @@ Measurement scope:
 * The socket rows: `sock_recv` and `sock_recvfrom` asked for 8 MiB and given
   1 or 2 bytes peak at or above 8 MiB under tracemalloc, and the `_into`
   forms stay under a quarter of that. `sock_sendall` pushes 8 MiB through
-  socket buffers set to 64 KiB on a socket whose `send` classifies its
+  a socket whose `send` takes 64 KiB at most and classifies its
   argument: the first send is handed `data` itself and every later one, at
-  least one, a `memoryview` whose `.obj` is `data`, none a copy; the run
+  least 127, a `memoryview` whose `.obj` is `data`, none a copy; the run
   peaks under 2 MiB. `sock_connect` is
   run on a socket whose `connect` records the address and refuses the first
   one: a host name is looked up once, through a substituted `getaddrinfo`
@@ -3392,7 +3392,9 @@ class TestSocketCalls:
         order: list[str] = []
 
         class SendRecordingSocket(socket.socket):
-            """Classifies what each `send()` was handed, then sends it."""
+            """Classifies what each `send()` was handed, then sends 64 KiB of it at most.
+
+            How much a kernel takes at once is its own choice: Windows can take it all."""
 
             def send(self, payload: Any, flags: int = 0) -> int:
                 if payload is data:
@@ -3404,15 +3406,13 @@ class TestSocketCalls:
                 sent[kind] += 1
                 if not order or order[-1] != kind:
                     order.append(kind)
-                return super().send(payload, flags)
+                return super().send(memoryview(payload)[:65_536], flags)
 
         pair_a, b = socket.socketpair()
         a = SendRecordingSocket(pair_a.family, pair_a.type, pair_a.proto, pair_a.detach())
         with a, b, selector_loop() as loop:
             for sock in (a, b):
                 sock.setblocking(False)
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65_536)
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65_536)
 
             async def main() -> int:
                 async def drain() -> int:
@@ -3431,7 +3431,7 @@ class TestSocketCalls:
         assert total == NBYTES
         assert sent["whole"] == 1
         assert order == ["whole", "views"], f"sends in the order {order}"
-        assert sent["views"] >= 1, "the socket took everything at once; nothing was resumed"
+        assert sent["views"] >= NBYTES // 65_536 - 1
         assert sent["other"] == 0, "a resumed send was handed a copy"
         assert peak < NBYTES // 4, f"peak {peak} sending {NBYTES} bytes"
 
