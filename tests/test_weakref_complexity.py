@@ -413,7 +413,7 @@ class TestReprsAndAnnotations:
 
         for holder in holders:
             assert "Loud" in repr(holder)
-            assert f"{id(subject):x}" in repr(holder)
+            assert f"{id(subject):x}" in repr(holder).lower()  # C prints it in uppercase on Windows
 
         del subject
         gc.collect()
